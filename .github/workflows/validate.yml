@@ -87,6 +87,9 @@ jobs:
   sast:
     name: CodeQL (${{ matrix.language }})
     runs-on: ubuntu-24.04
+    env:
+      # The pinned CodeQL Action skips PR file coverage unless explicitly enabled.
+      CODEQL_ACTION_FILE_COVERAGE_ON_PRS: 'true'
     permissions:
       contents: read
       security-events: write
