@@ -39,7 +39,7 @@ jobs:
           set -o pipefail
           docker run --rm --network none --read-only --security-opt no-new-privileges \
             --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add KILL \
-            --tmpfs /limited:rw,size=1m,mode=1777 --tmpfs /fixture:rw,size=128m,mode=0755 \
+            --tmpfs /limited:rw,size=1m,mode=1777 --tmpfs /fixture:rw,exec,size=128m,mode=0755 \
             -v "$PWD/scripts/check-console-state-full.py:/inputs/check.py:ro" \
             -v "$PWD/target/debug/strix-manager:/inputs/strix-manager:ro" \
             -v "$PWD/deploy/catalog.example.json:/inputs/catalog.json:ro" \
