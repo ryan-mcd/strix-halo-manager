@@ -36,6 +36,7 @@ jobs:
             /tests/check-offline-staging.py /limited
       - name: Verify console state recovery after disk exhaustion
         run: |
+          set -o pipefail
           docker run --rm --network none --read-only --security-opt no-new-privileges \
             --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add KILL \
             --tmpfs /limited:rw,size=1m,mode=1777 --tmpfs /fixture:rw,size=128m,mode=0755 \
@@ -44,7 +45,10 @@ jobs:
             -v "$PWD/deploy/catalog.example.json:/inputs/catalog.json:ro" \
             -v "$PWD/deploy/profile.example.json:/inputs/profile.json:ro" \
             --entrypoint /bin/sh python@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 \
-            -ec 'cp /inputs/* /fixture/; exec python3 /fixture/check.py'
+            -ec 'cp /inputs/* /fixture/; exec python3 /fixture/check.py' 2>&1 | tee "$RUNNER_TEMP/strix-state-full.log"
+      - name: Report state recovery failure
+        if: failure()
+        run: python3 scripts/ci-annotate-log.py "$RUNNER_TEMP/strix-state-full.log"
       - run: python3 scripts/test_release_gate.py
       - run: python3 scripts/test_builder_scan.py
       - run: python3 scripts/test_builder_artifacts.py
@@ -154,7 +158,12 @@ jobs:
             --build-arg "SOURCE_DATE_EPOCH=$epoch" \
             --output type=oci,dest="$RUNNER_TEMP/strix-builder.oci.tar" .
       - name: Scan the built candidate
-        run: scripts/scan-candidate.sh out/strix-manager.oci.tar out/security
+        run: |
+          set -o pipefail
+          scripts/scan-candidate.sh out/strix-manager.oci.tar out/security 2>&1 | tee "$RUNNER_TEMP/strix-scan.log"
+      - name: Report candidate scan failure
+        if: failure()
+        run: python3 scripts/ci-annotate-log.py "$RUNNER_TEMP/strix-scan.log"
       - name: Scan the builder's musl packages
         run: scripts/scan-builder.sh "$RUNNER_TEMP/strix-builder.oci.tar" out/security
       - name: Bind the scanned builder to the release executables
