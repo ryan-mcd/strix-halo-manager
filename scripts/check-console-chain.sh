@@ -2,12 +2,12 @@
 set -euo pipefail
 
 mode=()
-if [[ ${1:-} == --import-only ]]; then
-    mode=(--import-only)
+if [[ ${1:-} == --import-only || ${1:-} == --idle-closed || ${1:-} == --idle-viewer || ${1:-} == --vision || ${1:-} == --draft ]]; then
+    mode=("$1")
     shift
 fi
 if [[ $# != 6 ]]; then
-    printf 'Usage: %s [--import-only] PATCHED_HOST_CHECKOUT GGUF REVIEWED_METADATA CONSOLE_OCI BROKER EVIDENCE_DIR\n' "$0" >&2
+    printf 'Usage: %s [--import-only|--idle-closed|--idle-viewer|--vision|--draft] PATCHED_HOST_CHECKOUT GGUF REVIEWED_METADATA CONSOLE_OCI BROKER EVIDENCE_DIR\n' "$0" >&2
     exit 2
 fi
 host="$(realpath "$1")"
@@ -34,6 +34,12 @@ install -d -m 0755 "$fixture/host/system_files/usr" "$fixture/tls" "$evidence"
 cp -R "$host/system_files/usr/share" "$host/system_files/usr/bin" "$fixture/host/system_files/usr/"
 cp scripts/check-console-chain.py scripts/check-cancel-transport.py scripts/qualify_hardware.py scripts/measure_linux.py "$fixture/"
 cp "$model" "$fixture/model.gguf"
+if [[ ${mode[0]:-} == --vision ]]; then
+    cp "${STRIX_TEST_PROJECTOR:?set STRIX_TEST_PROJECTOR to the reviewed projector GGUF}" "$fixture/projector.gguf"
+fi
+if [[ ${mode[0]:-} == --draft ]]; then
+    cp "${STRIX_TEST_DRAFT:?set STRIX_TEST_DRAFT to the reviewed draft GGUF}" "$fixture/draft.gguf"
+fi
 cp "$metadata" "$fixture/model-metadata.json"
 cp "$broker" "$fixture/strix-host"
 cp "${STRIX_TEST_BIFROST_BINARY:-/usr/libexec/ai-box-bifrost}" "$fixture/bifrost"

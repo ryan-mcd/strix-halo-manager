@@ -52,6 +52,7 @@ jobs:
       - run: python3 scripts/test_release_gate.py
       - run: python3 scripts/test_builder_scan.py
       - run: python3 scripts/test_builder_artifacts.py
+      - run: python3 scripts/test_compare_oci_layer_identity.py
       - run: python3 scripts/test_verify_qualification.py
       - run: python3 scripts/test_qualify_hardware.py
       - run: python3 scripts/test_qualify_reboot.py
@@ -63,7 +64,7 @@ jobs:
           path: host-upstream
       - name: Verify the pinned host bridge and adapters
         run: |
-          for patch in "$PWD"/host/000[1-8]-*.patch; do
+          for patch in "$PWD"/host/000[1-9]-*.patch; do
             git -C host-upstream apply "$patch"
           done
           (cd host-upstream && python3 scripts/validate.py && python3 -m unittest discover -s tests)
