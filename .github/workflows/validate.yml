@@ -17,8 +17,9 @@ jobs:
   tests:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: {persist-credentials: false}
+      - run: python3 scripts/check-action-pins.py
       - run: rustup show
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
@@ -35,22 +36,26 @@ jobs:
             /tests/check-offline-staging.py /limited
       - name: Verify console state recovery after disk exhaustion
         run: |
+          set -o pipefail
           docker run --rm --network none --read-only --security-opt no-new-privileges \
             --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add KILL \
-            --tmpfs /limited:rw,size=1m,mode=1777 --tmpfs /fixture:rw,size=128m,mode=0755 \
+            --tmpfs /limited:rw,size=1m,mode=1777 --tmpfs /fixture:rw,exec,size=128m,mode=0755 \
             -v "$PWD/scripts/check-console-state-full.py:/inputs/check.py:ro" \
             -v "$PWD/target/debug/strix-manager:/inputs/strix-manager:ro" \
             -v "$PWD/deploy/catalog.example.json:/inputs/catalog.json:ro" \
             -v "$PWD/deploy/profile.example.json:/inputs/profile.json:ro" \
             --entrypoint /bin/sh python@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 \
-            -ec 'cp /inputs/* /fixture/; exec python3 /fixture/check.py'
+            -ec 'cp /inputs/* /fixture/; exec python3 /fixture/check.py' 2>&1 | tee "$RUNNER_TEMP/strix-state-full.log"
+      - name: Report state recovery failure
+        if: failure()
+        run: python3 scripts/ci-annotate-log.py "$RUNNER_TEMP/strix-state-full.log"
       - run: python3 scripts/test_release_gate.py
       - run: python3 scripts/test_builder_scan.py
       - run: python3 scripts/test_builder_artifacts.py
       - run: python3 scripts/test_verify_qualification.py
       - run: python3 scripts/test_qualify_hardware.py
       - run: python3 scripts/test_qualify_reboot.py
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: ryan-mcd/ucore-strix-halo-ai
           ref: dc295c8900caebf251dd46e5ec94fe1e29438b2a
@@ -86,6 +91,9 @@ jobs:
   sast:
     name: CodeQL (${{ matrix.language }})
     runs-on: ubuntu-24.04
+    env:
+      # The pinned CodeQL Action skips PR file coverage unless explicitly enabled.
+      CODEQL_ACTION_FILE_COVERAGE_ON_PRS: 'true'
     permissions:
       contents: read
       security-events: write
@@ -94,7 +102,7 @@ jobs:
       matrix:
         language: [rust, javascript]
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: {persist-credentials: false}
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934
         id: init
@@ -130,8 +138,12 @@ jobs:
     outputs:
       digest: ${{ steps.manifest.outputs.digest }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: {persist-credentials: false}
+      - name: Create OCI-capable Buildx builder
+        run: |
+          docker buildx create --name strix-ci --driver docker-container \
+            --driver-opt image=moby/buildkit@sha256:6eceb8971ce4fceb3daca562832642706238b7eea72941fcf9896c93c3c4a53e --use
       - name: Build candidate and helper
         run: |
           mkdir -p out
@@ -146,7 +158,12 @@ jobs:
             --build-arg "SOURCE_DATE_EPOCH=$epoch" \
             --output type=oci,dest="$RUNNER_TEMP/strix-builder.oci.tar" .
       - name: Scan the built candidate
-        run: scripts/scan-candidate.sh out/strix-manager.oci.tar out/security
+        run: |
+          set -o pipefail
+          scripts/scan-candidate.sh out/strix-manager.oci.tar out/security 2>&1 | tee "$RUNNER_TEMP/strix-scan.log"
+      - name: Report candidate scan failure
+        if: failure()
+        run: python3 scripts/ci-annotate-log.py "$RUNNER_TEMP/strix-scan.log"
       - name: Scan the builder's musl packages
         run: scripts/scan-builder.sh "$RUNNER_TEMP/strix-builder.oci.tar" out/security
       - name: Bind the scanned builder to the release executables
@@ -172,6 +189,9 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 90
+      - name: Remove temporary Buildx builder
+        if: always()
+        run: docker buildx rm strix-ci || true
 
   required:
     name: Release policy
@@ -189,7 +209,7 @@ jobs:
             printf 'Required jobs must succeed (tests=%s, SAST=%s, image=%s)\n' "$TESTS_RESULT" "$SAST_RESULT" "$IMAGE_RESULT" >&2
             exit 1
           fi
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: {persist-credentials: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: 'candidate-${{ github.sha }}', path: out}
@@ -220,7 +240,7 @@ jobs:
       EXPECTED_DIGEST: ${{ needs.image.outputs.digest }}
       RELEASE_IMAGE: ${{ vars.RELEASE_IMAGE }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: {persist-credentials: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: 'candidate-${{ github.sha }}', path: out}
