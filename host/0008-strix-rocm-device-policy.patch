@@ -1,0 +1,43 @@
+diff --git a/build_files/build.sh b/build_files/build.sh
+--- a/build_files/build.sh
++++ b/build_files/build.sh
+@@ -13,7 +13,7 @@
+     mesa-dri-drivers mesa-vulkan-drivers mesa-va-drivers libva-utils vulkan-tools
+     alsa-utils alsa-ucm pipewire pipewire-alsa pipewire-pulseaudio wireplumber
+     nvme-cli smartmontools lm_sensors bolt
+-    python3 toolbox crun passt openssh-clients policycoreutils-python-utils util-linux
++    python3 toolbox crun container-selinux passt openssh-clients policycoreutils-python-utils util-linux
+     firewalld nftables
+ )
+ dnf5 install -y "${packages[@]}"
+@@ -31,6 +31,7 @@
+ # Only host support belongs here; ROCm/PyTorch stay in runtime containers.
+ python3 /ctx/hardware/check.py
+ cp -avf /ctx/system_files/. /
++semodule -s targeted -n -i /usr/share/udica/templates/base_container.cil /usr/share/ai-box/strix_rocm.cil
+ chmod 0755 /usr/bin/ai-box /usr/bin/ai-toolbox-cockpit /usr/bin/ai-box-provision /usr/bin/ai-box-bifrost
+ python3 /ctx/network/check.py
+ systemctl enable ai-box-api-firewall.service
+diff --git a/system_files/usr/share/ai-box/console_runtime.py b/system_files/usr/share/ai-box/console_runtime.py
+--- a/system_files/usr/share/ai-box/console_runtime.py
++++ b/system_files/usr/share/ai-box/console_runtime.py
+@@ -208,7 +208,7 @@
+         # Replace the image's writable data volume with private temporary storage.
+         mounts.append('Tmpfs=/data:rw,nodev,nosuid,size=64m')
+     gpu_binding = 'HIP_VISIBLE_DEVICES=0' if adapter == VLLM else 'ROCR_VISIBLE_DEVICES=0'
+-    return '\n'.join(['User=%U:%G', 'AddDevice=/dev/kfd', 'ShmSize=1g', *mounts,
++    return '\n'.join(['User=%U:%G', 'SecurityLabelType=strix_rocm.process', 'AddDevice=/dev/kfd', 'ShmSize=1g', *mounts,
+                       'Environment=HOME=/tmp XDG_CACHE_HOME=/cache VLLM_CACHE_ROOT=/cache/vllm',
+                       'Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONNOUSERSITE=1 ' + gpu_binding,
+                       f'Entrypoint={INTERPRETERS[adapter]}', 'Exec=' + ' '.join(argv)]), state, cache
+diff --git a/system_files/usr/share/ai-box/strix_rocm.cil b/system_files/usr/share/ai-box/strix_rocm.cil
+new file mode 100644
+--- /dev/null
++++ b/system_files/usr/share/ai-box/strix_rocm.cil
+@@ -0,0 +1,6 @@
++; Inherit the Fedora udica container baseline, including MCS isolation.
++(block strix_rocm
++    (blockinherit container)
++    (typeattributeset container_net_domain (process))
++    (allow process hsa_device_t (chr_file (map)))
++)

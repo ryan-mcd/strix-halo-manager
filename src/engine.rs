@@ -1,0 +1,645 @@
+use crate::{
+    domain::{self, Action, Adapter, Model, Profile, Runtime},
+    host::{Client, Command},
+    now,
+    store::{self, Job, Store},
+    telemetry::{self, Benchmark, BenchmarkReading, Sample},
+};
+use serde::Deserialize;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::sync::{Notify, watch};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    pub models: Vec<Model>,
+    pub runtimes: Vec<Runtime>,
+}
+
+#[derive(Clone)]
+struct Plan {
+    profile: Profile,
+    model: Model,
+    runtime: Runtime,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    store: Arc<Mutex<Store>>,
+    backend: Arc<Backend>,
+    installed: Arc<Vec<Runtime>>,
+    pub notice: Arc<Notify>,
+    pub version: watch::Sender<u64>,
+}
+
+enum Backend {
+    Host(Client),
+    Demo {
+        root: PathBuf,
+        running: Mutex<Option<(String, i64)>>,
+    },
+}
+
+impl Engine {
+    pub fn new(
+        store: Store,
+        client: Option<Client>,
+        state_dir: &Path,
+        catalog: Catalog,
+    ) -> store::Result<Self> {
+        let backend = match client {
+            Some(client) => Backend::Host(client),
+            None => {
+                let root = state_dir.join("fixture-artifacts");
+                std::fs::create_dir_all(&root)?;
+                Backend::Demo {
+                    root,
+                    running: Mutex::new(None),
+                }
+            }
+        };
+        let (version, _) = watch::channel(0);
+        let engine = Self {
+            store: Arc::new(Mutex::new(store)),
+            backend: Arc::new(backend),
+            installed: Arc::new(catalog.runtimes),
+            notice: Arc::new(Notify::new()),
+            version,
+        };
+        let mut db = engine.store()?;
+        for model in catalog.models {
+            if !model.valid() || !db.save_model(&model)? {
+                return Err("invalid or conflicting configured model".into());
+            }
+        }
+        for runtime in engine.installed.iter() {
+            if !runtime.valid() || !db.save_runtime(runtime)? {
+                return Err("invalid or conflicting configured runtime".into());
+            }
+        }
+        drop(db);
+        Ok(engine)
+    }
+
+    pub fn store(&self) -> store::Result<MutexGuard<'_, Store>> {
+        self.store
+            .lock()
+            .map_err(|_| "database mutex failed".into())
+    }
+
+    pub fn changed(&self) {
+        self.version
+            .send_modify(|current| *current = current.wrapping_add(1));
+    }
+    pub fn demo(&self) -> bool {
+        matches!(*self.backend, Backend::Demo { .. })
+    }
+    pub fn approved(&self, runtime: &Runtime) -> bool {
+        if self.demo() {
+            runtime.adapter == Adapter::MockV1 && runtime.image.starts_with("example.invalid/")
+        } else {
+            runtime.adapter.host_format().is_some() && self.installed.contains(runtime)
+        }
+    }
+
+    fn plan(&self, id: &str) -> Result<Plan, &'static str> {
+        let store = self.store().map_err(|_| "database_error")?;
+        let profile = store
+            .profile(id)
+            .map_err(|_| "database_error")?
+            .ok_or("profile_missing")?;
+        let model = store
+            .model(&profile.model)
+            .map_err(|_| "database_error")?
+            .ok_or("model_missing")?;
+        let runtime = store
+            .runtime(&profile.runtime)
+            .map_err(|_| "database_error")?
+            .ok_or("runtime_missing")?;
+        if !self.approved(&runtime) {
+            return Err("runtime_unapproved");
+        }
+        if !store
+            .imported(&model.reference)
+            .map_err(|_| "database_error")?
+        {
+            return Err("import_required");
+        }
+        domain::preview(&model, &runtime, &profile, true)?;
+        Ok(Plan {
+            profile,
+            model,
+            runtime,
+        })
+    }
+
+    pub async fn snapshot(&self) -> Sample {
+        match self.backend.as_ref() {
+            Backend::Host(client) => client
+                .call(Command::Observe, Duration::from_secs(8))
+                .await
+                .ok()
+                .and_then(|reply| reply.sample)
+                .unwrap_or_else(|| Sample {
+                    timestamp: now(),
+                    backend_status: "unavailable".into(),
+                    ..Sample::default()
+                }),
+            Backend::Demo { running, root } => {
+                let active = running.lock().ok().and_then(|active| active.clone());
+                Sample {
+                    timestamp: now(),
+                    observed: true,
+                    simulated: true,
+                    active_profile: active.as_ref().map(|(profile, _)| profile.clone()),
+                    backend_status: if active.is_some() {
+                        "ready"
+                    } else {
+                        "inactive"
+                    }
+                    .into(),
+                    uptime_seconds: active
+                        .as_ref()
+                        .map(|(_, at)| now().saturating_sub(*at) as u64),
+                    active_requests: active.as_ref().map(|_| 0),
+                    queued_requests: active.as_ref().map(|_| 0),
+                    disk_available_bytes: disk_space(root),
+                    ..Sample::default()
+                }
+            }
+        }
+    }
+
+    pub async fn monitor(self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = Sample::default();
+        loop {
+            interval.tick().await;
+            let sample = self.snapshot().await.with_rates(&previous);
+            if let Ok(mut store) = self.store() {
+                let active_phase = store.jobs().is_ok_and(|jobs| {
+                    jobs.iter().any(|job| {
+                        matches!(
+                            job.phase.as_str(),
+                            "preparing" | "draining" | "loading" | "readiness"
+                        )
+                    })
+                });
+                if !active_phase && sample.observed {
+                    let _ = store.observe(sample.active_profile.as_deref());
+                }
+                if let Err(error) = store.sample(&sample) {
+                    eprintln!("telemetry store error: {error}");
+                }
+            }
+            previous = sample;
+            self.changed();
+        }
+    }
+
+    pub async fn work(self) {
+        loop {
+            let next = self.store().and_then(|mut store| store.claim());
+            match next {
+                Ok(Some(job)) => {
+                    self.changed();
+                    let (phase, failure) = match self.execute(&job).await {
+                        Ok(()) => ("succeeded", None),
+                        Err("host_import_cancelled") => ("cancelled", None),
+                        Err(code) => ("failed", Some(code)),
+                    };
+                    if let Err(error) = self
+                        .store()
+                        .and_then(|mut store| store.phase(job.id, phase, failure))
+                    {
+                        eprintln!("job store error: {error}");
+                    }
+                    self.changed();
+                }
+                Ok(None) => {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(1), self.notice.notified()).await;
+                }
+                Err(error) => {
+                    eprintln!("job claim error: {error}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+
+    fn phase(&self, job: i64, phase: &str) -> Result<(), &'static str> {
+        self.store()
+            .and_then(|mut store| store.phase(job, phase, None))
+            .map_err(|_| "database_error")?;
+        self.changed();
+        Ok(())
+    }
+
+    fn record_job_event(&self, job: i64, event: &str) {
+        if let Err(error) = self
+            .store()
+            .and_then(|mut store| store.job_event(job, event))
+        {
+            eprintln!("job log store error: {error}");
+        }
+    }
+
+    async fn import(&self, job: i64, model: Model) -> Result<(), &'static str> {
+        let cancelled = async {
+            let mut changes = self.version.subscribe();
+            loop {
+                if self
+                    .store()
+                    .and_then(|store| store.cancel_requested(job))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                if changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        match self.backend.as_ref() {
+            Backend::Host(client) => {
+                match client.import(model, cancelled).await?.error.as_deref() {
+                    None => Ok(()),
+                    Some("host_import_cancelled") => Err("host_import_cancelled"),
+                    Some("host_manifest_unapproved") => Err("host_manifest_unapproved"),
+                    Some("host_busy") => Err("host_busy"),
+                    Some(_) => Err("host_import_failed"),
+                }
+            }
+            Backend::Demo { root, .. } => {
+                tokio::select! {
+                    biased;
+                    () = cancelled => return Err("host_import_cancelled"),
+                    () = tokio::time::sleep(Duration::from_millis(700)) => {}
+                }
+                let root = root.clone();
+                tokio::task::spawn_blocking(move || import_fixture(&root, &model))
+                    .await
+                    .map_err(|_| "fixture_error")?
+            }
+        }
+    }
+
+    async fn call(&self, command: Command, seconds: u64) -> Result<(), &'static str> {
+        match self.backend.as_ref() {
+            Backend::Host(client) => {
+                let reply = client.call(command, Duration::from_secs(seconds)).await?;
+                if let Some(error) = reply.error {
+                    return Err(match error.as_str() {
+                        "host_busy" => "host_busy",
+                        "host_manifest_unapproved" => "host_manifest_unapproved",
+                        "host_profile_unapproved" => "host_profile_unapproved",
+                        "host_import_failed" => "host_import_failed",
+                        "host_preflight_failed" => "host_preflight_failed",
+                        "host_load_failed" => "host_load_failed",
+                        "host_drain_failed_or_external_change" => {
+                            "host_drain_failed_or_external_change"
+                        }
+                        _ => "host_error",
+                    });
+                }
+                Ok(())
+            }
+            Backend::Demo { running, .. } => match command {
+                Command::Import { .. } => unreachable!(),
+                Command::Preflight { .. } => Ok(()),
+                Command::Unload { profile } => {
+                    let mut running = running.lock().map_err(|_| "fixture_error")?;
+                    if running.as_ref().is_none_or(|(id, _)| id != &profile) {
+                        return Err("host_drain_failed_or_external_change");
+                    }
+                    running.take();
+                    Ok(())
+                }
+                Command::Load { profile, .. } => {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    if profile.alias == "fixture-failure" {
+                        return Err("host_load_failed");
+                    }
+                    let mut running = running.lock().map_err(|_| "fixture_error")?;
+                    if running.is_some() {
+                        return Err("host_busy");
+                    }
+                    *running = Some((profile.id, now()));
+                    Ok(())
+                }
+                Command::Observe | Command::Benchmark { .. } => unreachable!(),
+            },
+        }
+    }
+
+    async fn preflight(&self, plan: &Plan) -> Result<(), &'static str> {
+        self.call(
+            Command::Preflight {
+                profile: plan.profile.clone(),
+                model: Box::new(plan.model.clone()),
+                runtime: Box::new(plan.runtime.clone()),
+            },
+            1220,
+        )
+        .await
+    }
+
+    async fn load(&self, job: i64, plan: &Plan) -> Result<(), &'static str> {
+        self.phase(job, "loading")?;
+        self.call(
+            Command::Load {
+                profile: plan.profile.clone(),
+                model: Box::new(plan.model.clone()),
+                runtime: Box::new(plan.runtime.clone()),
+            },
+            1220,
+        )
+        .await?;
+        self.phase(job, "readiness")?;
+        for _ in 0..90 {
+            let sample = self.snapshot().await;
+            if sample.active_profile.as_deref() == Some(&plan.profile.id) {
+                return Ok(());
+            }
+            if matches!(
+                sample.backend_status.as_str(),
+                "failed" | "external_or_unapproved"
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Err("readiness_identity_failed")
+    }
+
+    async fn activate(&self, job: i64, target: Plan) -> Result<(), &'static str> {
+        let before = self.snapshot().await;
+        if !before.observed {
+            return Err("host_unavailable");
+        }
+        if before.active_profile.as_deref() == Some(&target.profile.id) {
+            return self
+                .store()
+                .and_then(|mut store| store.ready(&target.profile.id))
+                .map_err(|_| "database_error");
+        }
+        let previous = match before.active_profile.as_deref() {
+            Some(id) => Some(
+                self.plan(id)
+                    .map_err(|_| "active_profile_not_recoverable")?,
+            ),
+            None if before.backend_status == "inactive" => None,
+            None => return Err("externally_managed_or_unhealthy"),
+        };
+        self.preflight(&target).await?;
+        self.store()
+            .and_then(|mut store| store.desire(Some(&target.profile.id)))
+            .map_err(|_| "database_error")?;
+        if let Some(plan) = &previous {
+            self.phase(job, "draining")?;
+            if let Err(code) = self
+                .call(
+                    Command::Unload {
+                        profile: plan.profile.id.clone(),
+                    },
+                    75,
+                )
+                .await
+            {
+                let observed = self.snapshot().await;
+                self.store()
+                    .and_then(|mut store| {
+                        store.failed_switch(observed.active_profile.as_deref(), code)
+                    })
+                    .map_err(|_| "database_error")?;
+                return Err(code);
+            }
+        }
+        match self.load(job, &target).await {
+            Ok(()) => self
+                .store()
+                .and_then(|mut store| store.ready(&target.profile.id))
+                .map_err(|_| "database_error"),
+            Err(code) => {
+                self.record_job_event(job, code);
+                let observed = self.snapshot().await;
+                let mut restored = observed.active_profile;
+                if restored.is_none()
+                    && matches!(
+                        observed.backend_status.as_str(),
+                        "inactive" | "failed" | "loading"
+                    )
+                {
+                    if observed.backend_status != "inactive" {
+                        let _ = self
+                            .call(
+                                Command::Unload {
+                                    profile: target.profile.id.clone(),
+                                },
+                                75,
+                            )
+                            .await;
+                    }
+                    if let Some(plan) = &previous {
+                        self.record_job_event(job, "restoring_previous_profile");
+                        let event = match self.load(job, plan).await {
+                            Ok(()) => {
+                                restored = Some(plan.profile.id.clone());
+                                "previous_profile_restored"
+                            }
+                            Err(error) => error,
+                        };
+                        self.record_job_event(job, event);
+                    }
+                }
+                let outcome = if previous
+                    .as_ref()
+                    .is_some_and(|plan| restored.as_deref() != Some(&plan.profile.id))
+                {
+                    "rollback_failed_inspect_host"
+                } else {
+                    code
+                };
+                self.store()
+                    .and_then(|mut store| store.failed_switch(restored.as_deref(), outcome))
+                    .map_err(|_| "database_error")?;
+                Err(outcome)
+            }
+        }
+    }
+
+    async fn execute(&self, job: &Job) -> Result<(), &'static str> {
+        match &job.action {
+            Action::Import { model } => {
+                let entry = self
+                    .store()
+                    .and_then(|store| store.model(model))
+                    .map_err(|_| "database_error")?
+                    .ok_or("model_missing")?;
+                self.import(job.id, entry).await?;
+                self.store()
+                    .and_then(|mut store| store.mark_imported(model))
+                    .map_err(|_| "database_error")
+            }
+            Action::Stage { profile } => self.preflight(&self.plan(profile)?).await,
+            Action::Activate { profile } => self.activate(job.id, self.plan(profile)?).await,
+            Action::Rollback => {
+                let deployment = self
+                    .store()
+                    .and_then(|store| store.deployment())
+                    .map_err(|_| "database_error")?;
+                let sample = self.snapshot().await;
+                let target = if sample.active_profile == deployment.last_good {
+                    deployment.previous_good
+                } else {
+                    deployment.last_good
+                };
+                self.activate(job.id, self.plan(&target.ok_or("rollback_unavailable")?)?)
+                    .await
+            }
+            Action::Stop => {
+                let sample = self.snapshot().await;
+                if !sample.observed {
+                    return Err("host_unavailable");
+                }
+                if let Some(profile) = sample.active_profile {
+                    self.phase(job.id, "draining")?;
+                    self.call(Command::Unload { profile }, 75).await?;
+                } else if sample.backend_status != "inactive" {
+                    return Err("externally_managed_or_unhealthy");
+                }
+                self.store()
+                    .and_then(|mut store| {
+                        store.desire(None)?;
+                        store.observe(None)
+                    })
+                    .map_err(|_| "database_error")
+            }
+            Action::Benchmark => {
+                let observed = self.snapshot().await;
+                let plan =
+                    self.plan(&observed.active_profile.ok_or("serving_profile_required")?)?;
+                let simulated = self.demo();
+                let reading = match self.backend.as_ref() {
+                    Backend::Host(client) => client
+                        .call(
+                            Command::Benchmark {
+                                profile: plan.profile.id.clone(),
+                            },
+                            Duration::from_secs(140),
+                        )
+                        .await?
+                        .benchmark
+                        .ok_or("benchmark_failed_or_busy")?,
+                    Backend::Demo { .. } => BenchmarkReading {
+                        prompt_tokens: Some(128),
+                        output_tokens: Some(100),
+                        prefill_tokens_per_second: Some(512.0),
+                        decode_tokens_per_second: Some(10.26),
+                        ttft_ms: Some(250.0),
+                        elapsed_ms: 10_000.0,
+                        runtime_memory_bytes: Some(32 * 1024 * 1024),
+                        power_samples: vec![(0.0, 50.0), (10.0, 50.0)],
+                    },
+                };
+                let seconds = reading.elapsed_ms / 1000.0;
+                let energy = telemetry::integrate(
+                    &reading.power_samples,
+                    0.0,
+                    seconds,
+                    if simulated { 10.0 } else { 1.5 },
+                    reading.output_tokens.unwrap_or_default(),
+                );
+                let measurement = Benchmark {
+                    profile: plan.profile.id,
+                    model_revision: plan.model.reference.key(),
+                    artifact_digests: plan
+                        .model
+                        .files
+                        .iter()
+                        .map(|file| file.digest.clone())
+                        .collect(),
+                    runtime_image: plan.runtime.image,
+                    tokenizer: plan.model.tokenizer,
+                    simulated,
+                    workload: match plan.runtime.adapter {
+                        Adapter::MockV1 => "fixture-power-v1",
+                        Adapter::AiBoxGgufV1 => "llama-chat-v1",
+                        _ => "openai-chat-v1",
+                    }
+                    .into(),
+                    timestamp: now(),
+                    concurrency: 1,
+                    warm: true,
+                    context: plan.profile.settings["context"],
+                    prompt_tokens: reading.prompt_tokens,
+                    output_tokens: reading.output_tokens,
+                    prefill_tokens_per_second: reading.prefill_tokens_per_second,
+                    decode_tokens_per_second: reading.decode_tokens_per_second,
+                    ttft_ms: reading.ttft_ms,
+                    elapsed_ms: Some(reading.elapsed_ms),
+                    runtime_memory_bytes: reading.runtime_memory_bytes,
+                    avg_soc_watts: energy
+                        .as_ref()
+                        .filter(|energy| energy.coverage >= 1.0)
+                        .map(|energy| energy.joules / seconds),
+                    energy,
+                };
+                self.store()
+                    .and_then(|mut store| store.add_benchmark(job.id, &measurement))
+                    .map_err(|_| "database_error")
+            }
+        }
+    }
+}
+
+fn disk_space(root: &Path) -> Option<u64> {
+    let info = nix::sys::statvfs::statvfs(root).ok()?;
+    u128::from(info.blocks_available())
+        .checked_mul(u128::from(info.fragment_size()))?
+        .try_into()
+        .ok()
+}
+
+fn import_fixture(root: &Path, model: &Model) -> Result<(), &'static str> {
+    use sha2::{Digest, Sha256};
+    const FIXTURE: &[u8] = include_bytes!("../fixtures/model.bin");
+    if !model.valid()
+        || model.format != domain::Format::Fixture
+        || model.source != domain::Source::Offline
+        || model.files.len() != 1
+        || model.files[0].bytes != FIXTURE.len() as u64
+        || model.files[0].digest != hex::encode(Sha256::digest(FIXTURE))
+    {
+        return Err("fixture_hash_or_size_mismatch");
+    }
+    let final_path = root.join(&model.files[0].digest);
+    if final_path.exists() {
+        if std::fs::read(&final_path).ok().as_deref() == Some(FIXTURE) {
+            return Ok(());
+        }
+        return Err("fixture_hash_or_size_mismatch");
+    }
+    use std::io::Write;
+    let temp = root.join(crate::random().map_err(|_| "fixture_error")?);
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(FIXTURE)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &final_path)?;
+        std::fs::File::open(root)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|_| "fixture_storage_failed")
+}

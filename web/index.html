@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Strix Manager</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="login" class="login">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><strong>Strix Manager</strong></div>
+    <h1>Sign in</h1>
+    <form id="login-form">
+      <label for="token">Access token</label>
+      <input type="password" name="token" id="token" autocomplete="current-password" minlength="64" maxlength="64" required>
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+    <p id="login-error" class="feedback" role="alert"></p>
+  </main>
+  <div id="app" hidden>
+    <aside class="sidebar">
+      <div class="brand"><span class="mark" aria-hidden="true"></span><div><strong>Strix Manager</strong><small>Inference console</small></div></div>
+      <nav aria-label="Console pages">
+        <a href="#overview" aria-current="page">Overview</a>
+        <a href="#library">Library</a>
+        <a href="#run">Run a model</a>
+        <a href="#compare">Compare</a>
+      </nav>
+      <div class="account"><span id="role"></span><button id="logout" type="button">Sign out</button></div>
+    </aside>
+    <main class="content">
+      <div class="environment"><span>Local inference</span><span id="mode" class="badge"></span></div>
+      <p id="feedback" class="feedback" role="status" hidden></p>
+      <section id="overview" class="screen">
+        <div class="heading"><div><h1>Overview</h1><p>Serving status, live telemetry and recent operations.</p></div></div>
+        <div class="panel deployment">
+          <div class="section-heading"><h2>Deployment</h2><span id="ready" class="badge">Awaiting sample</span></div>
+          <strong id="active" class="large">Awaiting host</strong>
+          <p id="identity" class="muted"></p>
+          <dl class="details" id="deployment-info"></dl>
+          <div id="failure" class="failure" hidden><h3>Last switch failure</h3><p id="failure-message"></p><button id="overview-rollback" class="operator" type="button">Roll back</button><button id="failure-log" type="button" hidden>View job log</button><a href="#jobs" id="view-jobs">View recent jobs</a></div>
+        </div>
+        <dl class="metrics" id="metrics" aria-label="Live metrics"></dl>
+        <details class="panel"><summary>Latency and resource pressure</summary><dl class="details" id="health-details"></dl></details>
+        <div class="panel history">
+          <div class="section-heading"><h2>SoC power</h2><span id="sample-age" class="muted"></span></div>
+          <div class="chart-area"><canvas id="chart" role="img" aria-label="History of SoC power in watts"></canvas><p id="chart-empty" class="muted">Awaiting sensor data.</p></div>
+          <p id="chart-caption" class="muted"></p>
+        </div>
+        <div class="panel" id="jobs"><div class="section-heading"><h2>Recent jobs</h2></div><div id="job-list"></div></div>
+      </section>
+      <section id="library" class="screen" hidden>
+        <div class="heading"><div><h1>Library</h1><p>Browse model revisions and verify their artifacts.</p></div><span id="disk" class="badge"></span></div>
+        <div id="model-list" class="card-grid"></div>
+        <details class="panel operator"><summary>Register a model manifest</summary>
+          <form id="model-form" class="manifest-form"><label for="model-manifest">Model manifest (JSON)</label><textarea id="model-manifest" name="manifest" maxlength="55000" required></textarea><button class="primary" type="submit">Register model</button></form>
+        </details>
+      </section>
+      <section id="run" class="screen" hidden>
+        <div class="heading"><div><h1>Run a model</h1><p>Validate settings, stage a profile and activate it.</p></div></div>
+        <div class="panel operator">
+          <form id="profile-form">
+            <div class="section-heading"><h2>New profile</h2><span id="approval" class="badge"></span></div>
+            <div class="fields">
+              <label>Model<select name="model" required></select></label>
+              <label>Runtime<select name="runtime" required></select></label>
+              <label>Profile name<input name="id" placeholder="daily-driver" pattern="[a-z0-9][a-z0-9_-]{0,63}" required></label>
+              <label>API alias<input name="alias" placeholder="local-model" pattern="[a-z0-9][a-z0-9_-]{0,63}" required></label>
+            </div>
+            <p id="pairing" class="muted"></p>
+            <div id="runtime-context" class="fields"></div>
+            <details id="advanced" hidden><summary>Advanced settings</summary><div id="parameters" class="fields"></div></details>
+            <div class="actions"><button value="preview" type="submit">Preview</button><button value="save" class="primary" type="submit">Save profile</button></div>
+            <output id="preview" class="feedback" hidden></output>
+          </form>
+        </div>
+        <div class="panel"><div class="section-heading"><h2>Saved profiles</h2><div class="actions operator"><button id="stop" type="button">Drain and stop</button><button id="rollback" type="button">Roll back</button></div></div><div id="profile-list"></div></div>
+        <details class="panel operator"><summary>Register a runtime manifest</summary>
+          <form id="runtime-form" class="manifest-form"><label for="runtime-manifest">Runtime manifest (JSON)</label><textarea id="runtime-manifest" name="manifest" maxlength="55000" required></textarea><button class="primary" type="submit">Register runtime</button></form>
+        </details>
+      </section>
+      <section id="compare" class="screen" hidden>
+        <div class="heading"><div><h1>Compare</h1><p>Compare fixed-workload runs on serving profiles.</p></div><button id="benchmark" type="button" class="primary operator">Run benchmark</button></div>
+        <div class="panel"><div class="section-heading"><h2>Benchmark history</h2></div><div id="benchmark-results" class="table-wrap"></div></div>
+      </section>
+    </main>
+    <dialog id="job-log" aria-labelledby="job-log-title">
+      <div class="section-heading"><h2 id="job-log-title">Job log</h2><form method="dialog"><button autofocus>Close</button></form></div>
+      <div id="job-log-body" aria-live="polite"></div>
+    </dialog>
+  </div>
+</body>
+</html>

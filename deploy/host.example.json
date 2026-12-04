@@ -1,0 +1,407 @@
+{
+  "serving_account": "ai",
+  "console_uid": 1000,
+  "render_device": "/dev/dri/renderD128",
+  "reserve_gib": 4,
+  "power_device": null,
+  "approved": [
+    {
+      "profile": {
+        "schema": 1,
+        "id": "qwen-iq4-xs",
+        "model": {
+          "id": "qwen-flash-next-iq4-xs",
+          "revision": "9ff8687310b313ce0421490aa2043c647df7e99582db29921c5fc36249fd08b7"
+        },
+        "runtime": {
+          "id": "llama-vulkan",
+          "revision": "9ffbd1267620ad0107587e9d0e8984f6bf1ba6ddc76d5c57836f60d57e100875"
+        },
+        "alias": "qwen-iq4-xs",
+        "settings": {
+          "context": 4096,
+          "memory_gib": 104
+        }
+      },
+      "model": {
+        "schema": 1,
+        "reference": {
+          "id": "qwen-flash-next-iq4-xs",
+          "revision": "9ff8687310b313ce0421490aa2043c647df7e99582db29921c5fc36249fd08b7"
+        },
+        "name": "Qwen3.8 Flash Next UD-IQ4_XS",
+        "format": "gguf",
+        "architecture": "Qwen3.8 Flash Next",
+        "quantization": "UD-IQ4_XS",
+        "tokenizer": "qwen-flash-next-gguf",
+        "source": {
+          "kind": "hugging_face",
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "commit": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "first": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+        },
+        "files": [
+          {
+            "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf",
+            "digest": "93ff23a08e5cd7501f24fa16f5b415d5807d0175e04edd3ed6a7a41b601a4eef",
+            "bytes": 10946618,
+            "role": "weights"
+          },
+          {
+            "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00004.gguf",
+            "digest": "13d5dc8b93d039e4cfade5a9af7037f10c97f7ec4e53f75bd2e9ae34aae54aeb",
+            "bytes": 49604491008,
+            "role": "weights"
+          },
+          {
+            "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00004.gguf",
+            "digest": "f6b9b5934908a2043732269dd740155d0f921d0763a1dcdd3452246311651f87",
+            "bytes": 15256783680,
+            "role": "weights"
+          },
+          {
+            "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf",
+            "digest": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36",
+            "bytes": 28800138432,
+            "role": "weights"
+          }
+        ],
+        "estimated_kv_bytes_per_token": null,
+        "compatibility": []
+      },
+      "runtime": {
+        "schema": 1,
+        "reference": {
+          "id": "llama-vulkan",
+          "revision": "9ffbd1267620ad0107587e9d0e8984f6bf1ba6ddc76d5c57836f60d57e100875"
+        },
+        "name": "llama.cpp Vulkan RADV",
+        "version": "OCI candidate",
+        "adapter": "ai_box_gguf_v1",
+        "image": "docker.io/kyuz0/amd-strix-halo-toolboxes@sha256:c977bf628297ffd600d61c86caf0916dc977be7db5fe8d3b167b50a3d9e559e4",
+        "target": "gfx1151",
+        "formats": [
+          "gguf"
+        ],
+        "capabilities": [
+          "chat",
+          "api_metrics",
+          "fixed_benchmark"
+        ],
+        "parameters": {
+          "context": {
+            "label": "Context (tokens)",
+            "min": 512,
+            "max": 131072,
+            "default": 4096
+          },
+          "memory_gib": {
+            "label": "Runtime budget (GiB)",
+            "min": 4,
+            "max": 124,
+            "default": 104
+          }
+        }
+      },
+      "model_directory": "/var/home/ai/.local/share/ai-box/models/unsloth/Qwen3.8-Flash-Next-GGUF/f5d175de2cf7f720d45d6064019a81fcf056e986/862bbb1940016983bd4c555c9c0faea35f8b558c37eff56b3bff8305ff363753"
+    },
+    {
+      "profile": {
+        "schema": 1,
+        "id": "smollm2-135m-instruct",
+        "model": {
+          "id": "smollm2-135m-instruct",
+          "revision": "5992f7257312ccae5de9f2c28f56fb89c56a3a5916a748b93a7ffe668e899411"
+        },
+        "runtime": {
+          "id": "vllm-gfx1151",
+          "revision": "39e4b1e84d56990c2c44d2b3ffc3484c6939a760dc064ae25d546267d8b799e9"
+        },
+        "alias": "smollm2-135m-instruct",
+        "settings": {
+          "context": 4096,
+          "memory_gib": 24,
+          "parallel": 1,
+          "gpu_memory_percent": 12
+        }
+      },
+      "model": {
+        "reference": {
+          "id": "smollm2-135m-instruct",
+          "revision": "5992f7257312ccae5de9f2c28f56fb89c56a3a5916a748b93a7ffe668e899411"
+        },
+        "schema": 1,
+        "name": "SmolLM2 135M Instruct",
+        "architecture": "Llama",
+        "format": "hf_snapshot",
+        "quantization": "BF16",
+        "tokenizer": "smollm2-135m-instruct",
+        "source": {
+          "kind": "hugging_face",
+          "repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+          "commit": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+          "first": "model.safetensors"
+        },
+        "files": [
+          {
+            "path": "config.json",
+            "bytes": 861,
+            "digest": "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a",
+            "role": "config"
+          },
+          {
+            "path": "generation_config.json",
+            "bytes": 132,
+            "digest": "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013",
+            "role": "config"
+          },
+          {
+            "path": "model.safetensors",
+            "bytes": 269060552,
+            "digest": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+            "role": "weights"
+          },
+          {
+            "path": "special_tokens_map.json",
+            "bytes": 655,
+            "digest": "2b7379f3ae813529281a5c602bc5a11c1d4e0a99107aaa597fe936c1e813ca52",
+            "role": "tokenizer"
+          },
+          {
+            "path": "tokenizer.json",
+            "bytes": 2104556,
+            "digest": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+            "role": "tokenizer"
+          },
+          {
+            "path": "tokenizer_config.json",
+            "bytes": 3764,
+            "digest": "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df",
+            "role": "tokenizer"
+          }
+        ],
+        "estimated_kv_bytes_per_token": null,
+        "compatibility": [
+          {
+            "runtime": {
+              "id": "vllm-gfx1151",
+              "revision": "39e4b1e84d56990c2c44d2b3ffc3484c6939a760dc064ae25d546267d8b799e9"
+            },
+            "evidence": "unknown",
+            "detail": "Representative pinned artifact. This exact host pairing still needs gfx1151 qualification."
+          }
+        ]
+      },
+      "runtime": {
+        "reference": {
+          "id": "vllm-gfx1151",
+          "revision": "39e4b1e84d56990c2c44d2b3ffc3484c6939a760dc064ae25d546267d8b799e9"
+        },
+        "schema": 1,
+        "name": "vLLM ROCm",
+        "version": "0.33.0 \u00b7 ROCm 10.0.0",
+        "image": "docker.io/kyuz0/vllm-therock-gfx1151@sha256:f8a7433d662b37b200ca19996d4013288071341ad514e66de69ea4871cfa3966",
+        "adapter": "vllm_rocm_v1",
+        "target": "gfx1151",
+        "formats": [
+          "hf_snapshot"
+        ],
+        "capabilities": [
+          "chat",
+          "api_metrics",
+          "fixed_benchmark",
+          "local_safetensors"
+        ],
+        "parameters": {
+          "context": {
+            "label": "Context (tokens)",
+            "min": 512,
+            "max": 8192,
+            "default": 4096
+          },
+          "memory_gib": {
+            "label": "Runtime budget (GiB)",
+            "min": 4,
+            "max": 124,
+            "default": 24
+          },
+          "parallel": {
+            "label": "Parallel requests",
+            "min": 1,
+            "max": 16,
+            "default": 1
+          },
+          "gpu_memory_percent": {
+            "label": "GPU-visible memory target (%)",
+            "min": 5,
+            "max": 95,
+            "default": 12
+          }
+        }
+      },
+      "model_directory": "/var/home/ai/.local/share/ai-box/models/smollm2-135m-instruct/5992f7257312ccae5de9f2c28f56fb89c56a3a5916a748b93a7ffe668e899411"
+    },
+    {
+      "profile": {
+        "schema": 1,
+        "id": "flash-next-strata-nvfp4",
+        "model": {
+          "id": "flash-next-strata-nvfp4",
+          "revision": "a4bf03a4928988d56991c34271e8a275ac6e464c4460f3928eb82e2bf7d6724e"
+        },
+        "runtime": {
+          "id": "strata-gfx1151",
+          "revision": "ace1a9b56de46ea4d730484b10459a3a80e13f8e71bdb72aee04adbf4bd7a9a7"
+        },
+        "alias": "flash-next-strata-nvfp4",
+        "settings": {
+          "context": 4096,
+          "memory_gib": 112,
+          "parallel": 1
+        }
+      },
+      "model": {
+        "reference": {
+          "id": "flash-next-strata-nvfp4",
+          "revision": "a4bf03a4928988d56991c34271e8a275ac6e464c4460f3928eb82e2bf7d6724e"
+        },
+        "schema": 1,
+        "name": "Qwen3.8 Flash Next NVFP4 GPTQ Pack",
+        "architecture": "Qwen3.8 Flash Next",
+        "format": "strata_pack",
+        "quantization": "NVFP4 GPTQ",
+        "tokenizer": "flash-next-nvfp4",
+        "source": {
+          "kind": "offline"
+        },
+        "files": [
+          {
+            "path": "dense.gguf",
+            "bytes": 5991569472,
+            "digest": "abdf74336b53d8f7ca3d99947f1eac8f19b8a544966750127cb61e561b127e3b",
+            "role": "weights"
+          },
+          {
+            "path": "embd.gguf",
+            "bytes": 1271398656,
+            "digest": "386203af9070c7b43acb24ded8922876721d97bbad1a709b25cb49d694a7f51d",
+            "role": "weights"
+          },
+          {
+            "path": "pack/dense.bin",
+            "bytes": 1538035200,
+            "digest": "974df6dcefcae85e3fd2c19fcc12eeaacaadde8261ab732d5af5af6ce2e25a7a",
+            "role": "weights"
+          },
+          {
+            "path": "pack/experts.bin",
+            "bytes": 67948118016,
+            "digest": "325e5e0d85c262a8d8278daf73b20696ec877d9a3ff584e57391fa69ad10bc64",
+            "role": "weights"
+          },
+          {
+            "path": "pack/index.txt",
+            "bytes": 93663,
+            "digest": "f62dc71e1c74a72794db54d3917bc71131cc6eae6f3dcdc3fdada48ff70f93ab",
+            "role": "config"
+          },
+          {
+            "path": "pack/native_experts.txt",
+            "bytes": 1599,
+            "digest": "615f655fb28bf60b243664860b135710bf4177b111c6be89073e780a35de1018",
+            "role": "config"
+          },
+          {
+            "path": "pack/tokenizer/chat_template.jinja",
+            "bytes": 8952,
+            "digest": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+            "role": "tokenizer"
+          },
+          {
+            "path": "pack/tokenizer/merges.txt",
+            "bytes": 3600844,
+            "digest": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9",
+            "role": "tokenizer"
+          },
+          {
+            "path": "pack/tokenizer/token_type.json",
+            "bytes": 744960,
+            "digest": "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b",
+            "role": "tokenizer"
+          },
+          {
+            "path": "pack/tokenizer/tokenizer.json",
+            "bytes": 554,
+            "digest": "87be2ac47d8bc7393b7435df6ccd276740019a393941a2585d5edce59f450c54",
+            "role": "tokenizer"
+          },
+          {
+            "path": "pack/tokenizer/vocab.json",
+            "bytes": 5737005,
+            "digest": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4",
+            "role": "tokenizer"
+          },
+          {
+            "path": "ple.gguf",
+            "bytes": 51200246176,
+            "digest": "37f89b8ce5a3425932763257c40229ec02723ad2ab14b4bbfc26a486f4725c9c",
+            "role": "weights"
+          }
+        ],
+        "estimated_kv_bytes_per_token": null,
+        "compatibility": [
+          {
+            "runtime": {
+              "id": "strata-gfx1151",
+              "revision": "ace1a9b56de46ea4d730484b10459a3a80e13f8e71bdb72aee04adbf4bd7a9a7"
+            },
+            "evidence": "unknown",
+            "detail": "Representative pinned artifact. This exact host pairing still needs gfx1151 qualification."
+          }
+        ]
+      },
+      "runtime": {
+        "reference": {
+          "id": "strata-gfx1151",
+          "revision": "ace1a9b56de46ea4d730484b10459a3a80e13f8e71bdb72aee04adbf4bd7a9a7"
+        },
+        "schema": 1,
+        "name": "Strata HIP",
+        "version": "0.2.24 \u00b7 HIP engine 0.1.72",
+        "image": "ghcr.io/niko1221/strata@sha256:9f2aa261a9f2e48731bae2afc4bb41c221ea6d5751632d2a69c907139d792b50",
+        "adapter": "strata_hip_v1",
+        "target": "gfx1151",
+        "formats": [
+          "strata_pack"
+        ],
+        "capabilities": [
+          "chat",
+          "api_metrics",
+          "fixed_benchmark",
+          "prepared_pack"
+        ],
+        "parameters": {
+          "context": {
+            "label": "Context (tokens)",
+            "min": 512,
+            "max": 131072,
+            "default": 4096
+          },
+          "memory_gib": {
+            "label": "Runtime budget (GiB)",
+            "min": 4,
+            "max": 124,
+            "default": 112
+          },
+          "parallel": {
+            "label": "Parallel requests",
+            "min": 1,
+            "max": 8,
+            "default": 1
+          }
+        }
+      },
+      "model_directory": "/var/home/ai/.local/share/ai-box/models/flash-next-strata-nvfp4/a4bf03a4928988d56991c34271e8a275ac6e464c4460f3928eb82e2bf7d6724e"
+    }
+  ]
+}

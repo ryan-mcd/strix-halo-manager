@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "id": "smollm2-135m-instruct",
+  "model": {
+    "id": "smollm2-135m-instruct",
+    "revision": "5992f7257312ccae5de9f2c28f56fb89c56a3a5916a748b93a7ffe668e899411"
+  },
+  "runtime": {
+    "id": "vllm-gfx1151",
+    "revision": "39e4b1e84d56990c2c44d2b3ffc3484c6939a760dc064ae25d546267d8b799e9"
+  },
+  "alias": "smollm2-135m-instruct",
+  "settings": {
+    "context": 4096,
+    "memory_gib": 24,
+    "parallel": 1,
+    "gpu_memory_percent": 12
+  }
+}

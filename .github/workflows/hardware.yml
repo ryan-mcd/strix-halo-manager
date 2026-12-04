@@ -1,0 +1,46 @@
+name: gfx1151 qualification
+on:
+  workflow_dispatch:
+    inputs:
+      test_commit:
+        description: Exact reviewed main-branch commit installed on the qualification machine
+        required: true
+        type: string
+      image_digest:
+        description: OCI digest of the installed console candidate
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify_request:
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Verify the requested qualification target
+        env:
+          TEST_COMMIT: ${{ inputs.test_commit }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$TEST_COMMIT" =~ ^[0-9a-f]{40}$ && "$TEST_COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+  hardware:
+    needs: verify_request
+    runs-on: [self-hosted, linux, x64, gfx1151, strix-isolated]
+    environment: gfx1151-qualification
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+        with: {persist-credentials: false}
+      - name: Run administrator-installed hardware acceptance
+        env:
+          STRIX_QUALIFIED_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          test -x /usr/local/libexec/strix-qualification
+          mkdir -p qualification
+          /usr/local/libexec/strix-qualification "$GITHUB_SHA" "$PWD/qualification"
+          python3 scripts/verify_qualification.py qualification "$GITHUB_SHA" "$STRIX_QUALIFIED_DIGEST"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with: {name: 'gfx1151-${{ github.sha }}', path: qualification, if-no-files-found: error, retention-days: 90}

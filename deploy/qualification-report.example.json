@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "commit": "REPLACE_WITH_REVIEWED_COMMIT",
+  "image_digest": "REPLACE_WITH_TESTED_OCI_DIGEST",
+  "gfx_target": "gfx1151",
+  "selinux": "Enforcing",
+  "baseline": "baseline.json",
+  "profiles": {
+    "ai_box_gguf_v1": "profile-llama.json",
+    "vllm_rocm_v1": "profile-vllm.json",
+    "strata_hip_v1": "profile-strata.json"
+  },
+  "checks": {
+    "lan_or_tailnet_browser": {"passed": false, "evidence": []},
+    "browser_and_console_restart": {"passed": false, "evidence": []},
+    "host_reboot": {"passed": false, "evidence": []},
+    "conflicting_switch_and_concurrent_inference": {"passed": false, "evidence": []},
+    "failed_load_and_recovery": {"passed": false, "evidence": []},
+    "disk_full_and_interrupted_import": {"passed": false, "evidence": []},
+    "console_state_storage_limit": {"passed": false, "evidence": []},
+    "stale_or_unavailable_telemetry": {"passed": false, "evidence": []}
+  },
+  "resources": {
+    "idle_closed": {"file": "idle-closed.json"},
+    "idle_viewer": {"file": "idle-viewer.json"},
+    "import": {"file": "import.json"},
+    "logs": {"file": "logs.json"},
+    "switch": {"file": "switch.json"}
+  }
+}

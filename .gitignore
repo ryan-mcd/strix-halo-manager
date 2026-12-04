@@ -1,0 +1,7 @@
+/target/
+/out/
+/demo-data/
+*.sqlite*
+.env
+__pycache__/
+._*

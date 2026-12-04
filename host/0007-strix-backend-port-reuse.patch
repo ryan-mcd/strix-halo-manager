@@ -1,0 +1,15 @@
+diff --git a/system_files/usr/share/ai-box/service.py b/system_files/usr/share/ai-box/service.py
+--- a/system_files/usr/share/ai-box/service.py
++++ b/system_files/usr/share/ai-box/service.py
+@@ -651,7 +651,11 @@ def console_manage(operation, args):
+         console_preflight(config)
+         # Check the actual loopback binding and shared memory after the prior runtime exited.
+         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
++            # Recently closed backend connections can still be in TIME_WAIT.
++            # Listening distinguishes an occupied endpoint without using SO_REUSEPORT.
++            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+             listener.bind(('127.0.0.1', config['port']))
++            listener.listen(1)
+         with open('/proc/meminfo') as meminfo:
+             available = next(int(line.split()[1]) for line in meminfo if line.startswith('MemAvailable:'))
+         if available < (config['memory_gib'] + config['reserve_gib']) * 1024 ** 2:

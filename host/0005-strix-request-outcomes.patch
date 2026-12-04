@@ -1,0 +1,56 @@
+diff --git a/system_files/usr/share/ai-box/service.py b/system_files/usr/share/ai-box/service.py
+--- a/system_files/usr/share/ai-box/service.py
++++ b/system_files/usr/share/ai-box/service.py
+@@ -294,8 +294,12 @@
+                  'llamacpp:prompt_tokens_total': 'prompt_counter', 'llamacpp:tokens_predicted_total': 'decode_counter'}
+         if adapter == 'strata_hip_v1':
+             names['strata:model_loaded'] = 'model_loaded'
++            names['strata:requests_total'] = 'finished_requests'
+     metrics = {}
+     seen = set()
++    outcomes = {}
++    outcome_engine = None
++    finish_reasons = {'stop', 'length', 'repetition', 'abort', 'error'}
+     for line in payload.decode('utf-8').splitlines():
+         if line.startswith('#'):
+             continue
+@@ -304,6 +308,24 @@
+             continue
+         raw, scalar = parts
+         metric = raw.split('{', 1)[0]
++        if adapter == 'vllm_rocm_v1' and metric == 'vllm:request_success_total':
++            label_text = raw.removeprefix(metric)
++            labels = re.fullmatch(r'\{((?:[a-z_]+="[A-Za-z0-9_-]+",){2}[a-z_]+="[A-Za-z0-9_-]+")\}', label_text)
++            if labels is None:
++                continue
++            values = dict(re.findall(r'([a-z_]+)="([A-Za-z0-9_-]+)"', labels.group(1)))
++            reason = values.get('finished_reason')
++            if (set(values) != {'model_name', 'engine', 'finished_reason'}
++                    or values['model_name'] != config.get('model_alias') or not values['engine'].isdigit()
++                    or reason not in finish_reasons):
++                continue
++            if reason in outcomes or (outcome_engine is not None and outcome_engine != values['engine']):
++                raise ValueError('Ambiguous request outcome counters')
++            value = float(scalar)
++            if 0 <= value < 2 ** 53 and value.is_integer():
++                outcomes[reason] = int(value)
++                outcome_engine = values['engine']
++            continue
+         if metric not in names:
+             continue
+         name = names[metric]
+@@ -319,6 +341,14 @@
+                 metrics[name] = value
+         elif 0 <= value < 2 ** 53 and value.is_integer():
+             metrics[name] = int(value)
++    if adapter == 'vllm_rocm_v1':
++        groups = {'finished': finish_reasons, 'completed': {'stop', 'length', 'repetition'},
++                  'cancelled': {'abort'}, 'failed': {'error'}}
++        if counts := {group: sum(outcomes[reason] for reason in reasons)
++                      for group, reasons in groups.items() if reasons <= outcomes.keys()}:
++            metrics['request_counts'] = counts
++    elif 'finished_requests' in metrics:
++        metrics['request_counts'] = {'finished': metrics.pop('finished_requests')}
+     return metrics
+ 
+ def console_benchmark(args):

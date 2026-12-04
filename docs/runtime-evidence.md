@@ -1,0 +1,24 @@
+# Runtime adapter candidate evidence
+
+| Item | Result |
+| --- | --- |
+| Console version and OCI manifest | 0.2.0 · `sha256:b863ef33ab30f6489cf717d415413ee5ff80f0ccd84a430a13c488056114b0f4` |
+| Linux AMD64 artifact | 2,417,387 compressed layer bytes. [OCI archive](../out/v0.2.0/strix-manager-linux-amd64.oci.tar) · [Host broker](../out/v0.2.0/helper/strix-host) · [SHA-256 checksums](../out/v0.2.0/SHA256SUMS) |
+| Host integration | Two patches applied and validated on clean `ucore-strix-halo-ai` commit `dc295c8900caebf251dd46e5ec94fe1e29438b2a`. All 79 upstream host tests and the adapter fixtures passed. [Runtime adapter patch](../host/0002-strix-runtime-adapters.patch) |
+| vLLM software verification | The actual image contains `0.33.0+strix` and the required options in its packaged CLI definitions. The real Hub client downloaded and verified six files totaling 271,170,520 bytes from the approved SmolLM2 snapshot, then reused the published directory offline. [Wheel inspection](../out/v0.2.0/vllm-cli-definition.txt) · [Import result](../out/v0.2.0/vllm-import.txt) |
+| Strata software verification | The actual 0.2.24 Terminal image passed authentication, model identity, metrics and streaming with the upstream mock engine. A separate staging fixture exercised successful atomic publication and a corrupt bundle. [Strata server probe](../scripts/probe-strata-image.py) · [Staging test](../scripts/check-offline-staging.py) |
+| Rust and browser SAST | CodeQL 2.27.6 security-extended reported zero findings. The Rust extract covered eight source files. The shipped HTML and JavaScript were byte-identical to their previous verified extract. [Rust SARIF](../out/v0.2.0/sast/rust/rust.sarif) · [JavaScript SARIF](../out/v0.2.0/sast/javascript/javascript.sarif) |
+| Console scan and SBOM | Trivy 0.77.0 reported no vulnerabilities in the exact console image or locked dependencies, and no source secrets or Containerfile configuration findings. The reports passed the local console release gate. Syft 1.45.1 generated both SPDX reports. [Scan reports](../out/v0.2.0/security) · [Image SPDX](../out/v0.2.0/security/console.spdx.json) · [Source SPDX](../out/v0.2.0/security/source.spdx.json) |
+
+The heavyweight images were scanned separately with Trivy 0.77.0. The database was updated December 2, 2026, at 2:16 p.m. Eastern and the runtime scan began that day at 8:34 p.m. Eastern. Each report includes the affected package, installed version, advisory and available fixes. [Scanner metadata](../out/v0.2.0/runtime-security/scanner.json)
+
+| Pinned image | Critical | High | Medium | Low | Finding details |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Strata Terminal 0.2.24 | 0 | 0 | 35 | 5 | Review the lower severity findings with the deployment owner. [Full report](../out/v0.2.0/runtime-security/strata.json) |
+| vLLM 0.33.0+strix | 65 | 1,017 | 2,033 | 1,930 | 1,055 Critical or High entries are for Ubuntu's `linux-libc-dev` package. The remainder affect `apt`, `libapt-pkg6.0t64`, `aiohttp`, `dnspython`, `jaraco.context`, `msgpack`, `setuptools`, `urllib3`, `wheel`, Jackson and Guava. Trivy reports fixes for 729 of the 1,082 Critical or High entries. Host kernel exposure and package applicability require independent review. [Full report](../out/v0.2.0/runtime-security/vllm.json) |
+
+The pinned vLLM image remains a development and qualification candidate. Physical gfx1151 inference, end-to-end Bifrost switching, device and sensor coverage, independent security review and maintainer release approval remain open.
+
+Grype 0.122.1 independently reported five Critical and 116 High package matches for the same vLLM digest. The five Critical rows concern FFmpeg 8.1.1 and Go components. Grype lists fixes for all five Critical and 73 High rows. Go matches used module-level coverage because the binaries lacked function symbols, so determining reachability remains part of independent triage. Both scanners identify additional high-severity matches outside kernel headers. [Grype vLLM report](../out/v0.4.0/runtime-security/vllm-grype.json) · [Grype database](../out/v0.4.0/runtime-security/grype-db.json)
+
+For llama.cpp, Trivy detected Fedora 44 and reported that its OS scanner lacked Fedora coverage. Syft cataloged 333 RPMs from the exact pinned image. Grype 0.122.1 used its Fedora feed and reported zero matches for that inventory. Its database was built December 2, 2026, at 1:27 a.m. Eastern. The feed probe found a Fedora 44 glibc advisory whose affected range ends below the installed glibc 2.43-9.fc44. [Grype report](../out/v0.4.0/runtime-security/llama-grype.json) · [RPM inventory](../out/v0.4.0/runtime-security/llama-syft.json) · [Feed probe](../out/v0.4.0/runtime-security/fedora-feed-probe.txt) · [Grype database](../out/v0.4.0/runtime-security/grype-db.json) · [Grype Fedora coverage](https://oss.anchore.com/docs/capabilities/all-os/)

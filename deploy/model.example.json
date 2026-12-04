@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "reference": {
+    "id": "qwen-flash-next-iq4-xs",
+    "revision": "9ff8687310b313ce0421490aa2043c647df7e99582db29921c5fc36249fd08b7"
+  },
+  "name": "Qwen3.8 Flash Next UD-IQ4_XS",
+  "format": "gguf",
+  "architecture": "Qwen3.8 Flash Next",
+  "quantization": "UD-IQ4_XS",
+  "tokenizer": "qwen-flash-next-gguf",
+  "source": {
+    "kind": "hugging_face",
+    "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+    "commit": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+    "first": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+  },
+  "files": [
+    {
+      "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf",
+      "digest": "93ff23a08e5cd7501f24fa16f5b415d5807d0175e04edd3ed6a7a41b601a4eef",
+      "bytes": 10946618,
+      "role": "weights"
+    },
+    {
+      "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00004.gguf",
+      "digest": "13d5dc8b93d039e4cfade5a9af7037f10c97f7ec4e53f75bd2e9ae34aae54aeb",
+      "bytes": 49604491008,
+      "role": "weights"
+    },
+    {
+      "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00004.gguf",
+      "digest": "f6b9b5934908a2043732269dd740155d0f921d0763a1dcdd3452246311651f87",
+      "bytes": 15256783680,
+      "role": "weights"
+    },
+    {
+      "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf",
+      "digest": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36",
+      "bytes": 28800138432,
+      "role": "weights"
+    }
+  ],
+  "estimated_kv_bytes_per_token": null,
+  "compatibility": []
+}

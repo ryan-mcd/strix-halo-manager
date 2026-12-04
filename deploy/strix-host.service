@@ -1,0 +1,18 @@
+[Unit]
+Description=Strix Manager restricted host broker
+
+[Service]
+ExecStartPre=/usr/bin/rm -f %t/strix-host/control.sock
+ExecStart=/usr/local/libexec/strix-host %t/strix-host/control.sock /etc/strix-manager/host.json %h/.config/strix-manager/broker-token %h/.ssh/ai-box-config
+RuntimeDirectory=strix-host
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=32
+CPUQuota=25%

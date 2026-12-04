@@ -1,0 +1,8 @@
+.git
+target
+out
+demo-data
+.env
+*.sqlite*
+._*
+**/._*

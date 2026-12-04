@@ -1,0 +1,41 @@
+{
+  "reference": {
+    "id": "strata-gfx1151",
+    "revision": "ace1a9b56de46ea4d730484b10459a3a80e13f8e71bdb72aee04adbf4bd7a9a7"
+  },
+  "schema": 1,
+  "name": "Strata HIP",
+  "version": "0.2.24 \u00b7 HIP engine 0.1.72",
+  "image": "ghcr.io/niko1221/strata@sha256:9f2aa261a9f2e48731bae2afc4bb41c221ea6d5751632d2a69c907139d792b50",
+  "adapter": "strata_hip_v1",
+  "target": "gfx1151",
+  "formats": [
+    "strata_pack"
+  ],
+  "capabilities": [
+    "chat",
+    "api_metrics",
+    "fixed_benchmark",
+    "prepared_pack"
+  ],
+  "parameters": {
+    "context": {
+      "label": "Context (tokens)",
+      "min": 512,
+      "max": 131072,
+      "default": 4096
+    },
+    "memory_gib": {
+      "label": "Runtime budget (GiB)",
+      "min": 4,
+      "max": 124,
+      "default": 112
+    },
+    "parallel": {
+      "label": "Parallel requests",
+      "min": 1,
+      "max": 8,
+      "default": 1
+    }
+  }
+}

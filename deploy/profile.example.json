@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "qwen-iq4-xs",
+  "model": {
+    "id": "qwen-flash-next-iq4-xs",
+    "revision": "9ff8687310b313ce0421490aa2043c647df7e99582db29921c5fc36249fd08b7"
+  },
+  "runtime": {
+    "id": "llama-vulkan",
+    "revision": "9ffbd1267620ad0107587e9d0e8984f6bf1ba6ddc76d5c57836f60d57e100875"
+  },
+  "alias": "qwen-iq4-xs",
+  "settings": {
+    "context": 4096,
+    "memory_gib": 104
+  }
+}

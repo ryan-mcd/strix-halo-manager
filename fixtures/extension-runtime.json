@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "reference": {
+    "id": "fixture-alt",
+    "revision": "eb76dba6104fa1895d1b0e4550304aa94ab9d1f78590345983217750d81e3316"
+  },
+  "name": "Sample extension runtime",
+  "version": "1.0 fixture",
+  "image": "example.invalid/strix/fixture-alt@sha256:3d86eb0436adc4794096bbc6a675b45dc47e37f94671dda10dad40f53723aa2a",
+  "adapter": "mock_v1",
+  "target": "cpu",
+  "formats": [
+    "fixture"
+  ],
+  "capabilities": [
+    "chat",
+    "fixture_benchmark"
+  ],
+  "parameters": {
+    "context": {
+      "label": "Context (tokens)",
+      "min": 512,
+      "max": 8192,
+      "default": 4096
+    },
+    "workers": {
+      "label": "Workers",
+      "min": 1,
+      "max": 4,
+      "default": 1
+    }
+  }
+}

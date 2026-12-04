@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "flash-next-strata-nvfp4",
+  "model": {
+    "id": "flash-next-strata-nvfp4",
+    "revision": "a4bf03a4928988d56991c34271e8a275ac6e464c4460f3928eb82e2bf7d6724e"
+  },
+  "runtime": {
+    "id": "strata-gfx1151",
+    "revision": "ace1a9b56de46ea4d730484b10459a3a80e13f8e71bdb72aee04adbf4bd7a9a7"
+  },
+  "alias": "flash-next-strata-nvfp4",
+  "settings": {
+    "context": 4096,
+    "memory_gib": 112,
+    "parallel": 1
+  }
+}

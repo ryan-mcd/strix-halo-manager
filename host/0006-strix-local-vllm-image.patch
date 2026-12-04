@@ -1,0 +1,88 @@
+diff --git a/system_files/usr/bin/ai-box b/system_files/usr/bin/ai-box
+--- a/system_files/usr/bin/ai-box
++++ b/system_files/usr/bin/ai-box
+@@ -267,6 +267,18 @@
+     return report
+ 
+ 
++def acquire_runtime_image(config, **kwargs):
++    image = config['image']
++    repository, _, digest = image.partition('@')
++    if config.get('adapter') == 'vllm_rocm_v1' and repository == runtime_adapter().LOCAL_VLLM:
++        kwargs['capture_output'] = True
++        result = run(['podman', 'image', 'inspect', '--format', '{{.Digest}}', image], **kwargs)
++        if result.stdout.strip() != digest:
++            fail('The locally loaded vLLM image does not match the approved digest')
++    else:
++        run(['podman', 'pull', image], **kwargs)
++
++
+ def install(config, start):
+     c=validated(read_config(config))
+     report=doctor()
+@@ -281,8 +293,7 @@
+     if 'adapter' in c and (not Path('/dev/kfd').is_char_device() or not os.access('/dev/kfd', os.R_OK | os.W_OK)):
+         fail('ROCm requires serving-account access to /dev/kfd')
+     verify_model_files(c)
+-    # Pulling by digest guarantees the content identity, not the publisher identity.
+-    run(['podman','pull',c['image']])
++    acquire_runtime_image(c)
+     directory=Path.home()/'.config/ai-box'
+     if directory.is_symlink():
+         fail('Private config directory must not be a symlink')
+@@ -301,7 +312,7 @@
+     if 'adapter' in c:
+         adapter = runtime_adapter()
+         command, code = adapter.image_probe(c)
+-        run(['podman', 'run', '--rm', '--network=none', '--read-only', '--cap-drop=all',
++        run(['podman', 'run', '--rm', '--pull=never', '--network=none', '--read-only', '--cap-drop=all',
+              '--security-opt=no-new-privileges', '--entrypoint', command, c['image'], '-c', code],
+             capture_output=True, timeout=60)
+     else:
+diff --git a/system_files/usr/share/ai-box/service.py b/system_files/usr/share/ai-box/service.py
+--- a/system_files/usr/share/ai-box/service.py
++++ b/system_files/usr/share/ai-box/service.py
+@@ -644,7 +644,7 @@
+     config = console_config(args['config'])
+     if operation == 'console_preflight':
+         console_preflight(config)
+-        runtime.run(['podman', 'pull', config['image']], capture_output=True, timeout=900)
++        runtime.acquire_runtime_image(config, capture_output=True, timeout=900)
+     elif operation == 'console_load':
+         if status()['service']['ActiveState'] not in {'inactive', 'failed'}:
+             raise ValueError('Unload the existing service before a console load')
+diff --git a/system_files/usr/share/ai-box/console_runtime.py b/system_files/usr/share/ai-box/console_runtime.py
+--- a/system_files/usr/share/ai-box/console_runtime.py
++++ b/system_files/usr/share/ai-box/console_runtime.py
+@@ -9,6 +9,7 @@
+ VLLM = 'vllm_rocm_v1'
+ STRATA = 'strata_hip_v1'
+ IMAGES = {VLLM: 'docker.io/kyuz0/vllm-therock-gfx1151', STRATA: 'ghcr.io/niko1221/strata'}
++LOCAL_VLLM = 'localhost/strix-manager/vllm-rocm'
+ STRATA_ENGINE = '/opt/strata/components/engine/0.1.72-linux-x86_64-hip-halo/strata'
+ STRATA_SERVER = '/opt/strata/terminal/serve/server.py'
+ INTERPRETERS = {VLLM: '/opt/venv/bin/python', STRATA: '/opt/strata/terminal/python/bin/python3'}
+@@ -38,7 +39,9 @@
+     if not supported(config) or set(config) != expected:
+         raise ValueError('Invalid ROCm adapter fields')
+     c = dict(config)
+-    if not isinstance(c['image'], str) or not re.fullmatch(re.escape(IMAGES[adapter]) + r'@sha256:[0-9a-f]{64}', c['image']):
++    repositories = (IMAGES[adapter], LOCAL_VLLM) if adapter == VLLM else (IMAGES[adapter],)
++    if not isinstance(c['image'], str) or not any(
++            re.fullmatch(re.escape(repo) + r'@sha256:[0-9a-f]{64}', c['image']) for repo in repositories):
+         raise ValueError('Runtime image must use the approved adapter repository and an immutable digest')
+     root = Path.home().resolve() / '.local/share/ai-box/models'
+     model_dir = c['model_dir']
+@@ -209,9 +212,10 @@ def render_parts(c, home, key):
+         mounts.append(f'Volume={state / "strata.json"}:/run/ai-box-strata.json:ro,Z')
+         # Replace the image's writable data volume with private temporary storage.
+         mounts.append('Tmpfs=/data:rw,nodev,nosuid,size=64m')
++    gpu_binding = 'HIP_VISIBLE_DEVICES=0' if adapter == VLLM else 'ROCR_VISIBLE_DEVICES=0'
+-    return '\n'.join(['AddDevice=/dev/kfd', 'ShmSize=1g', *mounts,
++    return '\n'.join(['User=%U:%G', 'AddDevice=/dev/kfd', 'ShmSize=1g', *mounts,
+                       'Environment=HOME=/tmp XDG_CACHE_HOME=/cache VLLM_CACHE_ROOT=/cache/vllm',
+-                      'Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONNOUSERSITE=1 ROCR_VISIBLE_DEVICES=0',
++                      'Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONNOUSERSITE=1 ' + gpu_binding,
+                       f'Entrypoint={INTERPRETERS[adapter]}', 'Exec=' + ' '.join(argv)]), state, cache
+ 
+ 

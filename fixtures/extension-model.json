@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "reference": {
+    "id": "fixture-extension",
+    "revision": "955c69e63a84b5dd3ad3becc8a251d5e84cc1849b0b3bb4369c8f8f519731d6e"
+  },
+  "name": "Post-install example",
+  "architecture": "synthetic",
+  "format": "fixture",
+  "quantization": "none",
+  "tokenizer": "fixture-v1",
+  "source": {
+    "kind": "offline"
+  },
+  "files": [
+    {
+      "path": "model.bin",
+      "digest": "a7b344b526a7e7aa487e6662853a2af7aac00f289ea8c4aa6c6b09cdd05d5030",
+      "bytes": 42,
+      "role": "weights"
+    }
+  ],
+  "estimated_kv_bytes_per_token": 1024,
+  "compatibility": [
+    {
+      "runtime": {
+        "id": "fixture-alt",
+        "revision": "eb76dba6104fa1895d1b0e4550304aa94ab9d1f78590345983217750d81e3316"
+      },
+      "evidence": "simulated",
+      "detail": "Deterministic smoke fixture"
+    }
+  ]
+}

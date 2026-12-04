@@ -1,0 +1,100 @@
+{
+  "reference": {
+    "id": "flash-next-strata-nvfp4",
+    "revision": "a4bf03a4928988d56991c34271e8a275ac6e464c4460f3928eb82e2bf7d6724e"
+  },
+  "schema": 1,
+  "name": "Qwen3.8 Flash Next NVFP4 GPTQ Pack",
+  "architecture": "Qwen3.8 Flash Next",
+  "format": "strata_pack",
+  "quantization": "NVFP4 GPTQ",
+  "tokenizer": "flash-next-nvfp4",
+  "source": {
+    "kind": "offline"
+  },
+  "files": [
+    {
+      "path": "dense.gguf",
+      "bytes": 5991569472,
+      "digest": "abdf74336b53d8f7ca3d99947f1eac8f19b8a544966750127cb61e561b127e3b",
+      "role": "weights"
+    },
+    {
+      "path": "embd.gguf",
+      "bytes": 1271398656,
+      "digest": "386203af9070c7b43acb24ded8922876721d97bbad1a709b25cb49d694a7f51d",
+      "role": "weights"
+    },
+    {
+      "path": "pack/dense.bin",
+      "bytes": 1538035200,
+      "digest": "974df6dcefcae85e3fd2c19fcc12eeaacaadde8261ab732d5af5af6ce2e25a7a",
+      "role": "weights"
+    },
+    {
+      "path": "pack/experts.bin",
+      "bytes": 67948118016,
+      "digest": "325e5e0d85c262a8d8278daf73b20696ec877d9a3ff584e57391fa69ad10bc64",
+      "role": "weights"
+    },
+    {
+      "path": "pack/index.txt",
+      "bytes": 93663,
+      "digest": "f62dc71e1c74a72794db54d3917bc71131cc6eae6f3dcdc3fdada48ff70f93ab",
+      "role": "config"
+    },
+    {
+      "path": "pack/native_experts.txt",
+      "bytes": 1599,
+      "digest": "615f655fb28bf60b243664860b135710bf4177b111c6be89073e780a35de1018",
+      "role": "config"
+    },
+    {
+      "path": "pack/tokenizer/chat_template.jinja",
+      "bytes": 8952,
+      "digest": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/merges.txt",
+      "bytes": 3600844,
+      "digest": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/token_type.json",
+      "bytes": 744960,
+      "digest": "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/tokenizer.json",
+      "bytes": 554,
+      "digest": "87be2ac47d8bc7393b7435df6ccd276740019a393941a2585d5edce59f450c54",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/vocab.json",
+      "bytes": 5737005,
+      "digest": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4",
+      "role": "tokenizer"
+    },
+    {
+      "path": "ple.gguf",
+      "bytes": 51200246176,
+      "digest": "37f89b8ce5a3425932763257c40229ec02723ad2ab14b4bbfc26a486f4725c9c",
+      "role": "weights"
+    }
+  ],
+  "estimated_kv_bytes_per_token": null,
+  "compatibility": [
+    {
+      "runtime": {
+        "id": "strata-gfx1151",
+        "revision": "ace1a9b56de46ea4d730484b10459a3a80e13f8e71bdb72aee04adbf4bd7a9a7"
+      },
+      "evidence": "unknown",
+      "detail": "Representative pinned artifact. This exact host pairing still needs gfx1151 qualification."
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "models": [
+    {
+      "schema": 1,
+      "reference": {
+        "id": "fixture-model",
+        "revision": "e6954ed9cce48114b2875996c433c4ada96795c4f7b5401b3ed7578086bbe242"
+      },
+      "name": "Verification fixture",
+      "architecture": "synthetic",
+      "format": "fixture",
+      "quantization": "none",
+      "tokenizer": "fixture-v1",
+      "source": {
+        "kind": "offline"
+      },
+      "files": [
+        {
+          "path": "model.bin",
+          "digest": "a7b344b526a7e7aa487e6662853a2af7aac00f289ea8c4aa6c6b09cdd05d5030",
+          "bytes": 42,
+          "role": "weights"
+        }
+      ],
+      "estimated_kv_bytes_per_token": 1024,
+      "compatibility": [
+        {
+          "runtime": {
+            "id": "fixture",
+            "revision": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"
+          },
+          "evidence": "simulated",
+          "detail": "Deterministic smoke fixture"
+        }
+      ]
+    }
+  ],
+  "runtimes": [
+    {
+      "schema": 1,
+      "reference": {
+        "id": "fixture",
+        "revision": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"
+      },
+      "name": "Mock runtime",
+      "version": "1.0 fixture",
+      "image": "example.invalid/strix/fixture@sha256:135d5dc29a4f031ed890d738f62f4986f40eaf9726abe0cb6c380ea289176185",
+      "adapter": "mock_v1",
+      "target": "cpu",
+      "formats": [
+        "fixture"
+      ],
+      "capabilities": [
+        "chat",
+        "fixture_benchmark"
+      ],
+      "parameters": {
+        "context": {
+          "label": "Context (tokens)",
+          "min": 512,
+          "max": 16384,
+          "default": 2048
+        }
+      }
+    }
+  ]
+}

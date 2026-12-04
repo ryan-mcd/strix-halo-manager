@@ -1,0 +1,96 @@
+diff --git a/system_files/usr/share/ai-box/service.py b/system_files/usr/share/ai-box/service.py
+--- a/system_files/usr/share/ai-box/service.py
++++ b/system_files/usr/share/ai-box/service.py
+@@ -9,7 +9,9 @@
+ import os
+ from pathlib import Path
+ import re
++import select
+ import shutil
++import signal
+ import socket
+ import subprocess
+ import sys
+@@ -42,6 +44,7 @@
+ REVISION = re.compile(r'[0-9a-f]{40}\Z')
+ REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
+ MAX_REQUEST = 1024 * 1024
++IMPORT_PRELUDE = b'STRIX-IMPORT/1\n'
+ 
+ 
+ def fields(value, names):
+@@ -678,19 +681,59 @@
+         os.close(descriptor)
+ 
+ 
+-def main():
++def supervised_import(request):
++    fields(request, {'operation', 'args'})
++    if request['operation'] != 'console_import':
++        raise ValueError('The import channel only accepts an approved import')
++    with operation_lock(request):
++        # Read the cancellation byte only after this acknowledgement. The
++        # broker has sent the request line and will keep the channel open.
++        sys.stdout.buffer.write(b'\x01')
++        sys.stdout.buffer.flush()
++        arguments = [sys.executable, '-I', str(Path(__file__).resolve()), '--import-worker']
++        with subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++                              stderr=subprocess.DEVNULL, start_new_session=True) as worker:
++            payload = json.dumps(request).encode()
++            while True:
++                try:
++                    response, _ = worker.communicate(payload, timeout=0.25)
++                except subprocess.TimeoutExpired:
++                    payload = None
++                else:
++                    return json.loads(response, object_pairs_hook=unique)
++                ready, _, _ = select.select([sys.stdin.fileno()], [], [], 0)
++                if ready and os.read(sys.stdin.fileno(), 1) in (b'', b'\x01') and worker.poll() is None:
++                    try:
++                        os.killpg(worker.pid, signal.SIGKILL)
++                    except ProcessLookupError:
++                        continue
++                    worker.communicate()
++                    if worker.returncode == -signal.SIGKILL:
++                        return {'ok': True, 'result': {'cancelled': True}}
++
++
++def main(worker=False):
+     os.umask(0o077)
+     try:
+         if os.geteuid() == 0:
+             raise ValueError('Management operations require the unprivileged inference account')
+-        payload = sys.stdin.buffer.read(MAX_REQUEST + 1)
++        prefix = sys.stdin.buffer.readline(MAX_REQUEST + 1)
++        supervised = not worker and prefix == IMPORT_PRELUDE
++        payload = (sys.stdin.buffer.readline(MAX_REQUEST + 1) if supervised else
++                   prefix + sys.stdin.buffer.read(MAX_REQUEST + 1 - len(prefix)))
+         if len(payload) > MAX_REQUEST:
+             raise ValueError('Management request exceeds the size limit')
+         request = json.loads(payload, object_pairs_hook=unique)
+-        # Helper output may contain progress, but the RPC response is one JSON object.
+-        with operation_lock(request), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+-            result = dispatch(request)
+-        response = {'ok': True, 'result': result}
++        if supervised:
++            response = supervised_import(request)
++        else:
++            if worker and request.get('operation') != 'console_import':
++                raise ValueError('The import worker only accepts an approved import')
++            lock = contextlib.nullcontext() if worker else operation_lock(request)
++            # Helper output may contain progress, but the RPC response is one JSON object.
++            with lock, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
++                result = dispatch(request)
++            response = {'ok': True, 'result': result}
+     except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError, StopIteration, subprocess.SubprocessError) as error:
+         response = {'ok': False, 'error': str(error)}
+     print(json.dumps(response))
+@@ -698,4 +741,7 @@
+ 
+ 
+ if __name__ == '__main__':
+-    sys.exit(main())
++    arguments = sys.argv[1:]
++    if arguments not in ([], ['--import-worker']):
++        sys.exit('Invalid management arguments')
++    sys.exit(main(worker=bool(arguments)))

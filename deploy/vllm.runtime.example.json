@@ -1,0 +1,47 @@
+{
+  "reference": {
+    "id": "vllm-gfx1151",
+    "revision": "39e4b1e84d56990c2c44d2b3ffc3484c6939a760dc064ae25d546267d8b799e9"
+  },
+  "schema": 1,
+  "name": "vLLM ROCm",
+  "version": "0.33.0 \u00b7 ROCm 10.0.0",
+  "image": "docker.io/kyuz0/vllm-therock-gfx1151@sha256:f8a7433d662b37b200ca19996d4013288071341ad514e66de69ea4871cfa3966",
+  "adapter": "vllm_rocm_v1",
+  "target": "gfx1151",
+  "formats": [
+    "hf_snapshot"
+  ],
+  "capabilities": [
+    "chat",
+    "api_metrics",
+    "fixed_benchmark",
+    "local_safetensors"
+  ],
+  "parameters": {
+    "context": {
+      "label": "Context (tokens)",
+      "min": 512,
+      "max": 8192,
+      "default": 4096
+    },
+    "memory_gib": {
+      "label": "Runtime budget (GiB)",
+      "min": 4,
+      "max": 124,
+      "default": 24
+    },
+    "parallel": {
+      "label": "Parallel requests",
+      "min": 1,
+      "max": 16,
+      "default": 1
+    },
+    "gpu_memory_percent": {
+      "label": "GPU-visible memory target (%)",
+      "min": 5,
+      "max": 95,
+      "default": 12
+    }
+  }
+}

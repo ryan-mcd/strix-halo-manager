@@ -1,0 +1,48 @@
+[Unit]
+Description=Strix Manager HTTPS-proxied administration
+Wants=strix-host.service
+After=strix-host.service
+
+[Container]
+# Replace with the human-approved OCI manifest digest and pre-pull as the operator.
+Image=localhost/strix-manager@sha256:REPLACE
+Pull=never
+ContainerName=strix-manager
+UserNS=keep-id:uid=65532,gid=65532
+User=65532:65532
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+RunInit=true
+PidsLimit=64
+HealthCmd=["/strix-manager","healthcheck"]
+HealthInterval=30s
+HealthTimeout=3s
+Network=pasta:--no-map-gw,--map-guest-addr,none
+PublishPort=127.0.0.1:8090:8090
+# Map the dedicated state volume to the process identity in this user namespace.
+Volume=strix-manager.volume:/state:Z,U
+Volume=%t/strix-host:/host:ro,z
+Volume=%h/.config/strix-manager/catalog.json:/catalog.json:ro,Z
+Secret=strix-operator,type=mount,target=strix-operator,uid=65532,gid=65532,mode=0400
+Secret=strix-viewer,type=mount,target=strix-viewer,uid=65532,gid=65532,mode=0400
+Secret=strix-broker,type=mount,target=strix-broker,uid=65532,gid=65532,mode=0400
+EnvironmentFile=%h/.config/strix-manager/console.env
+Environment=STRIX_LISTEN=0.0.0.0:8090
+Environment=STRIX_STATE=/state STRIX_CATALOG_FILE=/catalog.json
+Environment=STRIX_SOCKET=/host/control.sock
+Environment=STRIX_OPERATOR_FILE=/run/secrets/strix-operator
+Environment=STRIX_VIEWER_FILE=/run/secrets/strix-viewer
+Environment=STRIX_BROKER_TOKEN_FILE=/run/secrets/strix-broker
+
+[Service]
+Restart=on-failure
+# Podman's init reports a normal SIGTERM as 128 + 15 when systemd stops it.
+SuccessExitStatus=143
+TimeoutStartSec=60
+MemoryMax=128M
+MemorySwapMax=0
+CPUQuota=25%
+
+[Install]
+WantedBy=default.target

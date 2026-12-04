@@ -1,0 +1,461 @@
+use crate::{
+    domain::{Action, Model, Profile, Revision, Runtime},
+    now,
+    telemetry::{Benchmark, Sample},
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{io, path::Path, time::Duration};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Debug, Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub action: Action,
+    pub phase: String,
+    pub error: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+    pub cancel: bool,
+}
+
+#[derive(Serialize)]
+pub struct JobEvent {
+    pub timestamp: i64,
+    pub role: String,
+    pub event: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Deployment {
+    pub desired: Option<String>,
+    pub active: Option<String>,
+    pub last_good: Option<String>,
+    pub previous_good: Option<String>,
+    pub last_failure: Option<String>,
+}
+
+pub struct Store(Connection);
+
+fn parse<T: DeserializeOwned>(data: String) -> rusqlite::Result<T> {
+    serde_json::from_str(&data).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+impl Store {
+    pub fn open(path: &Path, recover: bool) -> Result<Self> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA journal_size_limit = 4194304; PRAGMA wal_autocheckpoint = 64; PRAGMA foreign_keys = ON;")?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > 1 {
+            return Err(io::Error::other("database schema is newer than this binary").into());
+        }
+        if version == 0 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("migration-v1.sql"))?;
+            tx.commit()?;
+        }
+        db.execute_batch("PRAGMA max_page_count = 24576;")?;
+        if recover {
+            let tx = db.transaction()?;
+            let timestamp = now();
+            if tx.execute(
+                "INSERT INTO audit(timestamp,role,event,job)
+                 SELECT ?1,'system','interrupted_reconcile_host',id FROM jobs
+                 WHERE phase NOT IN ('queued','succeeded','failed','cancelled')",
+                [timestamp],
+            )? > 0
+            {
+                tx.execute(
+                    "UPDATE deployment SET active=NULL, last_failure='interrupted_reconcile_host'
+                     WHERE singleton=1 AND EXISTS (
+                         SELECT 1 FROM jobs WHERE phase NOT IN ('queued','succeeded','failed','cancelled')
+                         AND json_extract(action,'$.action') IN ('activate','stop','rollback')
+                     )",
+                    [],
+                )?;
+                tx.execute("UPDATE jobs SET phase='failed', error='interrupted_reconcile_host', updated=?1 WHERE phase NOT IN ('queued','succeeded','failed','cancelled')", [timestamp])?;
+                audit(&tx, "system", "recovered", None)?;
+            }
+            tx.commit()?;
+        }
+        Ok(Self(db))
+    }
+
+    fn save<T: Serialize>(&mut self, kind: &str, key: &str, data: &T) -> Result<bool> {
+        let payload = serde_json::to_string(data)?;
+        let tx = self.0.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT data FROM catalog WHERE kind=?1 AND key=?2",
+                params![kind, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            return Ok(existing == payload);
+        }
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM catalog WHERE kind=?1",
+            [kind],
+            |row| row.get(0),
+        )?;
+        if count >= 256 {
+            return Err(io::Error::other("catalog capacity reached").into());
+        }
+        tx.execute(
+            "INSERT INTO catalog(kind,key,data) VALUES (?1,?2,?3)",
+            params![kind, key, payload],
+        )?;
+        audit(&tx, "operator", kind, None)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn get<T: DeserializeOwned>(&self, kind: &str, key: &str) -> Result<Option<T>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT data FROM catalog WHERE kind=?1 AND key=?2",
+                params![kind, key],
+                |row| parse(row.get(0)?),
+            )
+            .optional()?)
+    }
+
+    fn list<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT data FROM catalog WHERE kind=?1 ORDER BY key")?;
+        Ok(statement
+            .query_map([kind], |row| parse(row.get(0)?))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_model(&mut self, model: &Model) -> Result<bool> {
+        self.save("model", &model.reference.key(), model)
+    }
+    pub fn save_runtime(&mut self, runtime: &Runtime) -> Result<bool> {
+        self.save("runtime", &runtime.reference.key(), runtime)
+    }
+    pub fn save_profile(&mut self, profile: &Profile) -> Result<bool> {
+        self.save("profile", &profile.id, profile)
+    }
+    pub fn model(&self, reference: &Revision) -> Result<Option<Model>> {
+        self.get("model", &reference.key())
+    }
+    pub fn runtime(&self, reference: &Revision) -> Result<Option<Runtime>> {
+        self.get("runtime", &reference.key())
+    }
+    pub fn profile(&self, id: &str) -> Result<Option<Profile>> {
+        self.get("profile", id)
+    }
+    pub fn models(&self) -> Result<Vec<Model>> {
+        self.list("model")
+    }
+    pub fn runtimes(&self) -> Result<Vec<Runtime>> {
+        self.list("runtime")
+    }
+    pub fn profiles(&self) -> Result<Vec<Profile>> {
+        self.list("profile")
+    }
+
+    pub fn enqueue(&mut self, key: &str, action: &Action) -> Result<Enqueue> {
+        let data = serde_json::to_string(action)?;
+        let tx = self.0.transaction()?;
+        if let Some((id, old)) = tx
+            .query_row(
+                "SELECT id,action FROM jobs WHERE request_key=?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(if old == data {
+                Enqueue::Accepted(id)
+            } else {
+                Enqueue::Conflict
+            });
+        }
+        let pending: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE phase NOT IN ('succeeded','failed','cancelled')",
+            [],
+            |row| row.get(0),
+        )?;
+        if pending >= 16 {
+            return Ok(Enqueue::Full);
+        }
+        let timestamp = now();
+        tx.execute("INSERT INTO jobs (request_key, action, phase, created, updated) VALUES (?1,?2,'queued',?3,?3)", params![key,data,timestamp])?;
+        let id = tx.last_insert_rowid();
+        audit(&tx, "operator", "queued", Some(id))?;
+        tx.commit()?;
+        Ok(Enqueue::Accepted(id))
+    }
+
+    pub fn claim(&mut self) -> Result<Option<Job>> {
+        let tx = self.0.transaction()?;
+        let job = tx.query_row("SELECT id,action,phase,error,created,updated,cancel FROM jobs WHERE phase='queued' ORDER BY id LIMIT 1", [], read_job).optional()?;
+        if let Some(job) = &job {
+            let phase = match job.action {
+                Action::Import { .. } => "fetching",
+                Action::Benchmark => "benchmarking",
+                _ => "preparing",
+            };
+            tx.execute(
+                "UPDATE jobs SET phase=?2, updated=?3 WHERE id=?1",
+                params![job.id, phase, now()],
+            )?;
+            audit(&tx, "system", phase, Some(job.id))?;
+        }
+        tx.commit()?;
+        Ok(job)
+    }
+
+    pub fn jobs(&self) -> Result<Vec<Job>> {
+        let mut statement = self.0.prepare("SELECT id,action,phase,error,created,updated,cancel FROM jobs ORDER BY id DESC LIMIT 40")?;
+        Ok(statement
+            .query_map([], read_job)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn job_log(&self, id: i64) -> Result<Option<(Job, Vec<JobEvent>)>> {
+        let job = self
+            .0
+            .query_row(
+                "SELECT id,action,phase,error,created,updated,cancel FROM jobs WHERE id=?1",
+                [id],
+                read_job,
+            )
+            .optional()?;
+        let Some(job) = job else {
+            return Ok(None);
+        };
+        let mut statement = self.0.prepare(
+            "SELECT timestamp,role,event FROM (
+                SELECT id,timestamp,role,event FROM audit WHERE job=?1 ORDER BY id DESC LIMIT 32
+            ) ORDER BY id",
+        )?;
+        let events = statement
+            .query_map([id], |row| {
+                Ok(JobEvent {
+                    timestamp: row.get(0)?,
+                    role: row.get(1)?,
+                    event: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some((job, events)))
+    }
+
+    pub fn job_event(&mut self, id: i64, event: &str) -> Result<()> {
+        let tx = self.0.transaction()?;
+        audit(&tx, "system", event, Some(id))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, id: i64) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let job: Option<(String, bool)> = tx
+            .query_row("SELECT phase,cancel FROM jobs WHERE id=?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let Some((phase, requested)) = job else {
+            return Ok(false);
+        };
+        match phase.as_str() {
+            "cancelled" => return Ok(true),
+            "queued" | "fetching" => {}
+            _ => return Ok(false),
+        }
+        if !requested {
+            let (phase, event) = if phase == "queued" {
+                ("cancelled", "cancelled")
+            } else {
+                ("fetching", "cancellation_requested")
+            };
+            tx.execute(
+                "UPDATE jobs SET phase=?2, cancel=1, updated=?3 WHERE id=?1",
+                params![id, phase, now()],
+            )?;
+            audit(&tx, "operator", event, Some(id))?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn cancel_requested(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row("SELECT cancel FROM jobs WHERE id=?1", [id], |row| {
+                row.get(0)
+            })?)
+    }
+
+    pub fn phase(&mut self, id: i64, phase: &str, error: Option<&str>) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "UPDATE jobs SET phase=?2, error=?3, updated=?4 WHERE id=?1",
+            params![id, phase, error, now()],
+        )?;
+        audit(&tx, "system", phase, Some(id))?;
+        if matches!(phase, "succeeded" | "failed" | "cancelled") {
+            tx.execute("DELETE FROM jobs WHERE id < (SELECT COALESCE(MAX(id),0)-4096 FROM jobs) AND phase IN ('succeeded','failed','cancelled') AND updated < ?1", [now()-86_400])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn deployment(&self) -> Result<Deployment> {
+        Ok(self.0.query_row("SELECT desired,active,last_good,previous_good,last_failure FROM deployment WHERE singleton=1", [], |row| Ok(Deployment {
+            desired:row.get(0)?, active:row.get(1)?, last_good:row.get(2)?, previous_good:row.get(3)?, last_failure:row.get(4)?,
+        }))?)
+    }
+
+    pub fn desire(&mut self, profile: Option<&str>) -> Result<()> {
+        self.0.execute(
+            "UPDATE deployment SET desired=?1 WHERE singleton=1",
+            [profile],
+        )?;
+        Ok(())
+    }
+
+    pub fn observe(&mut self, profile: Option<&str>) -> Result<()> {
+        self.0.execute(
+            "UPDATE deployment SET active=?1 WHERE singleton=1 AND active IS NOT ?1",
+            [profile],
+        )?;
+        Ok(())
+    }
+
+    pub fn ready(&mut self, profile: &str) -> Result<()> {
+        self.0.execute("UPDATE deployment SET active=?1, desired=?1, previous_good=CASE WHEN last_good IS NOT ?1 THEN last_good ELSE previous_good END, last_good=?1, last_failure=NULL WHERE singleton=1", [profile])?;
+        Ok(())
+    }
+
+    pub fn failed_switch(&mut self, restored: Option<&str>, code: &'static str) -> Result<()> {
+        self.0.execute(
+            "UPDATE deployment SET desired=?1, active=?1, last_failure=?2 WHERE singleton=1",
+            params![restored, code],
+        )?;
+        Ok(())
+    }
+
+    pub fn imported(&self, model: &Revision) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM imports WHERE model=?1)",
+            [model.key()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn mark_imported(&mut self, model: &Revision) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO imports(model, verified_at) VALUES (?1, ?2)",
+            params![model.key(), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn imports(&self) -> Result<Vec<String>> {
+        let mut statement = self.0.prepare("SELECT model FROM imports ORDER BY model")?;
+        Ok(statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn sample(&mut self, sample: &Sample) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO telemetry(timestamp, data) VALUES (?1,?2)",
+            params![sample.timestamp, serde_json::to_string(sample)?],
+        )?;
+        tx.execute(
+            "DELETE FROM telemetry WHERE timestamp < ?1",
+            [sample.timestamp - 86_400],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn history(&self) -> Result<Vec<Sample>> {
+        let mut statement = self.0.prepare("SELECT data FROM (SELECT timestamp,data FROM telemetry ORDER BY timestamp DESC LIMIT 120) ORDER BY timestamp")?;
+        Ok(statement
+            .query_map([], |row| parse(row.get(0)?))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_benchmark(&mut self, job: i64, value: &Benchmark) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "INSERT INTO benchmarks(job,data) VALUES (?1,?2)",
+            params![job, serde_json::to_string(value)?],
+        )?;
+        tx.execute("DELETE FROM benchmarks WHERE job NOT IN (SELECT job FROM benchmarks ORDER BY job DESC LIMIT 100)", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn benchmarks(&self) -> Result<Vec<Benchmark>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT data FROM benchmarks ORDER BY job DESC LIMIT 20")?;
+        Ok(statement
+            .query_map([], |row| parse(row.get(0)?))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn backup(&self, path: &Path) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        let result = self.0.backup(
+            rusqlite::MAIN_DB,
+            path,
+            None::<fn(rusqlite::backup::Progress)>,
+        );
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result.map_err(Into::into)
+    }
+}
+
+fn read_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: row.get(0)?,
+        action: parse(row.get(1)?)?,
+        phase: row.get(2)?,
+        error: row.get(3)?,
+        created: row.get(4)?,
+        updated: row.get(5)?,
+        cancel: row.get(6)?,
+    })
+}
+
+fn audit(tx: &Transaction<'_>, role: &str, event: &str, job: Option<i64>) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO audit(timestamp,role,event,job) VALUES (?1,?2,?3,?4)",
+        params![now(), role, event, job],
+    )?;
+    tx.execute(
+        "DELETE FROM audit WHERE id < (SELECT COALESCE(MAX(id),0)-4096 FROM audit)",
+        [],
+    )?;
+    Ok(())
+}
+
+pub enum Enqueue {
+    Accepted(i64),
+    Conflict,
+    Full,
+}

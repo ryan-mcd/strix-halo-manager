@@ -1,0 +1,30 @@
+name: Rescan approved image
+on:
+  schedule:
+    - cron: '34 8 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  rescan:
+    runs-on: ubuntu-24.04
+    env:
+      APPROVED_DIGEST_REF: ${{ vars.APPROVED_DIGEST_REF }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+        with: {persist-credentials: false}
+      - env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$APPROVED_DIGEST_REF" =~ ^ghcr\.io/[a-z0-9-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]
+          mkdir -p out/rescan
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          skopeo copy --preserve-digests "docker://$APPROVED_DIGEST_REF" oci-archive:out/approved.oci.tar
+          [[ "${APPROVED_DIGEST_REF##*@}" == "$(python3 scripts/oci_manifest.py out/approved.oci.tar | jq -er .digest)" ]]
+          scripts/scan-candidate.sh out/approved.oci.tar out/rescan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with: {name: 'rescan-${{ github.run_id }}', path: out/rescan, if-no-files-found: error, retention-days: 90}

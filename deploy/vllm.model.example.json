@@ -1,0 +1,67 @@
+{
+  "reference": {
+    "id": "smollm2-135m-instruct",
+    "revision": "5992f7257312ccae5de9f2c28f56fb89c56a3a5916a748b93a7ffe668e899411"
+  },
+  "schema": 1,
+  "name": "SmolLM2 135M Instruct",
+  "architecture": "Llama",
+  "format": "hf_snapshot",
+  "quantization": "BF16",
+  "tokenizer": "smollm2-135m-instruct",
+  "source": {
+    "kind": "hugging_face",
+    "repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "commit": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+    "first": "model.safetensors"
+  },
+  "files": [
+    {
+      "path": "config.json",
+      "bytes": 861,
+      "digest": "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a",
+      "role": "config"
+    },
+    {
+      "path": "generation_config.json",
+      "bytes": 132,
+      "digest": "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013",
+      "role": "config"
+    },
+    {
+      "path": "model.safetensors",
+      "bytes": 269060552,
+      "digest": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+      "role": "weights"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "bytes": 655,
+      "digest": "2b7379f3ae813529281a5c602bc5a11c1d4e0a99107aaa597fe936c1e813ca52",
+      "role": "tokenizer"
+    },
+    {
+      "path": "tokenizer.json",
+      "bytes": 2104556,
+      "digest": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+      "role": "tokenizer"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "bytes": 3764,
+      "digest": "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df",
+      "role": "tokenizer"
+    }
+  ],
+  "estimated_kv_bytes_per_token": null,
+  "compatibility": [
+    {
+      "runtime": {
+        "id": "vllm-gfx1151",
+        "revision": "39e4b1e84d56990c2c44d2b3ffc3484c6939a760dc064ae25d546267d8b799e9"
+      },
+      "evidence": "unknown",
+      "detail": "Representative pinned artifact. This exact host pairing still needs gfx1151 qualification."
+    }
+  ]
+}
