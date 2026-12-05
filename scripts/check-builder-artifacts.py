@@ -22,15 +22,21 @@ def console_hash(path):
         manifest = json.load(archive.extractfile('blobs/sha256/' + descriptor['digest'][7:]))
         result = None
         for layer in manifest['layers']:
+            replacement = None
+            removed = False
             with tarfile.open(fileobj=archive.extractfile('blobs/sha256/' + layer['digest'][7:]), mode='r|*') as contents:
                 for member in contents:
                     name = member.name.removeprefix('./')
-                    if name == '.wh.strix-manager':
-                        result = None
+                    if name in ('.wh.strix-manager', '.wh..wh..opq'):
+                        removed = True
                     elif name == 'strix-manager':
                         if not member.isfile():
                             raise ValueError('console executable is not a regular OCI layer file')
-                        result = sha256(contents.extractfile(member))
+                        replacement = sha256(contents.extractfile(member))
+            if replacement is not None:
+                result = replacement
+            elif removed:
+                result = None
         if result is None:
             raise ValueError('console executable is absent from the OCI archive')
         return result

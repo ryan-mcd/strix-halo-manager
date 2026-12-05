@@ -1,0 +1,78 @@
+# Rootless Podman kube play example. Replace every REPLACE value before use.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: strix-manager-proxy
+  annotations:
+    io.podman.annotations.userns: keep-id:uid=65532,gid=65532
+spec:
+  restartPolicy: Always
+  containers:
+    - name: console
+      # Load and tag the test image locally, or replace with an approved digest.
+      image: localhost/strix-manager:test
+      imagePullPolicy: Never
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      env:
+        - {name: STRIX_ORIGIN, value: "https://localhost:8443"}
+        - {name: STRIX_LISTEN, value: "127.0.0.1:8090"}
+        - {name: STRIX_STATE, value: /state}
+        - {name: STRIX_CATALOG_FILE, value: /catalog/catalog.json}
+        - {name: STRIX_SOCKET, value: /host/control.sock}
+        - {name: STRIX_OPERATOR_FILE, value: /credentials/operator}
+        - {name: STRIX_VIEWER_FILE, value: /credentials/viewer}
+        - {name: STRIX_BROKER_TOKEN_FILE, value: /credentials/broker}
+      livenessProbe:
+        exec:
+          command: ["/strix-manager", "healthcheck"]
+        periodSeconds: 30
+        timeoutSeconds: 3
+      resources:
+        limits: {memory: 128Mi, cpu: "0.25"}
+      volumeMounts:
+        - {name: state, mountPath: /state}
+        - {name: catalog, mountPath: /catalog, readOnly: true}
+        - {name: credentials, mountPath: /credentials, readOnly: true}
+        - {name: broker, mountPath: /host, readOnly: true}
+    - name: nginx
+      # For an approved deployment replace this mutable tag with a reviewed digest.
+      image: docker.io/nginxinc/nginx-unprivileged:stable-alpine
+      imagePullPolicy: IfNotPresent
+      command: ["nginx"]
+      args: ["-c", "/etc/nginx/strix-nginx.conf", "-g", "daemon off;"]
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      resources:
+        limits: {memory: 64Mi, cpu: "0.25"}
+      ports:
+        - {containerPort: 8443, hostPort: 8443, hostIP: "127.0.0.1", protocol: TCP}
+      volumeMounts:
+        - {name: nginx-config, mountPath: /etc/nginx/strix-nginx.conf, readOnly: true}
+        - {name: nginx-tmp, mountPath: /tmp}
+        - {name: tls, mountPath: /tls, readOnly: true}
+  volumes:
+    - name: state
+      hostPath: {path: /home/REPLACE/.config/strix-manager/kube/state, type: Directory}
+    - name: catalog
+      hostPath: {path: /home/REPLACE/.config/strix-manager/kube/catalog, type: Directory}
+    - name: credentials
+      hostPath: {path: /home/REPLACE/.config/strix-manager/kube/credentials, type: Directory}
+    - name: broker
+      hostPath: {path: /run/user/REPLACE/strix-host, type: Directory}
+    - name: nginx-config
+      hostPath: {path: /home/REPLACE/.config/strix-manager/kube/nginx.conf, type: File}
+    - name: nginx-tmp
+      hostPath: {path: /home/REPLACE/.config/strix-manager/kube/nginx-tmp, type: Directory}
+    - name: tls
+      hostPath: {path: /home/REPLACE/.config/strix-manager/kube/tls, type: Directory}

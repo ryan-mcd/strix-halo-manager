@@ -26,18 +26,22 @@ with tempfile.TemporaryDirectory() as directory:
         archive_file(layer, 'strix-manager', b'console executable')
     layer = layer_buffer.getvalue()
     config = json.dumps({'os':'linux', 'architecture':'amd64', 'config':{'User':'65532:65532'}}).encode()
-    manifest = json.dumps({
-        'schemaVersion':2,
-        'config':descriptor(config, 'application/vnd.oci.image.config.v1+json'),
-        'layers':[descriptor(layer, 'application/vnd.oci.image.layer.v1.tar')],
-    }).encode()
-    index = json.dumps({'schemaVersion':2, 'manifests':[
-        descriptor(manifest, 'application/vnd.oci.image.manifest.v1+json')]}).encode()
     oci = root / 'image.tar'
-    with tarfile.open(oci, 'w') as archive:
-        archive_file(archive, 'index.json', index)
-        for data in (config, manifest, layer):
-            archive_file(archive, 'blobs/sha256/' + hashlib.sha256(data).hexdigest(), data)
+
+    def write_image(layers):
+        manifest = json.dumps({
+            'schemaVersion':2,
+            'config':descriptor(config, 'application/vnd.oci.image.config.v1+json'),
+            'layers':[descriptor(item, 'application/vnd.oci.image.layer.v1.tar') for item in layers],
+        }).encode()
+        index = json.dumps({'schemaVersion':2, 'manifests':[
+            descriptor(manifest, 'application/vnd.oci.image.manifest.v1+json')]}).encode()
+        with tarfile.open(oci, 'w') as archive:
+            archive_file(archive, 'index.json', index)
+            for data in (config, manifest, *layers):
+                archive_file(archive, 'blobs/sha256/' + hashlib.sha256(data).hexdigest(), data)
+
+    write_image([layer])
     console, helper, builder_helper = (root / name for name in ('console', 'helper', 'builder-helper'))
     console.write_bytes(b'console executable')
     helper.write_bytes(b'helper executable')
@@ -55,4 +59,16 @@ with tempfile.TemporaryDirectory() as directory:
     console.write_bytes(b'console executable')
     builder_helper.write_bytes(b'altered helper')
     check(False)
+    builder_helper.write_bytes(b'helper executable')
+    opaque_buffer = io.BytesIO()
+    with tarfile.open(fileobj=opaque_buffer, mode='w') as opaque:
+        archive_file(opaque, '.wh..wh..opq', b'')
+    write_image([layer, opaque_buffer.getvalue()])
+    check(False)
+    replacement_buffer = io.BytesIO()
+    with tarfile.open(fileobj=replacement_buffer, mode='w') as replacement:
+        archive_file(replacement, 'strix-manager', b'console executable')
+        archive_file(replacement, '.wh..wh..opq', b'')
+    write_image([layer, replacement_buffer.getvalue()])
+    check(True)
 print('PASS: artifact comparison rejects mismatched console and broker binaries')

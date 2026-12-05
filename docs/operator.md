@@ -14,6 +14,38 @@ The patches were prepared for host main `dc295c8900caebf251dd46e5ec94fe1e29438b2
 
 The console maps its dedicated named state volume to the operator’s user namespace through the `:U` mount option. When updating an earlier Quadlet, retain the `strix-manager-state` volume and install both updated files before restarting. [Podman volume ownership reference](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
 
+## Rootless Podman kube play with nginx
+
+As an alternative to the console Quadlet and a separate proxy, [strix-manager.kube.yaml](../deploy/strix-manager.kube.yaml) runs the production console and an unprivileged nginx in one rootless pod. The console listens only on the pod's loopback interface; nginx terminates TLS and publishes `127.0.0.1:8443` on the host. The host broker service and its existing restricted SSH configuration are still required. Do not run this pod and the console Quadlet against the same state directory. This example has not yet been qualified on the target host.
+
+1. Complete host integration and start `strix-host.service` as above. Load the test console image as described in the README, or edit the pod to reference an approved local image by digest. The nginx image tag is convenient for testing; select, scan and pin an approved digest before a production deployment.
+2. As the operator, from the project root, prepare private directories and copy the reviewed catalog and nginx configuration:
+
+   ```sh
+   kube_dir="$HOME/.config/strix-manager/kube"
+   umask 077
+   mkdir -p "$kube_dir"/{state,catalog,credentials,tls,nginx-tmp}
+   cp deploy/catalog.example.json "$kube_dir/catalog/catalog.json"
+   cp deploy/strix-nginx.conf "$kube_dir/nginx.conf"
+   cp deploy/strix-manager.kube.yaml "$kube_dir/pod.yaml"
+   ```
+
+   Replace the example catalog with the reviewed catalog for the host. Put distinct 32-byte hex credentials in `credentials/operator` and `credentials/viewer`, and copy the existing broker token to `credentials/broker`; protect all three files with mode 0600. Put a trusted TLS certificate chain in `tls/fullchain.pem` and its private key in `tls/privkey.pem`, with the private key mode 0600. The certificate must cover the browser hostname.
+3. Edit `pod.yaml`: replace `/home/REPLACE` with the operator's absolute home directory and `/run/user/REPLACE` with the actual runtime directory, for example `/run/user/1000`. Set `STRIX_ORIGIN` to the exact browser origin, including `https://` and port, without a trailing slash. The default `https://localhost:8443` requires a certificate valid for `localhost`. Podman maps the operator UID/GID to 65532 in the pod so both processes can access their respective private mounts; the console does not mount nginx's TLS directory and nginx does not mount the console credentials or broker socket.
+4. On SELinux systems, ensure the dedicated kube directories, nginx configuration and broker socket have appropriate container-accessible labels. Check the broker service still functions after labeling; do not relabel the operator's entire home. Podman distinguishes kube-created host paths from existing bind paths, so review its [kube play SELinux guidance](https://docs.podman.io/en/latest/markdown/podman-kube-play.1.html). Verify labels and any denials on the actual host.
+5. Start and inspect the pod:
+
+   ```sh
+   podman kube play "$kube_dir/pod.yaml"
+   podman pod ps
+   podman logs strix-manager-proxy-console
+   podman logs strix-manager-proxy-nginx
+   ```
+
+   Open the configured HTTPS origin on the host and sign in with the operator or viewer token. Verify the certificate, browser mutations, live updates, broker connectivity and the effective mounts and security options. To stop and remove the pod, run `podman kube down "$kube_dir/pod.yaml"`; the host state directory remains. This command does not install a boot-persistent unit; configure and review a systemd kube unit if automatic startup is required.
+
+For LAN or Tailscale access, explicitly choose an appropriate host bind address in the pod's `hostIP`, restrict access to trusted administration clients, and set a matching certificate and `STRIX_ORIGIN`. The example's host-loopback bind is only reachable on the host. As with the Quadlet, the state directory has no enforced 128 MiB quota; it must be provisioned and validated separately.
+
 The supplied state volume has no enforced 128 MiB quota. On the qualification host, rootless Podman rejected a disposable size-limited volume even though the backing XFS mount reported project quotas. A storage administrator needs to provision and validate a persistent limit before the hard-budget qualification can pass. [Qualification result](../out/chain/state-volume-quota.txt)
 
 One possible provisioned alternative is an administrator-managed XFS project quota on a dedicated state directory. This procedure has not been qualified on the target and requires privileged storage administration; it does not grant the console or broker quota-management privileges. Before touching the deployed volume, test it on a disposable directory on the same XFS filesystem:

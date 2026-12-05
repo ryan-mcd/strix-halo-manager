@@ -6,6 +6,13 @@ assert list(scan_blocks({"Results": [{"Target": "garden", "Vulnerabilities": [
     {"VulnerabilityID": "FIXTURE-LOW", "Severity": "LOW"},
     {"VulnerabilityID": "FIXTURE-HIGH", "Severity": "HIGH"},
 ]}]})) == ["vulnerability FIXTURE-HIGH in garden"]
+assert list(scan_blocks({"Results": [{"Target": "fixture", "Secrets": [
+    {"RuleID": "fixture-secret", "Severity": "LOW"},
+]}]})) == ["secret fixture-secret in fixture"]
+assert list(scan_blocks({"Results": [{"Target": "Containerfile", "Misconfigurations": [
+    {"ID": "fixture-high", "Status": "FAIL", "Severity": "HIGH"},
+    {"ID": "fixture-passed", "Status": "PASS", "Severity": "HIGH"},
+]}]})) == ["configuration fixture-high in Containerfile"]
 assert list(sast_blocks({"runs": [{"tool": {"driver": {"name": "CodeQL", "rules": [
     {"id": "smoke", "properties": {"security-severity": "9.1"}},
 ]}}, "invocations": [{"executionSuccessful": True}], "results": [{"ruleId": "smoke"}]}]})) == ["SAST smoke"]
