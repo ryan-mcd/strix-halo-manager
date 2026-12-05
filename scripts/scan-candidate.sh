@@ -23,11 +23,13 @@ trivy_image='docker.io/aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d
 syft_image='docker.io/anchore/syft@sha256:c6d5719f48f5a5986acf2847eb1ed7c53176e712d5721fcd156184cfb262f6eb'
 engine="${STRIX_CONTAINER_ENGINE:-docker}"
 mount_options=ro
+scanner_user=(--user "$(id -u):$(id -g)" -e HOME=/cache)
 if [[ "$engine" == podman ]]; then
     mount_options=ro,Z
+    scanner_user+=(--userns=keep-id)
 fi
 trivy() {
-    "$engine" run --rm -v "$scratch/source:/source:$mount_options" -v "$scratch/oci:/candidate:$mount_options" \
+    "$engine" run --rm "${scanner_user[@]}" -v "$scratch/source:/source:$mount_options" -v "$scratch/oci:/candidate:$mount_options" \
         -v "$TRIVY_CACHE_DIR:/cache:${mount_options/ro/rw}" \
         "$trivy_image" --cache-dir /cache "$@"
 }

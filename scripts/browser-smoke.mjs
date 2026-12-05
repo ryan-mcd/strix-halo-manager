@@ -12,7 +12,7 @@ const credentials = {
   viewer: (await readFile(process.env.STRIX_TEST_VIEWER, "utf8")).trim(),
 };
 const errors = [];
-const browser = await chromium.launch({headless:true});
+const browser = await chromium.launch({headless:true, executablePath:process.env.CHROMIUM_PATH});
 async function session(role, viewport) {
   const page = await browser.newPage({viewport});
   page.on("pageerror", (error) => errors.push(error.message));
@@ -85,6 +85,10 @@ try {
   await desktop.getByLabel("API alias").fill("browser-extension");
   await desktop.getByRole("button", {name:"Preview", exact:true}).click();
   await desktop.locator("#preview").filter({hasText:"target cpu"}).waitFor();
+  const buttons = await desktop.locator("#profile-form .actions").boundingBox();
+  const preview = await desktop.locator("#preview").boundingBox();
+  assert(buttons && preview && preview.y >= buttons.y + buttons.height,
+    "profile preview overlaps the action buttons");
   await screenshot(desktop, "extension-settings.png");
 
   const incompatible = {...extensionRuntime, name:"Incompatible fixture", formats:["gguf"],

@@ -1,0 +1,20 @@
+--- a/system_files/usr/share/ai-box/service.py
++++ b/system_files/usr/share/ai-box/service.py
+@@ -148,7 +148,7 @@
+         str(Path(__file__).with_name('hub_download.py'))], input=json.dumps(request),
+         text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+     if result.returncode:
+-        raise ValueError('Download failed. Check network and free storage, then retry to resume the staged download.')
++        raise ValueError('Download failed. Check network and free storage, then retry; completed files may be reused.')
+     runtime.verify_model_files(staged)
+     shutil.rmtree(staging / '.cache', ignore_errors=True)
+     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+@@ -594,7 +594,7 @@
+                             input=json.dumps(request), text=True, timeout=7000,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+     if result.returncode:
+-        raise ValueError('Snapshot download failed; retry the same immutable selection to resume it')
++        raise ValueError('Snapshot download failed; retry the same immutable selection to reuse completed files')
+     shutil.rmtree(staging / '.cache', ignore_errors=True)
+     console_verify(dict(config, model_dir=str(staging)))
+     if target.resolve() != target:

@@ -10,6 +10,23 @@ RUN set -eu; \
       47263d05842c5e12d01e0369e5b5bea51733323501c00ca21968a5102de137ca /tmp/musl-utils.apk | sha256sum -c -; \
     apk add --no-cache --no-network /tmp/musl.apk /tmp/musl-dev.apk /tmp/musl-utils.apk; \
     rm /tmp/musl.apk /tmp/musl-dev.apk /tmp/musl-utils.apk
+# Pin signed builder updates separately from the immutable base image.
+RUN set -eu; \
+    for package in busybox-1.37.0-r32 busybox-binsh-1.37.0-r32 ssl_client-1.37.0-r32 \
+      libcrypto3-3.5.10-r0 libssl3-3.5.10-r0 zlib-1.4-r0; do \
+      wget -q "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/${package}.apk" -O "/tmp/${package}.apk"; \
+    done; \
+    printf '%s  %s\n' \
+      5aa726009dd00e4b0f07cc78b8ed7310c02dd628e2cc093cd8d2af577538b88b /tmp/busybox-1.37.0-r32.apk \
+      d07c503fd58968b3246c37a03084f053e58aaa81e7317a89983e603e93c30b8b /tmp/busybox-binsh-1.37.0-r32.apk \
+      4e3079af6bfb7ff406283fca446100744543defdbae4baa61b1787028e4d7739 /tmp/ssl_client-1.37.0-r32.apk \
+      4d83ddbbfb98473a7a203abcef0388a1ded210d9e08d9605cc3efb1f5904c817 /tmp/libcrypto3-3.5.10-r0.apk \
+      f854b75592662f5cf4057386deda2af70b88cf24c688ab516c45bb08039534a4 /tmp/libssl3-3.5.10-r0.apk \
+      7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb /tmp/zlib-1.4-r0.apk | sha256sum -c -; \
+    apk add --no-cache --no-network /tmp/busybox-1.37.0-r32.apk /tmp/busybox-binsh-1.37.0-r32.apk \
+      /tmp/ssl_client-1.37.0-r32.apk /tmp/libcrypto3-3.5.10-r0.apk /tmp/libssl3-3.5.10-r0.apk /tmp/zlib-1.4-r0.apk; \
+    rm /tmp/busybox-1.37.0-r32.apk /tmp/busybox-binsh-1.37.0-r32.apk /tmp/ssl_client-1.37.0-r32.apk \
+      /tmp/libcrypto3-3.5.10-r0.apk /tmp/libssl3-3.5.10-r0.apk /tmp/zlib-1.4-r0.apk
 WORKDIR /source
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
