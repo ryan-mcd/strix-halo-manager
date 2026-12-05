@@ -2,12 +2,12 @@
 set -euo pipefail
 
 mode=()
-if [[ ${1:-} == --import-only || ${1:-} == --idle-closed || ${1:-} == --idle-viewer || ${1:-} == --vision || ${1:-} == --draft ]]; then
+if [[ ${1:-} == --import-only || ${1:-} == --idle-closed || ${1:-} == --idle-viewer || ${1:-} == --vision || ${1:-} == --draft || ${1:-} == --extension ]]; then
     mode=("$1")
     shift
 fi
 if [[ $# != 6 ]]; then
-    printf 'Usage: %s [--import-only|--idle-closed|--idle-viewer|--vision|--draft] PATCHED_HOST_CHECKOUT GGUF REVIEWED_METADATA CONSOLE_OCI BROKER EVIDENCE_DIR\n' "$0" >&2
+    printf 'Usage: %s [--import-only|--idle-closed|--idle-viewer|--vision|--draft|--extension] PATCHED_HOST_CHECKOUT GGUF REVIEWED_METADATA CONSOLE_OCI BROKER EVIDENCE_DIR\n' "$0" >&2
     exit 2
 fi
 host="$(realpath "$1")"

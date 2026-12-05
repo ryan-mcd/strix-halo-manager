@@ -212,6 +212,7 @@ def _exercise(work, transport, ssh_client):
     import_only = sys.argv[1:] == ['--import-only']
     vision_mode = sys.argv[1:] == ['--vision']
     draft_mode = sys.argv[1:] == ['--draft']
+    extension_mode = sys.argv[1:] == ['--extension']
     if not import_only and not vision_mode and not draft_mode:
         assert digest == '2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d'
     model = {'schema':1, 'reference':{'id':'chain-smollm2', 'revision':digest},
@@ -270,7 +271,10 @@ def _exercise(work, transport, ssh_client):
         'approved':[{'profile':profile, 'model':model, 'runtime':runtime, 'model_directory':str(model_dir)}
                     for profile in profiles],
     }))
-    (work / 'catalog.json').write_text(json.dumps({'models':[model], 'runtimes':[runtime]}))
+    (work / 'catalog.json').write_text(json.dumps({'models':[] if extension_mode else [model], 'runtimes':[runtime]}))
+    if extension_mode:
+        (work / 'extension-model.json').write_text(json.dumps(model))
+        (work / 'extension-runtime.json').write_text(json.dumps(runtime))
     for role in ('operator', 'viewer', 'broker'):
         private_file(work / role, secrets.token_hex(32), transport.CONSOLE_UID, transport.CONSOLE_UID)
 
@@ -312,7 +316,7 @@ https://localhost:8443 {
     verification.update(model_sha256=digest, model_bytes=source.stat().st_size, pci=pci,
                         runtime_image=runtime['image'], compiled_console_scope='production executable from OCI archive',
                         service_manager='fixture child processes on an isolated Podman network')
-    filename = ('vision-chain.json' if vision_mode else 'draft-chain.json' if draft_mode else 'idle-chain.json' if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer'])
+    filename = ('extension-chain.json' if extension_mode else 'vision-chain.json' if vision_mode else 'draft-chain.json' if draft_mode else 'idle-chain.json' if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer'])
                 else 'import-chain.json' if import_only else 'llama-chain.json')
     (OUTPUT / filename).write_text(json.dumps(verification, indent=2) + '\n')
 
@@ -469,6 +473,26 @@ def run_scenarios(work, profiles, context, settings, transport, ssh_client, cons
         (OUTPUT / f'resource-{scenario}.json').write_text(json.dumps(report, indent=2) + '\n')
 
     operator = login()
+    if sys.argv[1:] == ['--extension']:
+        model = json.loads((work / 'extension-model.json').read_text())
+        original_runtime = json.loads((work / 'extension-runtime.json').read_text())
+        before = http(operator, ORIGIN, '/api/v1/catalog')
+        assert not before['models'] and not state(operator)['jobs']
+        http(operator, ORIGIN, '/api/v1/models', model, expected=201)
+        extension_runtime = json.loads(json.dumps(original_runtime))
+        extension_runtime['reference'] = {'id':'llama-extension', 'revision':hashlib.sha256(b'llama-extension').hexdigest()}
+        extension_runtime['name'] = 'Unapproved llama extension'
+        http(operator, ORIGIN, '/api/v1/runtimes', extension_runtime, expected=201)
+        extension_profile = {**profiles[0], 'id':'chain-extension', 'alias':'chain-extension',
+                             'runtime':extension_runtime['reference']}
+        preview = http(operator, ORIGIN, '/api/v1/preview', extension_profile)
+        assert preview['approved'] is False and preview['imported'] is False
+        incompatible = json.loads(json.dumps(extension_runtime))
+        incompatible['reference'] = {'id':'llama-incompatible', 'revision':hashlib.sha256(b'llama-incompatible').hexdigest()}
+        incompatible['formats'] = ['hf_snapshot']
+        http(operator, ORIGIN, '/api/v1/runtimes', incompatible, expected=201)
+        rejected = http(operator, ORIGIN, '/api/v1/preview', {**extension_profile, 'runtime':incompatible['reference']}, expected=422)
+        assert rejected == {'error':'unsupported_format'} and not state(operator)['jobs']
     for profile in profiles:
         assert http(operator, ORIGIN, '/api/v1/preview', profile)['approved']
         http(operator, ORIGIN, '/api/v1/profiles', profile, expected=201)
@@ -486,6 +510,14 @@ def run_scenarios(work, profiles, context, settings, transport, ssh_client, cons
     assert state(operator)['deployment']['active'] == PROFILES[0]
     first_reply = completion(PROFILES[0])
     assert 'offloaded 31/31 layers to GPU' in (settings / 'fixture-backend.log').read_text()
+    if sys.argv[1:] == ['--extension']:
+        benchmark_id, after = job(operator, 'benchmark')
+        benchmark = after['benchmarks'][0]
+        assert benchmark['profile'] == PROFILES[0] and benchmark['output_tokens'] > 0
+        return {'jobs':{'import':imported, 'stage':staged, 'activate':activated, 'benchmark':benchmark_id},
+                'post_start_model_registered':True, 'post_start_runtime_preview_unapproved':True,
+                'invalid_pairing_rejected_before_jobs':True, 'gateway_completion_tokens':first_reply,
+                'benchmark':benchmark, 'source':'verified offline model'}
     if sys.argv[1:] == ['--draft']:
         log = (settings / 'fixture-backend.log').read_text()
         assert re.search(r'"speculative"\s*:\s*true', log) and 'called impl draft-simple' in log
@@ -620,6 +652,9 @@ if __name__ == '__main__':
         sys.exit(0)
     if sys.argv[1:] == ['--draft']:
         print('PASS: console import, activation and Bifrost draft-model inference')
+        sys.exit(0)
+    if sys.argv[1:] == ['--extension']:
+        print('PASS: post-start extension registration, safe preview and approved runtime inference')
         sys.exit(0)
     if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer']):
         print('PASS: ten-minute console and broker resource measurement')
