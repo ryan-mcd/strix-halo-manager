@@ -212,7 +212,7 @@ def _exercise(work, transport, ssh_client):
     import_only = sys.argv[1:] == ['--import-only']
     vision_mode = sys.argv[1:] == ['--vision']
     draft_mode = sys.argv[1:] == ['--draft']
-    extension_mode = sys.argv[1:] == ['--extension']
+    extension_mode = sys.argv[1:] in (['--extension'], ['--extension-browser'])
     if not import_only and not vision_mode and not draft_mode:
         assert digest == '2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d'
     model = {'schema':1, 'reference':{'id':'chain-smollm2', 'revision':digest},
@@ -309,6 +309,20 @@ https://localhost:8443 {
         console = transport.as_console([str(FIXTURE / 'strix-manager')], env=env)
         processes.callback(terminate, console)
         await_console(context)
+        if sys.argv[1:] == ['--extension-browser']:
+            control_dir = Path('/control')
+            shutil.copyfile(work / 'extension-model.json', control_dir / 'model.json')
+            shutil.copyfile(work / 'extension-runtime.json', control_dir / 'runtime.json')
+            shutil.copyfile(work / 'operator', control_dir / 'operator')
+            (control_dir / 'ready').touch()
+            deadline = time.monotonic() + 180
+            while not (control_dir / 'done.json').is_file():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('browser extension test did not finish')
+                time.sleep(.1)
+            result = json.loads((control_dir / 'done.json').read_text())
+            assert all(result.get(key) is True for key in ('model_registered', 'runtime_registered',
+                       'typed_settings', 'unapproved_preview', 'incompatible_explained'))
         if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer']):
             verification = run_idle(work, context, console, broker, sys.argv[1] == '--idle-viewer')
         else:
@@ -316,7 +330,8 @@ https://localhost:8443 {
     verification.update(model_sha256=digest, model_bytes=source.stat().st_size, pci=pci,
                         runtime_image=runtime['image'], compiled_console_scope='production executable from OCI archive',
                         service_manager='fixture child processes on an isolated Podman network')
-    filename = ('extension-chain.json' if extension_mode else 'vision-chain.json' if vision_mode else 'draft-chain.json' if draft_mode else 'idle-chain.json' if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer'])
+    filename = ('extension-browser-chain.json' if sys.argv[1:] == ['--extension-browser'] else
+                'extension-chain.json' if extension_mode else 'vision-chain.json' if vision_mode else 'draft-chain.json' if draft_mode else 'idle-chain.json' if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer'])
                 else 'import-chain.json' if import_only else 'llama-chain.json')
     (OUTPUT / filename).write_text(json.dumps(verification, indent=2) + '\n')
 
@@ -473,6 +488,13 @@ def run_scenarios(work, profiles, context, settings, transport, ssh_client, cons
         (OUTPUT / f'resource-{scenario}.json').write_text(json.dumps(report, indent=2) + '\n')
 
     operator = login()
+    if sys.argv[1:] == ['--extension-browser']:
+        model = json.loads((work / 'extension-model.json').read_text())
+        browser_catalog = http(operator, ORIGIN, '/api/v1/catalog')
+        assert any(item['reference'] == model['reference'] for item in browser_catalog['models'])
+        browser_runtimes = {item['manifest']['reference']['id']:item for item in browser_catalog['runtimes']}
+        assert browser_runtimes['browser-extension']['approved'] is False
+        assert browser_runtimes['browser-incompatible']['approved'] is False and not state(operator)['jobs']
     if sys.argv[1:] == ['--extension']:
         model = json.loads((work / 'extension-model.json').read_text())
         original_runtime = json.loads((work / 'extension-runtime.json').read_text())
@@ -510,12 +532,13 @@ def run_scenarios(work, profiles, context, settings, transport, ssh_client, cons
     assert state(operator)['deployment']['active'] == PROFILES[0]
     first_reply = completion(PROFILES[0])
     assert 'offloaded 31/31 layers to GPU' in (settings / 'fixture-backend.log').read_text()
-    if sys.argv[1:] == ['--extension']:
+    if sys.argv[1:] in (['--extension'], ['--extension-browser']):
         benchmark_id, after = job(operator, 'benchmark')
         benchmark = after['benchmarks'][0]
         assert benchmark['profile'] == PROFILES[0] and benchmark['output_tokens'] > 0
         return {'jobs':{'import':imported, 'stage':staged, 'activate':activated, 'benchmark':benchmark_id},
                 'post_start_model_registered':True, 'post_start_runtime_preview_unapproved':True,
+                'browser_extension':sys.argv[1:] == ['--extension-browser'],
                 'invalid_pairing_rejected_before_jobs':True, 'gateway_completion_tokens':first_reply,
                 'benchmark':benchmark, 'source':'verified offline model'}
     if sys.argv[1:] == ['--draft']:
@@ -655,6 +678,9 @@ if __name__ == '__main__':
         sys.exit(0)
     if sys.argv[1:] == ['--extension']:
         print('PASS: post-start extension registration, safe preview and approved runtime inference')
+        sys.exit(0)
+    if sys.argv[1:] == ['--extension-browser']:
+        print('PASS: browser extension registration, safe preview and approved runtime inference')
         sys.exit(0)
     if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer']):
         print('PASS: ten-minute console and broker resource measurement')
