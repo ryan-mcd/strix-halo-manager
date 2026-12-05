@@ -7,6 +7,10 @@ metadata:
     io.podman.annotations.userns: keep-id:uid=65532,gid=65532
 spec:
   restartPolicy: Always
+  securityContext:
+    runAsUser: 65532
+    runAsGroup: 65532
+    runAsNonRoot: true
   containers:
     - name: console
       # Load and tag the test image locally, or replace with an approved digest.
@@ -56,7 +60,7 @@ spec:
       resources:
         limits: {memory: 64Mi, cpu: "0.25"}
       ports:
-        - {containerPort: 8443, hostPort: 8443, hostIP: "127.0.0.1", protocol: TCP}
+        - {containerPort: 8443, protocol: TCP}
       volumeMounts:
         - {name: nginx-config, mountPath: /etc/nginx/strix-nginx.conf, readOnly: true}
         - {name: nginx-tmp, mountPath: /tmp}

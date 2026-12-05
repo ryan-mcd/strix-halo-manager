@@ -16,7 +16,7 @@ The console maps its dedicated named state volume to the operator’s user names
 
 ## Rootless Podman kube play with nginx
 
-As an alternative to the console Quadlet and a separate proxy, [strix-manager.kube.yaml](../deploy/strix-manager.kube.yaml) runs the production console and an unprivileged nginx in one rootless pod. The console listens only on the pod's loopback interface; nginx terminates TLS and publishes `127.0.0.1:8443` on the host. The host broker service and its existing restricted SSH configuration are still required. Do not run this pod and the console Quadlet against the same state directory. This example has not yet been qualified on the target host.
+As an alternative to the console Quadlet and a separate proxy, [strix-manager.kube.yaml](../deploy/strix-manager.kube.yaml) runs the production console and an unprivileged nginx in one rootless pod. The console listens only on the pod's loopback interface; nginx terminates TLS, and the `kube play` command below explicitly publishes `127.0.0.1:8443` on the host. The host broker service and its existing restricted SSH configuration are still required. Do not run this pod and the console Quadlet against the same state directory. This example has not yet been qualified on the target host.
 
 1. Complete host integration and start `strix-host.service` as above. Load the test console image as described in the README, or edit the pod to reference an approved local image by digest. The nginx image tag is convenient for testing; select, scan and pin an approved digest before a production deployment.
 2. As the operator, from the project root, prepare private directories and copy the reviewed catalog and nginx configuration:
@@ -36,7 +36,7 @@ As an alternative to the console Quadlet and a separate proxy, [strix-manager.ku
 5. Start and inspect the pod:
 
    ```sh
-   podman kube play "$kube_dir/pod.yaml"
+   podman kube play --publish 127.0.0.1:8443:8443 "$kube_dir/pod.yaml"
    podman pod ps
    podman logs strix-manager-proxy-console
    podman logs strix-manager-proxy-nginx
@@ -44,7 +44,7 @@ As an alternative to the console Quadlet and a separate proxy, [strix-manager.ku
 
    Open the configured HTTPS origin on the host and sign in with the operator or viewer token. Verify the certificate, browser mutations, live updates, broker connectivity and the effective mounts and security options. To stop and remove the pod, run `podman kube down "$kube_dir/pod.yaml"`; the host state directory remains. This command does not install a boot-persistent unit; configure and review a systemd kube unit if automatic startup is required.
 
-For LAN or Tailscale access, explicitly choose an appropriate host bind address in the pod's `hostIP`, restrict access to trusted administration clients, and set a matching certificate and `STRIX_ORIGIN`. The example's host-loopback bind is only reachable on the host. As with the Quadlet, the state directory has no enforced 128 MiB quota; it must be provisioned and validated separately.
+The manifest does not publish a host port by itself. The command above explicitly publishes one on loopback; this runtime port mapping is outside static manifest scanning and must be included in deployment review. For LAN or Tailscale access, explicitly choose an appropriate host bind address in the `--publish` option, restrict access to trusted administration clients, and set a matching certificate and `STRIX_ORIGIN`. The example's host-loopback bind is only reachable on the host. As with the Quadlet, the state directory has no enforced 128 MiB quota; it must be provisioned and validated separately.
 
 The supplied state volume has no enforced 128 MiB quota. On the qualification host, rootless Podman rejected a disposable size-limited volume even though the backing XFS mount reported project quotas. A storage administrator needs to provision and validate a persistent limit before the hard-budget qualification can pass. [Qualification result](../out/chain/state-volume-quota.txt)
 
