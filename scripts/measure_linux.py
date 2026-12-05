@@ -24,19 +24,21 @@ def measure(pids, scenario, seconds, wait=time.sleep, interval=1):
     started = last_at = time.monotonic()
     initial = last = [sample(pid) for pid in pids]
     rss_peak = rss_sum = sum(item[1] for item in initial)
-    cpu_peak, reads = 0.0, 1
+    cpu_peak, max_gap, reads = 0.0, 0.0, 1
     while True:
         finished = wait(interval)
         current = [sample(pid) for pid in pids]
         at = time.monotonic()
         rss = sum(item[1] for item in current)
         rss_peak, rss_sum, reads = max(rss_peak,rss), rss_sum + rss, reads + 1
+        max_gap = max(max_gap, at - last_at)
         cpu_peak = max(cpu_peak, cpu_rate(last,current,at-last_at))
         last_at, last = at, current
         if finished or last_at - started >= seconds:
             break
     return {
         'scenario':scenario,'elapsed_s':last_at-started,'samples':reads,
+        'max_sample_gap_s':max_gap,
         'process_count':len(pids),
         'rss_peak_mib':rss_peak/1024**2,'rss_mean_mib':rss_sum/(reads*1024**2),
         'one_cpu_mean_percent':cpu_rate(initial,last,last_at-started),

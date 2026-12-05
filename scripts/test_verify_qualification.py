@@ -52,6 +52,7 @@ class QualificationTest(unittest.TestCase):
         for scenario in MEASUREMENTS:
             name = f'{scenario}.json'
             self.write(name, {'scenario': scenario, 'elapsed_s': 600, 'samples': 601,
+                              'max_sample_gap_s': 1,
                               'process_count': 2, 'rss_peak_mib': 25, 'one_cpu_mean_percent': 0.7,
                               'one_cpu_peak_sample_percent': 2})
             self.report['resources'][scenario] = {'file': name}
@@ -146,6 +147,15 @@ class QualificationTest(unittest.TestCase):
         data['rss_peak_mib'] = 0
         self.write(name, data)
         self.check('empty process RSS')
+
+    def test_idle_measurement_rejects_missing_or_sparse_sampling(self):
+        name = self.report['resources']['idle_closed']['file']
+        original = json.loads((self.directory / name).read_text())
+        for update in ({'max_sample_gap_s': None}, {'max_sample_gap_s': 5.1},
+                       {'samples': 2, 'max_sample_gap_s': 1}):
+            with self.subTest(update=update):
+                self.write(name, {**original, **update})
+                self.check('samples no more than five seconds apart')
 
     def test_state_storage_limit_requires_evidence(self):
         self.report['checks']['console_state_storage_limit'] = {'passed': False, 'evidence': []}

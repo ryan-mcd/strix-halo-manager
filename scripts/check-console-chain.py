@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production binaries, forced SSH, Bifrost and physical llama.cpp in a disposable container."""
 import concurrent.futures
+import base64
 from contextlib import ExitStack, contextmanager
 import hashlib
 import importlib.util
@@ -15,11 +16,13 @@ import signal
 import socket
 import ssl
 import subprocess
+import struct
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import zlib
 from unittest.mock import patch
 
 FIXTURE = Path(__file__).resolve().parent
@@ -143,6 +146,10 @@ def serve():
         launch = next(line.removeprefix('Exec=') for line in unit.splitlines() if line.startswith('Exec='))
         argv = shlex.split(launch)
         argv[argv.index('/models/' + config['model_file'])] = str(Path(config['model_dir']) / config['model_file'])
+        if config.get('vision_file'):
+            argv[argv.index('/models/' + config['vision_file'])] = str(Path(config['model_dir']) / config['vision_file'])
+        if config.get('draft_file'):
+            argv[argv.index('/models/' + config['draft_file'])] = str(Path(config['model_dir']) / config['draft_file'])
         argv[argv.index('/run/secrets/ai-box-api-key')] = str(settings / 'api-key')
         argv[argv.index('0.0.0.0')] = '127.0.0.1'
         if config['model_alias'] == 'chain-no-metrics':
@@ -203,21 +210,48 @@ def _exercise(work, transport, ssh_client):
         digest = hashlib.file_digest(model_stream, 'sha256').hexdigest()
     assert digest == metadata['file']['sha256'] and source.stat().st_size == metadata['file']['size']
     import_only = sys.argv[1:] == ['--import-only']
-    if not import_only:
+    vision_mode = sys.argv[1:] == ['--vision']
+    draft_mode = sys.argv[1:] == ['--draft']
+    extension_mode = sys.argv[1:] in (['--extension'], ['--extension-browser'])
+    if not import_only and not vision_mode and not draft_mode:
         assert digest == '2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d'
     model = {'schema':1, 'reference':{'id':'chain-smollm2', 'revision':digest},
              'name':'SmolLM2 135M Instruct Q4_K_M', 'architecture':'LlamaForCausalLM', 'format':'gguf',
              'quantization':'Q4_K_M', 'tokenizer':'smollm2-135m-instruct', 'source':{'kind':'offline'},
              'files':[{'path':'model.gguf', 'digest':digest, 'bytes':source.stat().st_size, 'role':'weights'}]}
+    if vision_mode:
+        projector = FIXTURE / 'projector.gguf'
+        with projector.open('rb') as stream:
+            projector_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        assert projector_digest == metadata['projector']['sha256'] and projector.stat().st_size == metadata['projector']['size']
+        model.update(name='SmolVLM 256M Instruct Q8_0', architecture='SmolVLM', quantization='Q8_0',
+                     tokenizer='smolvlm-256m-instruct')
+        model['reference'] = {'id':'chain-smolvlm',
+                              'revision':hashlib.sha256((digest + projector_digest).encode()).hexdigest()}
+        model['files'].append({'path':'projector.gguf', 'digest':projector_digest,
+                               'bytes':projector.stat().st_size, 'role':'vision'})
+    if draft_mode:
+        draft = FIXTURE / 'draft.gguf'
+        with draft.open('rb') as stream:
+            draft_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        assert draft_digest == metadata['draft']['sha256'] and draft.stat().st_size == metadata['draft']['size']
+        model['reference'] = {'id':'chain-smollm2-draft',
+                              'revision':hashlib.sha256((digest + draft_digest).encode()).hexdigest()}
+        model['files'].append({'path':'draft.gguf', 'digest':draft_digest,
+                               'bytes':draft.stat().st_size, 'role':'draft'})
     if import_only:
         model.update({field:metadata['manifest'][field] for field in ('name', 'architecture', 'quantization', 'tokenizer')})
         model['reference']['id'] = 'qualification-gguf'
     profiles = [{'schema':1, 'id':alias, 'alias':alias, 'model':model['reference'], 'runtime':runtime['reference'],
                  'settings':{'context':2048, 'memory_gib':4}} for alias in PROFILES]
-    model_dir = transport.SERVING_HOME / '.local/share/ai-box/models' / model['reference']['id'] / digest
+    model_dir = transport.SERVING_HOME / '.local/share/ai-box/models' / model['reference']['id'] / model['reference']['revision']
     model_dir.mkdir(parents=True)
     shutil.copyfile(source, model_dir / 'model.gguf')
-    for path in [model_dir, *model_dir.parents[:5], model_dir / 'model.gguf']:
+    if vision_mode:
+        shutil.copyfile(projector, model_dir / 'projector.gguf')
+    if draft_mode:
+        shutil.copyfile(draft, model_dir / 'draft.gguf')
+    for path in [model_dir, *model_dir.parents[:5], *model_dir.iterdir()]:
         os.chown(path, serving_uid, serving_gid)
     private_file(settings / 'api-key', secrets.token_hex(32), serving_uid, serving_gid)
     private_file(settings / 'gateway-key', 'sk-bf-' + secrets.token_hex(32), serving_uid, serving_gid)
@@ -237,7 +271,10 @@ def _exercise(work, transport, ssh_client):
         'approved':[{'profile':profile, 'model':model, 'runtime':runtime, 'model_directory':str(model_dir)}
                     for profile in profiles],
     }))
-    (work / 'catalog.json').write_text(json.dumps({'models':[model], 'runtimes':[runtime]}))
+    (work / 'catalog.json').write_text(json.dumps({'models':[] if extension_mode else [model], 'runtimes':[runtime]}))
+    if extension_mode:
+        (work / 'extension-model.json').write_text(json.dumps(model))
+        (work / 'extension-runtime.json').write_text(json.dumps(runtime))
     for role in ('operator', 'viewer', 'broker'):
         private_file(work / role, secrets.token_hex(32), transport.CONSOLE_UID, transport.CONSOLE_UID)
 
@@ -272,11 +309,30 @@ https://localhost:8443 {
         console = transport.as_console([str(FIXTURE / 'strix-manager')], env=env)
         processes.callback(terminate, console)
         await_console(context)
-        verification = run_scenarios(work, profiles, context, settings, transport, ssh_client, console, broker, env, processes)
+        if sys.argv[1:] == ['--extension-browser']:
+            control_dir = Path('/control')
+            shutil.copyfile(work / 'extension-model.json', control_dir / 'model.json')
+            shutil.copyfile(work / 'extension-runtime.json', control_dir / 'runtime.json')
+            shutil.copyfile(work / 'operator', control_dir / 'operator')
+            (control_dir / 'ready').touch()
+            deadline = time.monotonic() + 180
+            while not (control_dir / 'done.json').is_file():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('browser extension test did not finish')
+                time.sleep(.1)
+            result = json.loads((control_dir / 'done.json').read_text())
+            assert all(result.get(key) is True for key in ('model_registered', 'runtime_registered',
+                       'typed_settings', 'unapproved_preview', 'incompatible_explained'))
+        if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer']):
+            verification = run_idle(work, context, console, broker, sys.argv[1] == '--idle-viewer')
+        else:
+            verification = run_scenarios(work, profiles, context, settings, transport, ssh_client, console, broker, env, processes)
     verification.update(model_sha256=digest, model_bytes=source.stat().st_size, pci=pci,
                         runtime_image=runtime['image'], compiled_console_scope='production executable from OCI archive',
                         service_manager='fixture child processes on an isolated Podman network')
-    filename = 'import-chain.json' if import_only else 'llama-chain.json'
+    filename = ('extension-browser-chain.json' if sys.argv[1:] == ['--extension-browser'] else
+                'extension-chain.json' if extension_mode else 'vision-chain.json' if vision_mode else 'draft-chain.json' if draft_mode else 'idle-chain.json' if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer'])
+                else 'import-chain.json' if import_only else 'llama-chain.json')
     (OUTPUT / filename).write_text(json.dumps(verification, indent=2) + '\n')
 
 
@@ -303,6 +359,49 @@ def await_console(context):
         except RuntimeError:
             time.sleep(.2)
     raise RuntimeError('console HTTPS endpoint did not become ready')
+
+
+def run_idle(work, context, console, broker, viewer):
+    from measure_linux import measure
+    from qualify_hardware import http, session
+
+    scenario = 'idle_viewer' if viewer else 'idle_closed'
+    stop_viewer, connected = threading.Event(), threading.Event()
+    observations, reconnects = [], []
+
+    def watch():
+        client = session(tls=context)
+        assert http(client, ORIGIN, '/api/v1/login', {'token': (work / 'viewer').read_text().strip()})['role'] == 'viewer'
+        while not stop_viewer.is_set():
+            with client.open(ORIGIN + '/api/v1/events', timeout=30) as events:
+                assert events.headers.get_content_type() == 'text/event-stream'
+                reconnects.append(time.monotonic())
+                connected.set()
+                while not stop_viewer.is_set():
+                    line = events.readline(256)
+                    if not line:
+                        break  # The server expires streams; EventSource reconnects.
+                    if line.startswith(b'data: '):
+                        status = http(client, ORIGIN, '/api/v1/status')
+                        assert status['role'] == 'viewer' and not status['simulated']
+                        observations.append(status['now'])
+            stop_viewer.wait(.5)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        watcher = pool.submit(watch) if viewer else None
+        try:
+            if viewer:
+                assert connected.wait(20), 'viewer could not open the event stream'
+            report = measure([console.pid, broker.pid], scenario, 600)
+        finally:
+            stop_viewer.set()
+        if watcher:
+            watcher.result(timeout=40)
+            assert len(observations) >= 50, 'viewer missed expected telemetry updates'
+    (OUTPUT / f'resource-{scenario}.json').write_text(json.dumps(report, indent=2) + '\n')
+    return {'scenario': scenario, 'live_viewer_status_reads': len(observations), 'viewer_stream_connections': len(reconnects),
+            'telemetry_interval_seconds': 10, 'serving_runtime': 'inactive fixture',
+            'sampler': f'resource-{scenario}.json'}
 
 
 def run_scenarios(work, profiles, context, settings, transport, ssh_client, console, broker, env, processes):
@@ -389,6 +488,33 @@ def run_scenarios(work, profiles, context, settings, transport, ssh_client, cons
         (OUTPUT / f'resource-{scenario}.json').write_text(json.dumps(report, indent=2) + '\n')
 
     operator = login()
+    if sys.argv[1:] == ['--extension-browser']:
+        model = json.loads((work / 'extension-model.json').read_text())
+        browser_catalog = http(operator, ORIGIN, '/api/v1/catalog')
+        assert any(item['reference'] == model['reference'] for item in browser_catalog['models'])
+        browser_runtimes = {item['manifest']['reference']['id']:item for item in browser_catalog['runtimes']}
+        assert browser_runtimes['browser-extension']['approved'] is False
+        assert browser_runtimes['browser-incompatible']['approved'] is False and not state(operator)['jobs']
+    if sys.argv[1:] == ['--extension']:
+        model = json.loads((work / 'extension-model.json').read_text())
+        original_runtime = json.loads((work / 'extension-runtime.json').read_text())
+        before = http(operator, ORIGIN, '/api/v1/catalog')
+        assert not before['models'] and not state(operator)['jobs']
+        http(operator, ORIGIN, '/api/v1/models', model, expected=201)
+        extension_runtime = json.loads(json.dumps(original_runtime))
+        extension_runtime['reference'] = {'id':'llama-extension', 'revision':hashlib.sha256(b'llama-extension').hexdigest()}
+        extension_runtime['name'] = 'Unapproved llama extension'
+        http(operator, ORIGIN, '/api/v1/runtimes', extension_runtime, expected=201)
+        extension_profile = {**profiles[0], 'id':'chain-extension', 'alias':'chain-extension',
+                             'runtime':extension_runtime['reference']}
+        preview = http(operator, ORIGIN, '/api/v1/preview', extension_profile)
+        assert preview['approved'] is False and preview['imported'] is False
+        incompatible = json.loads(json.dumps(extension_runtime))
+        incompatible['reference'] = {'id':'llama-incompatible', 'revision':hashlib.sha256(b'llama-incompatible').hexdigest()}
+        incompatible['formats'] = ['hf_snapshot']
+        http(operator, ORIGIN, '/api/v1/runtimes', incompatible, expected=201)
+        rejected = http(operator, ORIGIN, '/api/v1/preview', {**extension_profile, 'runtime':incompatible['reference']}, expected=422)
+        assert rejected == {'error':'unsupported_format'} and not state(operator)['jobs']
     for profile in profiles:
         assert http(operator, ORIGIN, '/api/v1/preview', profile)['approved']
         http(operator, ORIGIN, '/api/v1/profiles', profile, expected=201)
@@ -406,6 +532,45 @@ def run_scenarios(work, profiles, context, settings, transport, ssh_client, cons
     assert state(operator)['deployment']['active'] == PROFILES[0]
     first_reply = completion(PROFILES[0])
     assert 'offloaded 31/31 layers to GPU' in (settings / 'fixture-backend.log').read_text()
+    if sys.argv[1:] in (['--extension'], ['--extension-browser']):
+        benchmark_id, after = job(operator, 'benchmark')
+        benchmark = after['benchmarks'][0]
+        assert benchmark['profile'] == PROFILES[0] and benchmark['output_tokens'] > 0
+        return {'jobs':{'import':imported, 'stage':staged, 'activate':activated, 'benchmark':benchmark_id},
+                'post_start_model_registered':True, 'post_start_runtime_preview_unapproved':True,
+                'browser_extension':sys.argv[1:] == ['--extension-browser'],
+                'invalid_pairing_rejected_before_jobs':True, 'gateway_completion_tokens':first_reply,
+                'benchmark':benchmark, 'source':'verified offline model'}
+    if sys.argv[1:] == ['--draft']:
+        log = (settings / 'fixture-backend.log').read_text()
+        assert re.search(r'"speculative"\s*:\s*true', log) and 'called impl draft-simple' in log
+        benchmark_id, after = job(operator, 'benchmark')
+        benchmark = after['benchmarks'][0]
+        assert benchmark['profile'] == PROFILES[0] and benchmark['output_tokens'] > 0
+        return {'jobs':{'import':imported, 'stage':staged, 'activate':activated, 'benchmark':benchmark_id},
+                'speculative_decoding_invoked':True, 'gateway_completion_tokens':first_reply, 'benchmark':benchmark,
+                'source':'verified offline target and draft'}
+    if sys.argv[1:] == ['--vision']:
+        def chunk(kind, data):
+            return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+        pixels = b''.join(b'\x00' + b'\xff\x00\x00' * 64 for _ in range(64))
+        png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 2, 0, 0, 0))
+               + chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b''))
+        picture = 'data:image/png;base64,' + base64.b64encode(png).decode()
+        gateway_key = (settings / 'gateway-key').read_text().strip()
+        answer = http(session(), GATEWAY, '/v1/chat/completions', {'model':'local/' + PROFILES[0],
+            'messages':[{'role':'user', 'content':[{'type':'text', 'text':'What is the main color in this image? Answer in one word.'},
+                                                   {'type':'image_url', 'image_url':{'url':picture}}]}],
+            'max_tokens':24, 'temperature':0}, gateway_key)
+        assert re.search(r'\bred\b', answer['choices'][0]['message']['content'], re.IGNORECASE)
+        log = (settings / 'fixture-backend.log').read_text()
+        assert 'image decoded (batch' in log and 'mtmd_backends: using Vulkan' in log
+        benchmark_id, after = job(operator, 'benchmark')
+        benchmark = after['benchmarks'][0]
+        assert benchmark['profile'] == PROFILES[0] and benchmark['output_tokens'] > 0
+        return {'jobs':{'import':imported, 'stage':staged, 'activate':activated, 'benchmark':benchmark_id},
+                'image_color_recognized':True, 'vulkan_image_encoding':True, 'benchmark':benchmark,
+                'source':'verified offline model and projector', 'input':'synthetic red image'}
     second_operator = login()
     with concurrent.futures.ThreadPoolExecutor() as workers:
         inference = workers.submit(completion, PROFILES[0], 512)
@@ -504,5 +669,20 @@ if __name__ == '__main__':
         exercise(directory)
     if sys.argv[1:] == ['--import-only']:
         print('PASS: authenticated offline import through the production console, broker and forced SSH')
+        sys.exit(0)
+    if sys.argv[1:] == ['--vision']:
+        print('PASS: console import, activation and Bifrost vision inference')
+        sys.exit(0)
+    if sys.argv[1:] == ['--draft']:
+        print('PASS: console import, activation and Bifrost draft-model inference')
+        sys.exit(0)
+    if sys.argv[1:] == ['--extension']:
+        print('PASS: post-start extension registration, safe preview and approved runtime inference')
+        sys.exit(0)
+    if sys.argv[1:] == ['--extension-browser']:
+        print('PASS: browser extension registration, safe preview and approved runtime inference')
+        sys.exit(0)
+    if sys.argv[1:] in (['--idle-closed'], ['--idle-viewer']):
+        print('PASS: ten-minute console and broker resource measurement')
         sys.exit(0)
     print('PASS: production console over TLS, restricted SSH, verified import, GPU inference via Bifrost, guarded switch, rollback, console restart and benchmark')

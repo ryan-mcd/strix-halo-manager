@@ -139,6 +139,10 @@ def verify_measurement(directory, scenario, entry):
     require(measurement['rss_peak_mib'] > 0, f'empty process RSS observation for {scenario}')
     if scenario in {'idle_closed', 'idle_viewer'}:
         require(measurement['elapsed_s'] >= 600, f'{scenario} needs ten minutes of observations')
+        require(positive(measurement.get('max_sample_gap_s'))
+                and measurement['max_sample_gap_s'] <= 5
+                and (measurement['samples'] - 1) * measurement['max_sample_gap_s'] >= measurement['elapsed_s'] * 0.99,
+                f'{scenario} requires resource samples no more than five seconds apart')
         if measurement['rss_peak_mib'] > 64 or measurement['one_cpu_mean_percent'] > 1:
             require(all(isinstance(entry.get(key), str) and entry[key].strip()
                         for key in ('cause', 'follow_up')),

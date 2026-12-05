@@ -2,13 +2,20 @@
 """Test device discovery and a 1 KiB dispatch with the image's packaged HIP library."""
 import argparse
 import ctypes
+from pathlib import Path
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('library', help='path to the image-owned libamdhip64 shared library')
     parser.add_argument('--copy-only', action='store_true', help='verify a host/device round trip without hipMemset')
+    parser.add_argument('--expected-selinux-type', help='require the running process to have this SELinux type')
     args = parser.parse_args()
+    if args.expected_selinux_type:
+        context = Path('/proc/self/attr/current').read_text().strip()
+        if len(context.split(':')) < 3 or context.split(':')[2] != args.expected_selinux_type:
+            raise SystemExit(f'unexpected SELinux process context: {context}')
+        print(f'SELinux process context: {context}', flush=True)
     hip = ctypes.CDLL(args.library)
 
     def check(name, *arguments):
