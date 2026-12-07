@@ -44,6 +44,23 @@ pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// enforce their administrator-approved configuration and report actual state.
 pub trait Orchestrator: Send + Sync {
     fn simulated(&self) -> bool;
+    fn hub_discovery_enabled(&self) -> bool {
+        false
+    }
+    fn hub_search(
+        &self,
+        _repo: String,
+    ) -> BackendFuture<'_, Result<crate::hub::GgufRepository, &'static str>> {
+        Box::pin(async { Err("hub_discovery_unavailable") })
+    }
+    fn hub_add(
+        &self,
+        _repo: String,
+        _commit: String,
+        _path: String,
+    ) -> BackendFuture<'_, Result<crate::orchestration::ApprovedPlan, &'static str>> {
+        Box::pin(async { Err("hub_discovery_unavailable") })
+    }
     /// The legacy backend cannot determine profile approval locally.
     fn profile_approved(
         &self,
@@ -254,6 +271,37 @@ impl Orchestrator for DemoBackend {
 }
 
 impl Engine {
+    pub fn hub_discovery_enabled(&self) -> bool {
+        self.backend.hub_discovery_enabled()
+    }
+    pub async fn hub_search(
+        &self,
+        repo: String,
+    ) -> Result<crate::hub::GgufRepository, &'static str> {
+        self.backend.hub_search(repo).await
+    }
+
+    pub async fn hub_add(
+        &self,
+        repo: String,
+        commit: String,
+        path: String,
+    ) -> Result<crate::orchestration::ApprovedPlan, &'static str> {
+        let plan = self.backend.hub_add(repo, commit, path).await?;
+        let mut store = self.store().map_err(|_| "database_error")?;
+        if !store
+            .save_model(&plan.model)
+            .map_err(|_| "database_error")?
+            || !store
+                .save_profile(&plan.profile)
+                .map_err(|_| "database_error")?
+        {
+            return Err("immutable_revision");
+        }
+        drop(store);
+        self.changed();
+        Ok(plan)
+    }
     pub fn new(
         store: Store,
         client: Option<Client>,

@@ -17,6 +17,10 @@ const errors = {
   runtime_unapproved: "The administrator has not approved this runtime revision.",
   unapproved_plan: "The administrator must approve this exact model, runtime, and profile before activation.",
   unapproved_model: "The administrator must approve this exact model before import.",
+  hub_discovery_unavailable: "Hugging Face model discovery is not enabled for this deployment.",
+  hub_metadata_failed: "Could not retrieve public model information from Hugging Face.",
+  invalid_hub_repository: "Enter a repository as owner/name.",
+  hub_file_unavailable: "The selected file is no longer available at that revision.",
   host_profile_unapproved: "The host administrator must approve this exact profile before activation.",
   import_required: "Verify the model artifacts in Library before staging this profile.",
   host_drain_failed_or_external_change: "The host could not confirm a safe drain. Check the gateway and serving account.",
@@ -192,6 +196,7 @@ function updateStatus() {
   const {deployment, active_profile: profile, history, jobs} = status;
   const operator = status.role === "operator";
   document.querySelectorAll(".operator").forEach((element) => { element.hidden = !operator; });
+  byId("hub-panel").hidden = !operator || !catalog?.hub_discovery;
   byId("role").textContent = status.role;
   byId("mode").textContent = status.simulated ? "Simulation" : "Host-connected";
   byId("mode").className = "badge" + (status.simulated ? " warn" : "");
@@ -306,6 +311,43 @@ function option(label, value) {
 }
 
 const profileForm = byId("profile-form");
+let hubSelection;
+let hubSearchSequence = 0;
+byId("hub-form").elements.repo.addEventListener("input", () => {
+  hubSearchSequence++;
+  hubSelection = null;
+  const sequence = ++hubSearchSequence;
+  byId("hub-results").hidden = true;
+});
+byId("hub-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  hubSelection = null;
+  byId("hub-results").hidden = true;
+  const output = byId("hub-feedback");
+  output.textContent = "Looking up files…";
+  try {
+    const result = await request(endpoints + "/hub/search", {repo: event.currentTarget.elements.repo.value.trim()});
+    if (sequence !== hubSearchSequence) return;
+    if (!result.files.length) { output.textContent = "No supported single-file GGUF models were found."; return; }
+    hubSelection = result;
+    byId("hub-file").replaceChildren(...result.files.map((file) => option(file.path + " · " + size(file.bytes), file.path)));
+    byId("hub-results").hidden = false;
+    output.textContent = "Choose a file. The download is pinned and verified; model compatibility is not guaranteed.";
+  } catch (error) { output.textContent = explain(error.message); }
+});
+byId("hub-add").addEventListener("click", async (event) => {
+  if (!hubSelection) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  const output = byId("hub-feedback");
+  try {
+    const result = await request(endpoints + "/hub/models", {repo: hubSelection.repo, commit: hubSelection.commit, path: byId("hub-file").value});
+    await refreshCatalog();
+    await submitJob("import", {model: result.model});
+    output.textContent = "Download queued. When it finishes, activate profile " + result.profile + " in Run a model.";
+  } catch (error) { output.textContent = explain(error.message); }
+  finally { button.disabled = false; }
+});
 function selections() {
   const model = catalog?.models.find((entry) => ref(entry.reference) === profileForm.elements.model.value);
   const runtime = catalog?.runtimes.find(({manifest}) => ref(manifest.reference) === profileForm.elements.runtime.value);
@@ -342,6 +384,7 @@ function settings() {
 
 function updateCatalog() {
   const operator = status?.role === "operator";
+  byId("hub-panel").hidden = !operator || !catalog.hub_discovery;
   const models = catalog.models.map((entry) => {
     const card = node("article",undefined,"panel");
     const head = node("div",undefined,"section-heading");

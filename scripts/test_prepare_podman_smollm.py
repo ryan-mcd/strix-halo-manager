@@ -18,7 +18,9 @@ spec.loader.exec_module(module)
 
 
 def run(root, model, socket, *options):
-    sys.argv = [str(script), '--root', str(root), '--model', str(model), '--socket', str(socket), *options]
+    sys.argv = [str(script), '--root', str(root), '--socket', str(socket), *options]
+    if model is not None:
+        sys.argv.extend(['--model', str(model)])
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         module.main()
 
@@ -66,5 +68,13 @@ with tempfile.TemporaryDirectory() as directory:
     else:
         raise AssertionError('incorrect digest was accepted')
     assert not failed.exists()
+    online = base / 'online'
+    run(online, None, base / 'podman.sock')
+    online_config = json.loads((online / 'backend.json').read_text())
+    online_model = json.loads((online / 'catalog.json').read_text())['models'][0]
+    assert online_config['operator_hub_gguf'] is True
+    assert Path(online_config['hub_ca_bundle']).is_file()
+    assert online_model['source']['kind'] == 'hugging_face'
+    assert online_model['files'][0]['path'] == online_model['source']['first']
 
 print('PASS: private setup, approved plan, refusal to overwrite and failed-import cleanup')

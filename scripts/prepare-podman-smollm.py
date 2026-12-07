@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Prepare a new private rootless test directory for the verified SmolLM2 file.
+"""Prepare a new private rootless test directory for Hub or offline models.
 
-This is administrator setup, not an API available to browser users. It never
-downloads a model, contacts Podman, or modifies an existing destination.
+This is administrator setup, not an API available to browser users. It does not
+download a model, contact Podman, or modify an existing destination.
 """
 import argparse
 import hashlib
@@ -24,7 +24,8 @@ RUNTIME_REVISION = IMAGE.rsplit(':', 1)[1]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', required=True, type=Path, help='new private directory; must not exist')
-    parser.add_argument('--model', required=True, type=Path, help='existing verified SmolLM2 GGUF')
+    parser.add_argument('--model', type=Path, help='optional existing verified SmolLM2 GGUF')
+    parser.add_argument('--ca-bundle', type=Path, default=Path('/etc/ssl/certs/ca-certificates.crt'), help='system TLS CA bundle for public Hub downloads')
     parser.add_argument('--socket', required=True, type=Path, help='rootless Podman API Unix socket path')
     parser.add_argument('--installation', default='smollm-test')
     parser.add_argument('--provider-port', type=int, default=8080)
@@ -46,19 +47,28 @@ def main():
         parser.error('root must have a canonical parent and a simple final name')
     if args.socket != args.socket.resolve(strict=False):
         parser.error('socket path must be canonical')
-    if args.model.is_symlink() or not args.model.is_file():
-        parser.error('model must be a regular file, not a symlink')
-    model_path = args.model.resolve(strict=True)
-    metadata = model_path.stat()
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != MODEL_SIZE:
-        parser.error('model size does not match the test manifest')
+    model_path = None
+    if args.model is not None:
+        if args.model.is_symlink() or not args.model.is_file():
+            parser.error('model must be a regular file, not a symlink')
+        model_path = args.model.resolve(strict=True)
+        metadata = model_path.stat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != MODEL_SIZE:
+            parser.error('model size does not match the test manifest')
+    ca_bundle = args.ca_bundle.resolve(strict=True)
+    if not ca_bundle.is_file() or not 0 < ca_bundle.stat().st_size <= 4 * 1024 * 1024:
+        parser.error('CA bundle must be a readable PEM file of at most 4 MiB')
     model_ref = {'id': 'smollm2-135m-q4', 'revision': MODEL_SHA}
     runtime_ref = {'id': 'llama-vulkan-test', 'revision': RUNTIME_REVISION}
+    filename = 'model.gguf' if model_path else 'SmolLM2-135M-Instruct-Q4_K_M.gguf'
+    source_spec = ({'kind': 'offline'} if model_path else {'kind': 'hugging_face',
+        'repo': 'bartowski/SmolLM2-135M-Instruct-GGUF',
+        'commit': '09816acd5d99df7be770d85ea30822623dab342c', 'first': filename})
     model = {
         'schema': 1, 'reference': model_ref, 'name': 'SmolLM2 135M Instruct Q4_K_M',
         'architecture': 'SmolLM2', 'format': 'gguf', 'quantization': 'Q4_K_M',
-        'tokenizer': 'smollm2-gguf', 'source': {'kind': 'offline'},
-        'files': [{'path': 'model.gguf', 'digest': MODEL_SHA, 'bytes': MODEL_SIZE, 'role': 'weights'}],
+        'tokenizer': 'smollm2-gguf', 'source': source_spec,
+        'files': [{'path': filename, 'digest': MODEL_SHA, 'bytes': MODEL_SIZE, 'role': 'weights'}],
         # 30 layers, 192 K and 192 V values per token, using f16 cache.
         'estimated_kv_bytes_per_token': 23040, 'compatibility': [],
     }
@@ -77,21 +87,23 @@ def main():
     try:
         for name in ('models', 'offline', 'journal', 'state', 'secrets'):
             (root / name).mkdir(mode=0o700)
-        source = root / 'offline' / model_ref['id'] / model_ref['revision']
-        source.mkdir(mode=0o700, parents=True)
-        digest = hashlib.sha256()
-        with model_path.open('rb') as original, (source / 'model.gguf').open('xb') as target:
-            while chunk := original.read(1024 * 1024):
-                digest.update(chunk)
-                target.write(chunk)
-        if digest.hexdigest() != MODEL_SHA or (source / 'model.gguf').stat().st_size != MODEL_SIZE:
-            raise ValueError('model content does not match the test manifest')
+        if model_path:
+            source = root / 'offline' / model_ref['id'] / model_ref['revision']
+            source.mkdir(mode=0o700, parents=True)
+            digest = hashlib.sha256()
+            with model_path.open('rb') as original, (source / 'model.gguf').open('xb') as target:
+                while chunk := original.read(1024 * 1024):
+                    digest.update(chunk)
+                    target.write(chunk)
+            if digest.hexdigest() != MODEL_SHA or (source / 'model.gguf').stat().st_size != MODEL_SIZE:
+                raise ValueError('model content does not match the test manifest')
+        shutil.copyfile(ca_bundle, root / 'hub-ca.pem')
         for name in ('operator', 'viewer', 'gateway', 'provider'):
             (root / 'secrets' / name).write_text(secrets.token_hex(32))
         config = {
             'socket': str(args.socket), 'installation_id': args.installation,
             'artifact_store': str(root / 'models'), 'offline_source': str(root / 'offline'),
-            'hub_ca_bundle': None, 'journal': str(root / 'journal'),
+            'hub_ca_bundle': str(root / 'hub-ca.pem'), 'operator_hub_gguf': True, 'journal': str(root / 'journal'),
             'serving_credential': str(root / 'secrets/provider'),
             'gateway_credential': str(root / 'secrets/gateway'),
             'gateway_control': f'127.0.0.1:{args.gateway_control_port}',

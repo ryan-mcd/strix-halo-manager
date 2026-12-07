@@ -7,6 +7,8 @@ The API is same-origin JSON over HTTPS in production. Sign in with `POST /api/v1
 | `/api/v1/status` | GET state, recent jobs, benchmark results and recent telemetry. |
 | `/api/v1/catalog` | GET the models, runtime entries and local approval flags, saved profiles and verified asset IDs. |
 | `/api/v1/models` and `/api/v1/runtimes` | POST a version 1 manifest. Existing immutable revisions accept an identical submission. Changed content under the same revision returns 409. |
+| `/api/v1/hub/search` | Operator POST of `{"repo":"owner/name"}`. When enabled, returns the immutable public Hub revision and available single-file GGUFs with published LFS sizes and hashes. |
+| `/api/v1/hub/models` | Operator POST of `{"repo":"owner/name","commit":"…","path":"…"}`. Rechecks metadata at the immutable revision and creates a model and profile using the administrator-configured runtime. Download remains a separate import job. |
 | `/api/v1/preview` | POST a profile. Returns format compatibility, evidence, runtime approval and import flags, artifact and KV estimates, target and active profile. `profile_approved` reports whether the exact plan is approved when the backend can determine it; it is null for the legacy backend. |
 | `/api/v1/profiles` | POST an immutable version 1 named profile. |
 | `/api/v1/jobs` | POST an action with `Idempotency-Key`. Returns 202 and `job_id`. A repeated key and identical action return the same ID. Reusing a key with different arguments returns 409. Full queue returns 429. |

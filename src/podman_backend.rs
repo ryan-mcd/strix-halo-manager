@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -38,6 +38,9 @@ pub struct Config {
     /// Administrator-provided PEM trust bundle for public Hub downloads.
     #[serde(default)]
     pub hub_ca_bundle: Option<PathBuf>,
+    /// Permit an authenticated operator to add public single-file GGUF models.
+    #[serde(default)]
+    pub operator_hub_gguf: bool,
     pub journal: PathBuf,
     pub serving_credential: PathBuf,
     pub gateway_credential: PathBuf,
@@ -91,9 +94,115 @@ fn memory_pressure(contents: &str) -> Option<f64> {
     Some(value)
 }
 
+fn operator_plan(
+    model: Model,
+    runtime: &crate::domain::Runtime,
+) -> Result<ApprovedPlan, &'static str> {
+    use crate::domain::{Adapter, FileRole, Format, Profile};
+    use sha2::{Digest, Sha256};
+    if !model.valid()
+        || model.format != Format::Gguf
+        || !matches!(model.source, Source::HuggingFace { .. })
+        || model.files.len() != 1
+        || model.files[0].role != FileRole::Weights
+        || !model.files[0].path.ends_with(".gguf")
+        || !matches!(
+            runtime.adapter,
+            Adapter::AiBoxGgufV1 | Adapter::LlamaCppLocalV1
+        )
+    {
+        return Err("invalid_hub_model");
+    }
+    let mut digest = Sha256::new();
+    digest.update(model.reference.key().as_bytes());
+    let id = format!("hf-{}", &hex::encode(digest.finalize())[..24]);
+    let profile = Profile {
+        schema: 1,
+        id: id.clone(),
+        alias: id,
+        model: model.reference.clone(),
+        runtime: runtime.reference.clone(),
+        settings: runtime
+            .parameters
+            .iter()
+            .map(|(key, value)| (key.clone(), value.default))
+            .collect(),
+    };
+    crate::domain::preview(&model, runtime, &profile, true)?;
+    Ok(ApprovedPlan {
+        model,
+        runtime: runtime.clone(),
+        profile,
+    })
+}
+
+fn read_operator_plans(path: &std::path::Path) -> Result<Vec<ApprovedPlan>, &'static str> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("invalid_operator_plans"),
+    };
+    let metadata = file.metadata().map_err(|_| "invalid_operator_plans")?;
+    if !metadata.is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.nlink() != 1
+        || metadata.len() > 4 * 1024 * 1024
+    {
+        return Err("invalid_operator_plans");
+    }
+    let mut data = Vec::new();
+    file.take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "invalid_operator_plans")?;
+    serde_json::from_slice(&data).map_err(|_| "invalid_operator_plans")
+}
+
+fn write_operator_plans(
+    directory: &std::path::Path,
+    plans: &[ApprovedPlan],
+) -> Result<(), &'static str> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let data = serde_json::to_vec(plans).map_err(|_| "operator_plans_write_failed")?;
+    if data.len() > 4 * 1024 * 1024 {
+        return Err("operator_plans_write_failed");
+    }
+    let temporary = directory.join(format!(
+        ".operator-plans-{}",
+        crate::random().map_err(|_| "operator_plans_write_failed")?
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(&temporary)
+            .map_err(|_| "operator_plans_write_failed")?;
+        file.write_all(&data)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "operator_plans_write_failed")?;
+        std::fs::rename(&temporary, directory.join("operator-plans.json"))
+            .map_err(|_| "operator_plans_write_failed")?;
+        std::fs::File::open(directory)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| "operator_plans_write_failed")
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    result
+}
+
 pub struct PodmanBackend {
     config: Config,
-    policy: ApprovalPolicy,
+    policy: RwLock<ApprovalPolicy>,
     client: PodmanClient,
     gateway: ControlClient,
     probe: ProviderProbe,
@@ -138,6 +247,33 @@ fn estimated_workload_memory(
 }
 
 impl PodmanBackend {
+    fn policy_snapshot(&self) -> Result<ApprovalPolicy, &'static str> {
+        self.policy
+            .read()
+            .map(|policy| policy.clone())
+            .map_err(|_| "operator_plans_unavailable")
+    }
+
+    async fn hub_client(&self) -> Result<crate::hub::HubClient, &'static str> {
+        use tokio::io::AsyncReadExt;
+        if !self.config.operator_hub_gguf {
+            return Err("hub_discovery_unavailable");
+        }
+        let path = self
+            .config
+            .hub_ca_bundle
+            .as_ref()
+            .ok_or("hub_ca_not_configured")?;
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| "invalid_hub_ca")?;
+        let mut pem = Vec::new();
+        file.take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut pem)
+            .await
+            .map_err(|_| "invalid_hub_ca")?;
+        crate::hub::HubClient::new(&pem)
+    }
     pub fn new(config: Config) -> Result<Self, &'static str> {
         if !crate::domain::id(&config.installation_id)
             || !config.artifact_store.is_absolute()
@@ -153,7 +289,7 @@ impl PodmanBackend {
         {
             return Err("invalid_podman_configuration");
         }
-        let policy = ApprovalPolicy::new(config.plans.clone())?;
+        let mut plans = config.plans.clone();
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let journal =
             std::fs::symlink_metadata(&config.journal).map_err(|_| "invalid_podman_journal")?;
@@ -183,6 +319,27 @@ impl PodmanBackend {
         }
         let lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
             .map_err(|_| "podman_backend_already_running")?;
+        if config.operator_hub_gguf {
+            let runtime = config
+                .plans
+                .iter()
+                .map(|plan| &plan.runtime)
+                .find(|runtime| {
+                    matches!(
+                        runtime.adapter,
+                        crate::domain::Adapter::AiBoxGgufV1
+                            | crate::domain::Adapter::LlamaCppLocalV1
+                    )
+                })
+                .ok_or("invalid_podman_configuration")?;
+            for plan in read_operator_plans(&config.journal.join("operator-plans.json"))? {
+                if plan != operator_plan(plan.model.clone(), runtime)? {
+                    return Err("invalid_operator_plans");
+                }
+                plans.push(plan);
+            }
+        }
+        let policy = ApprovalPolicy::new(plans)?;
         let client = PodmanClient::new(config.socket.clone())?;
         let gateway =
             ControlClient::new(config.gateway_control, config.gateway_credential.clone())?;
@@ -204,7 +361,7 @@ impl PodmanBackend {
         )?;
         Ok(Self {
             config,
-            policy,
+            policy: RwLock::new(policy),
             client,
             gateway,
             probe,
@@ -243,7 +400,7 @@ impl PodmanBackend {
                 .client
                 .reconcile(
                     &self.config.journal,
-                    &self.policy,
+                    &self.policy_snapshot()?,
                     &self.config.installation_id,
                     |plan| Ok(self.launch(plan)),
                 )
@@ -322,7 +479,12 @@ impl PodmanBackend {
         }
         if self
             .client
-            .verify_running_identity(&owned.container, &self.policy, &owned.plan, &self.probe)
+            .verify_running_identity(
+                &owned.container,
+                &self.policy_snapshot()?,
+                &owned.plan,
+                &self.probe,
+            )
             .await
             .is_err()
         {
@@ -336,7 +498,11 @@ impl PodmanBackend {
             });
         }
         self.gateway.resume().await?;
-        let metrics = self.probe.metrics(&self.policy, &owned.plan).await.ok();
+        let metrics = self
+            .probe
+            .metrics(&self.policy_snapshot()?, &owned.plan)
+            .await
+            .ok();
         Ok(Sample {
             timestamp: now(),
             observed: true,
@@ -367,7 +533,7 @@ impl PodmanBackend {
                     runtime: *runtime,
                 };
                 self.client
-                    .preflight(&self.policy, &plan, &self.launch(&plan))
+                    .preflight(&self.policy_snapshot()?, &plan, &self.launch(&plan))
                     .await
             }
             Command::Load {
@@ -380,7 +546,7 @@ impl PodmanBackend {
                     model: *model,
                     runtime: *runtime,
                 };
-                self.policy.authorize(&plan)?;
+                self.policy_snapshot()?.authorize(&plan)?;
                 if current.is_some() {
                     return Err("podman_workload_exists");
                 }
@@ -390,7 +556,7 @@ impl PodmanBackend {
                     .client
                     .create_recorded(
                         &self.config.journal,
-                        &self.policy,
+                        &self.policy_snapshot()?,
                         &plan,
                         &self.launch(&plan),
                     )
@@ -405,7 +571,7 @@ impl PodmanBackend {
                         .client
                         .verify_running_identity(
                             &owned.container,
-                            &self.policy,
+                            &self.policy_snapshot()?,
                             &owned.plan,
                             &self.probe,
                         )
@@ -421,7 +587,7 @@ impl PodmanBackend {
                         .client
                         .verify_running_identity(
                             &owned.container,
-                            &self.policy,
+                            &self.policy_snapshot()?,
                             &owned.plan,
                             &self.probe,
                         )
@@ -474,6 +640,105 @@ impl Orchestrator for PodmanBackend {
         false
     }
 
+    fn hub_discovery_enabled(&self) -> bool {
+        self.config.operator_hub_gguf && self.config.hub_ca_bundle.is_some()
+    }
+
+    fn hub_search(
+        &self,
+        repo: String,
+    ) -> BackendFuture<'_, Result<crate::hub::GgufRepository, &'static str>> {
+        Box::pin(async move { self.hub_client().await?.gguf_repository(&repo, None).await })
+    }
+
+    fn hub_add(
+        &self,
+        repo: String,
+        commit: String,
+        path: String,
+    ) -> BackendFuture<'_, Result<ApprovedPlan, &'static str>> {
+        Box::pin(async move {
+            use crate::domain::{ArtifactFile, FileRole, Format, Revision};
+            use sha2::{Digest, Sha256};
+            let repository = self
+                .hub_client()
+                .await?
+                .gguf_repository(&repo, Some(&commit))
+                .await?;
+            let file = repository
+                .files
+                .into_iter()
+                .find(|file| file.path == path)
+                .ok_or("hub_file_unavailable")?;
+            let mut digest = Sha256::new();
+            digest.update(repo.as_bytes());
+            digest.update(b"\0");
+            digest.update(path.as_bytes());
+            let id = format!("hub-{}", &hex::encode(digest.finalize())[..24]);
+            let name = path.rsplit('/').next().unwrap_or("GGUF");
+            let name: String = name.chars().take(128).collect();
+            let model = Model {
+                schema: 1,
+                reference: Revision {
+                    id,
+                    revision: file.digest.clone(),
+                },
+                name,
+                architecture: "GGUF".into(),
+                format: Format::Gguf,
+                quantization: "GGUF".into(),
+                tokenizer: "gguf".into(),
+                source: Source::HuggingFace {
+                    repo,
+                    commit,
+                    first: path.clone(),
+                },
+                files: vec![ArtifactFile {
+                    path,
+                    digest: file.digest,
+                    bytes: file.bytes,
+                    role: FileRole::Weights,
+                }],
+                // Conservative planning allowance; this is not model metadata
+                // and cannot guarantee that inference fits in memory.
+                estimated_kv_bytes_per_token: Some(4_194_304),
+                compatibility: Vec::new(),
+            };
+            let runtime = self
+                .config
+                .plans
+                .iter()
+                .map(|plan| &plan.runtime)
+                .find(|runtime| {
+                    matches!(
+                        runtime.adapter,
+                        crate::domain::Adapter::AiBoxGgufV1
+                            | crate::domain::Adapter::LlamaCppLocalV1
+                    )
+                })
+                .ok_or("hub_discovery_unavailable")?;
+            let plan = operator_plan(model, runtime)?;
+            let _operation = self.operation.lock().await;
+            let mut dynamic =
+                read_operator_plans(&self.config.journal.join("operator-plans.json"))?;
+            let already_present = dynamic.contains(&plan);
+            if !already_present {
+                dynamic.push(plan.clone());
+            }
+            let mut all = self.config.plans.clone();
+            all.extend(dynamic.iter().cloned());
+            let policy = ApprovalPolicy::new(all)?;
+            if !already_present {
+                write_operator_plans(&self.config.journal, &dynamic)?;
+            }
+            *self
+                .policy
+                .write()
+                .map_err(|_| "operator_plans_unavailable")? = policy;
+            Ok(plan)
+        })
+    }
+
     fn profile_approved(
         &self,
         model: &Model,
@@ -481,7 +746,8 @@ impl Orchestrator for PodmanBackend {
         profile: &crate::domain::Profile,
     ) -> Option<bool> {
         Some(
-            self.policy
+            self.policy_snapshot()
+                .ok()?
                 .authorize(&ApprovedPlan {
                     model: model.clone(),
                     runtime: runtime.clone(),
@@ -520,7 +786,7 @@ impl Orchestrator for PodmanBackend {
         cancelled: BackendFuture<'a, ()>,
     ) -> BackendFuture<'a, Result<(), &'static str>> {
         Box::pin(async move {
-            self.policy.authorize_model(&model)?;
+            self.policy_snapshot()?.authorize_model(&model)?;
             let mut cancelled = cancelled;
             let _operation = tokio::select! {
                 biased;
@@ -545,7 +811,7 @@ impl Orchestrator for PodmanBackend {
                 let client = crate::hub::HubClient::new(&pem)?;
                 return client
                     .import_with_guard(
-                        &self.policy,
+                        &self.policy_snapshot()?,
                         &model,
                         &self.config.artifact_store,
                         self.config.artifact_owner_uid,
@@ -561,7 +827,7 @@ impl Orchestrator for PodmanBackend {
                 .join(&model.reference.revision);
             let store = self.config.artifact_store.clone();
             let owner = self.config.artifact_owner_uid;
-            let policy = self.policy.clone();
+            let policy = self.policy_snapshot()?;
             let stop = Arc::new(AtomicBool::new(false));
             let _stop_on_drop = artifacts::CancelOnDrop(stop.clone());
             let worker_stop = stop.clone();
@@ -608,14 +874,24 @@ impl Orchestrator for PodmanBackend {
                 return Err("podman_external_change");
             }
             self.client
-                .verify_running_identity(&owned.container, &self.policy, &owned.plan, &self.probe)
+                .verify_running_identity(
+                    &owned.container,
+                    &self.policy_snapshot()?,
+                    &owned.plan,
+                    &self.probe,
+                )
                 .await?;
             let reading = self
                 .gateway
                 .benchmark(owned.plan.runtime.adapter, &owned.plan.profile.alias)
                 .await?;
             self.client
-                .verify_running_identity(&owned.container, &self.policy, &owned.plan, &self.probe)
+                .verify_running_identity(
+                    &owned.container,
+                    &self.policy_snapshot()?,
+                    &owned.plan,
+                    &self.probe,
+                )
                 .await?;
             Ok(reading)
         })
@@ -637,6 +913,44 @@ mod tests {
         routing::any,
     };
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn operator_gguf_plan_uses_fixed_runtime_and_survives_restart() {
+        let mut catalog: Catalog =
+            serde_json::from_str(include_str!("../fixtures/catalog.json")).unwrap();
+        let mut model = catalog.models.remove(0);
+        let mut runtime = catalog.runtimes.remove(0);
+        model.format = Format::Gguf;
+        model.files[0].path = "model.gguf".into();
+        model.source = Source::HuggingFace {
+            repo: "org/repo".into(),
+            commit: "a".repeat(40),
+            first: "model.gguf".into(),
+        };
+        runtime.adapter = Adapter::AiBoxGgufV1;
+        runtime.formats = vec![Format::Gguf];
+        let plan = operator_plan(model.clone(), &runtime).unwrap();
+        assert_eq!(plan.runtime, runtime);
+        assert_eq!(plan.model, model);
+        let root =
+            std::env::temp_dir().join(format!("strix-operator-plans-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_operator_plans(&root, std::slice::from_ref(&plan)).unwrap();
+        assert_eq!(
+            read_operator_plans(&root.join("operator-plans.json")).unwrap(),
+            vec![plan]
+        );
+        std::fs::set_permissions(
+            root.join("operator-plans.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(read_operator_plans(&root.join("operator-plans.json")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+        model.source = Source::Offline;
+        assert!(operator_plan(model, &runtime).is_err());
+    }
 
     #[test]
     fn host_memory_telemetry_rejects_invalid_or_ambiguous_readings() {
@@ -841,6 +1155,7 @@ mod tests {
             artifact_store: store,
             offline_source: source,
             hub_ca_bundle: None,
+            operator_hub_gguf: false,
             journal: journal.clone(),
             serving_credential: serving_key,
             gateway_credential: gateway_key,
@@ -1173,6 +1488,7 @@ mod tests {
             artifact_store: store,
             offline_source: source,
             hub_ca_bundle: None,
+            operator_hub_gguf: false,
             journal: journal.clone(),
             serving_credential: serving_key,
             gateway_credential: gateway_key,
@@ -1548,6 +1864,7 @@ mod tests {
             artifact_store: root.clone(),
             offline_source: root.clone(),
             hub_ca_bundle: None,
+            operator_hub_gguf: false,
             journal,
             serving_credential: root.join("serving"),
             gateway_credential: root.join("gateway"),

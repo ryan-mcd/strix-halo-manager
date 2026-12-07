@@ -236,7 +236,8 @@ async fn catalog(State(app): State<Shared>, headers: HeaderMap) -> ApiResult<Jso
         .collect();
     Ok(Json(json!({
         "models":store.models().map_err(db_error)?,"runtimes":runtimes,
-        "profiles":store.profiles().map_err(db_error)?, "imports":store.imports().map_err(db_error)?
+        "profiles":store.profiles().map_err(db_error)?, "imports":store.imports().map_err(db_error)?,
+        "hub_discovery": app.engine.hub_discovery_enabled()
     })))
 }
 
@@ -260,6 +261,47 @@ async fn register_model(
     }
     app.engine.changed();
     Ok(StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HubSearch {
+    repo: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HubAdd {
+    repo: String,
+    commit: String,
+    path: String,
+}
+
+async fn hub_search(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<HubSearch>,
+) -> ApiResult<Json<strix_manager::hub::GgufRepository>> {
+    app.access(&headers, true)?;
+    Ok(Json(
+        app.engine.hub_search(input.repo).await.map_err(rejected)?,
+    ))
+}
+
+async fn hub_add(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<HubAdd>,
+) -> ApiResult<Json<Value>> {
+    app.access(&headers, true)?;
+    let plan = app
+        .engine
+        .hub_add(input.repo, input.commit, input.path)
+        .await
+        .map_err(rejected)?;
+    Ok(Json(
+        json!({"model": plan.model.reference, "profile": plan.profile.id}),
+    ))
 }
 
 async fn register_runtime(
@@ -550,6 +592,8 @@ fn router(app: Shared) -> Router {
         .route("/api/v1/status", get(status))
         .route("/api/v1/catalog", get(catalog))
         .route("/api/v1/models", post(register_model))
+        .route("/api/v1/hub/search", post(hub_search))
+        .route("/api/v1/hub/models", post(hub_add))
         .route("/api/v1/runtimes", post(register_runtime))
         .route("/api/v1/preview", post(preview))
         .route("/api/v1/profiles", post(save_profile))

@@ -25,6 +25,21 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
 
+/// Public immutable GGUF entries offered by the Hub metadata endpoint.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GgufRepository {
+    pub repo: String,
+    pub commit: String,
+    pub files: Vec<GgufFile>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GgufFile {
+    pub path: String,
+    pub bytes: u64,
+    pub digest: String,
+}
+
 const HOSTS: &[&str] = &[
     "huggingface.co",
     "us.aws.cdn.hf.co",
@@ -70,6 +85,47 @@ impl HubClient {
             #[cfg(test)]
             fixture_port: None,
         })
+    }
+
+    /// Fetch metadata directly from the public Hub; callers cannot choose URLs
+    /// or supply checksums. Only immutable, single-file LFS GGUFs are offered.
+    pub async fn gguf_repository(
+        &self,
+        repo: &str,
+        revision: Option<&str>,
+    ) -> Result<GgufRepository, &'static str> {
+        if !crate::domain::relative(repo) || repo.split('/').count() != 2 {
+            return Err("invalid_hub_repository");
+        }
+        if revision.is_some_and(|revision| !crate::domain::hex_len(revision, 40)) {
+            return Err("invalid_hub_revision");
+        }
+        let path = match revision {
+            Some(revision) => format!("/api/models/{repo}/revision/{revision}?blobs=true"),
+            None => format!("/api/models/{repo}?blobs=true"),
+        };
+        let uri: Uri = format!("https://huggingface.co{path}")
+            .parse()
+            .map_err(|_| "invalid_hub_repository")?;
+        let request = Request::get(uri)
+            .header("accept-encoding", "identity")
+            .body(Body::empty())
+            .map_err(|_| "hub_metadata_failed")?;
+        let response = tokio::time::timeout(Duration::from_secs(30), self.client.request(request))
+            .await
+            .map_err(|_| "hub_metadata_failed")?
+            .map_err(|_| "hub_metadata_failed")?;
+        if response.status() != StatusCode::OK {
+            return Err("hub_metadata_failed");
+        }
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(30),
+            axum::body::to_bytes(Body::new(response.into_body()), 4 * 1024 * 1024),
+        )
+        .await
+        .map_err(|_| "hub_metadata_failed")?
+        .map_err(|_| "hub_metadata_failed")?;
+        parse_gguf_repository(repo, revision, &bytes)
     }
 
     fn allowed(&self, uri: &Uri) -> bool {
@@ -258,6 +314,65 @@ impl HubClient {
     }
 }
 
+fn parse_gguf_repository(
+    repo: &str,
+    revision: Option<&str>,
+    bytes: &[u8],
+) -> Result<GgufRepository, &'static str> {
+    let info: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "hub_metadata_failed")?;
+    let commit = info["sha"]
+        .as_str()
+        .filter(|s| crate::domain::hex_len(s, 40))
+        .ok_or("hub_metadata_failed")?
+        .to_owned();
+    if revision.is_some_and(|revision| revision != commit) {
+        return Err("hub_metadata_failed");
+    }
+    let siblings = info["siblings"].as_array().ok_or("hub_metadata_failed")?;
+    let mut files = Vec::new();
+    for entry in siblings {
+        let Some(path) = entry["rfilename"]
+            .as_str()
+            .filter(|s| crate::domain::relative(s) && s.ends_with(".gguf"))
+        else {
+            continue;
+        };
+        // Split GGUF sets require all shards and are not represented as a single file.
+        if path.as_bytes().windows(4).any(|part| part == b"-of-") {
+            continue;
+        }
+        let Some(digest) = entry["lfs"]["sha256"]
+            .as_str()
+            .filter(|s| crate::domain::hex_len(s, 64))
+        else {
+            continue;
+        };
+        let Some(size) = entry["size"]
+            .as_u64()
+            .filter(|s| *s > 0 && *s <= crate::domain::MAX_ARTIFACT_BYTES)
+        else {
+            continue;
+        };
+        if entry["lfs"]["size"].as_u64() != Some(size) {
+            continue;
+        }
+        files.push(GgufFile {
+            path: path.to_owned(),
+            bytes: size,
+            digest: digest.to_owned(),
+        });
+        if files.len() > 128 {
+            return Err("hub_too_many_files");
+        }
+    }
+    Ok(GgufRepository {
+        repo: repo.to_owned(),
+        commit,
+        files,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +387,25 @@ mod tests {
         net::TcpListener,
     };
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn hub_metadata_accepts_only_pinned_single_file_gguf_entries() {
+        let sha = "a".repeat(40);
+        let digest = "b".repeat(64);
+        let metadata = serde_json::json!({"sha":sha,"siblings":[
+            {"rfilename":"model.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
+            {"rfilename":"../../escape.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
+            {"rfilename":"split-00001-of-00002.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
+            {"rfilename":"wrong.gguf","size":11,"lfs":{"sha256":digest,"size":10}},
+            {"rfilename":"model.safetensors","size":10,"lfs":{"sha256":digest,"size":10}}
+        ]});
+        let bytes = serde_json::to_vec(&metadata).unwrap();
+        let result = parse_gguf_repository("owner/model", Some(&sha), &bytes).unwrap();
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].path, "model.gguf");
+        assert_eq!(result.files[0].digest, digest);
+        assert!(parse_gguf_repository("owner/model", Some(&"c".repeat(40)), &bytes).is_err());
+    }
 
     fn plan() -> ApprovedPlan {
         let mut catalog: Catalog =
