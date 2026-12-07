@@ -76,5 +76,20 @@ with tempfile.TemporaryDirectory() as directory:
     assert Path(online_config['hub_ca_bundle']).is_file()
     assert online_model['source']['kind'] == 'hugging_face'
     assert online_model['files'][0]['path'] == online_model['source']['first']
+    cert, key = base / 'cert.pem', base / 'key.pem'
+    cert.write_text('test certificate')
+    key.write_text('test key')
+    kube = base / 'kube'
+    run(kube, None, kube / 'api/podman.sock', '--origin', 'https://example.test:8443',
+        '--tls-cert', str(cert), '--tls-key', str(key), '--provider-port', '18080',
+        '--gateway-control-port', '19091')
+    app = json.loads((kube / 'app.kube.yaml').read_text())
+    proxy = json.loads((kube / 'proxy.kube.yaml').read_text())
+    assert [c['name'] for c in app['spec']['containers']] == ['console', 'gateway']
+    assert [c['name'] for c in proxy['spec']['containers']] == ['nginx']
+    assert app['spec']['hostNetwork'] and proxy['spec']['hostNetwork']
+    assert (kube / 'tls/privkey.pem').read_text() == 'test key'
+    assert stat.S_IMODE((kube / 'tls/privkey.pem').stat().st_mode) == 0o600
+    assert json.loads((kube / 'backend.json').read_text())['socket'] == str(kube / 'api/podman.sock')
 
 print('PASS: private setup, approved plan, refusal to overwrite and failed-import cleanup')

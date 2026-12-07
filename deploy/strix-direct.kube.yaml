@@ -1,3 +1,4 @@
+# HISTORICAL private-network fixture; for the current POC see docs/podman-poc.md.
 # EXPERIMENTAL Podman kube-play example, not an ordinary Kubernetes manifest.
 # Replace every REPLACE value, the UID/GID, origin and both image references.
 # kube-play relabels hostPath volumes: use dedicated application and API paths.
