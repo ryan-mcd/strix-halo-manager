@@ -20,6 +20,17 @@ def validate_scan_identity(manifest, image):
         raise ValueError('image scan does not match the verified OCI configuration digest')
 
 
+# These rootless Podman POC examples deliberately share host networking so the
+# separately launched proxy, console, gateway and inference container can use
+# the existing loopback endpoints. Keep the findings in the Trivy report; this
+# exception does not apply to other files or other checks.
+PODMAN_POC_HOST_NETWORK = frozenset({
+    'deploy/podman/app.kube.yaml',
+    'deploy/podman/proxy-http.kube.yaml',
+    'deploy/podman/proxy-tls.kube.yaml',
+})
+
+
 def scan_blocks(report):
     for result in report['Results'] or []:
         for label, field, identity in (('vulnerability', 'Vulnerabilities', 'VulnerabilityID'),
@@ -27,6 +38,9 @@ def scan_blocks(report):
                                        ('secret', 'Secrets', 'RuleID')):
             for item in result.get(field) or []:
                 if label == 'configuration' and item.get('Status') != 'FAIL':
+                    continue
+                if (label == 'configuration' and item.get('ID') == 'KSV-0009'
+                        and result['Target'] in PODMAN_POC_HOST_NETWORK):
                     continue
                 if label == 'secret' or item.get('Severity') in ('CRITICAL', 'HIGH'):
                     yield f'{label} {item.get(identity, "unknown")} in {result["Target"]}'

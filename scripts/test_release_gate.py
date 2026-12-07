@@ -13,6 +13,14 @@ assert list(scan_blocks({"Results": [{"Target": "Containerfile", "Misconfigurati
     {"ID": "fixture-high", "Status": "FAIL", "Severity": "HIGH"},
     {"ID": "fixture-passed", "Status": "PASS", "Severity": "HIGH"},
 ]}]})) == ["configuration fixture-high in Containerfile"]
+for path in ('deploy/podman/app.kube.yaml', 'deploy/podman/proxy-http.kube.yaml',
+             'deploy/podman/proxy-tls.kube.yaml'):
+    assert not list(scan_blocks({'Results': [{'Target': path, 'Misconfigurations': [
+        {'ID': 'KSV-0009', 'Status': 'FAIL', 'Severity': 'HIGH'}]}]}))
+    assert list(scan_blocks({'Results': [{'Target': path, 'Misconfigurations': [
+        {'ID': 'KSV-OTHER', 'Status': 'FAIL', 'Severity': 'HIGH'}]}]}))
+assert list(scan_blocks({'Results': [{'Target': 'deploy/other.kube.yaml', 'Misconfigurations': [
+    {'ID': 'KSV-0009', 'Status': 'FAIL', 'Severity': 'HIGH'}]}]}))
 assert list(sast_blocks({"runs": [{"tool": {"driver": {"name": "CodeQL", "rules": [
     {"id": "smoke", "properties": {"security-severity": "9.1"}},
 ]}}, "invocations": [{"executionSuccessful": True}], "results": [{"ruleId": "smoke"}]}]})) == ["SAST smoke"]
