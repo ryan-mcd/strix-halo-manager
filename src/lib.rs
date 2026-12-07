@@ -1,8 +1,20 @@
 #![forbid(unsafe_code)]
 
+pub mod artifacts;
 pub mod domain;
 pub mod engine;
+pub mod gateway;
 pub mod host;
+pub mod hub;
+pub mod import_worker;
+pub mod kube_admission;
+pub mod kube_import;
+pub mod kubernetes;
+pub mod kubernetes_backend;
+pub mod orchestration;
+pub mod podman;
+pub mod podman_backend;
+pub mod provider;
 pub mod store;
 pub mod telemetry;
 

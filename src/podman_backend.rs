@@ -1,0 +1,1623 @@
+//! Experimental direct Podman implementation of the job-engine boundary.
+//! All paths, devices, images and plans come from administrator configuration.
+use crate::{
+    artifacts,
+    domain::{Model, Source},
+    engine::{BackendFuture, Orchestrator},
+    gateway::ControlClient,
+    host::Command,
+    now,
+    orchestration::{ApprovalPolicy, ApprovedPlan},
+    podman::{
+        self, CreatedContainer, CreatedState, PodmanApiMode, PodmanClient, PodmanGpu,
+        PodmanLaunchConfig, PodmanNetwork, PrivateNetwork, ReconciledContainer,
+    },
+    provider::{ProviderNetwork, ProviderProbe},
+    telemetry::{BenchmarkReading, Sample},
+};
+use serde::Deserialize;
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Mutex;
+
+/// This file is trusted operator configuration, not a browser API payload.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub socket: PathBuf,
+    pub installation_id: String,
+    pub artifact_store: PathBuf,
+    pub offline_source: PathBuf,
+    /// Administrator-provided PEM trust bundle for public Hub downloads.
+    #[serde(default)]
+    pub hub_ca_bundle: Option<PathBuf>,
+    pub journal: PathBuf,
+    pub serving_credential: PathBuf,
+    pub gateway_credential: PathBuf,
+    pub gateway_control: SocketAddr,
+    pub provider: SocketAddr,
+    pub artifact_owner_uid: u32,
+    #[serde(default)]
+    pub selinux_shared_relabel: bool,
+    pub memory_reserve_bytes: u64,
+    pub runtime_overhead_bytes: u64,
+    pub gpu: PodmanGpu,
+    pub api_mode: PodmanApiMode,
+    pub network: PodmanNetwork,
+    #[serde(default)]
+    pub private_network: Option<PrivateNetwork>,
+    pub plans: Vec<ApprovedPlan>,
+}
+
+struct Owned {
+    plan: ApprovedPlan,
+    container: CreatedContainer,
+}
+
+fn memory_available(contents: &str) -> Option<u64> {
+    let mut values = contents
+        .lines()
+        .filter_map(|line| line.strip_prefix("MemAvailable:"));
+    let mut fields = values.next()?.split_whitespace();
+    if values.next().is_some() {
+        return None;
+    }
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    if fields.next() != Some("kB") || fields.next().is_some() {
+        return None;
+    }
+    kib.checked_mul(1024)
+}
+
+fn memory_pressure(contents: &str) -> Option<f64> {
+    let mut lines = contents
+        .lines()
+        .filter_map(|line| line.strip_prefix("some "));
+    let mut fields = lines
+        .next()?
+        .split_whitespace()
+        .filter_map(|field| field.strip_prefix("avg10="));
+    let value = fields.next()?.parse::<f64>().ok()?;
+    if lines.next().is_some() || fields.next().is_some() || !(0.0..=100.0).contains(&value) {
+        return None;
+    }
+    Some(value)
+}
+
+pub struct PodmanBackend {
+    config: Config,
+    policy: ApprovalPolicy,
+    client: PodmanClient,
+    gateway: ControlClient,
+    probe: ProviderProbe,
+    operation: Arc<Mutex<()>>,
+    current: Mutex<Option<Owned>>,
+    _journal_lock: nix::fcntl::Flock<std::fs::File>,
+}
+
+// An approved memory_gib is an operator-provided total workload estimate, not
+// a measured limit. Keep the on-disk artifact total as a conservative floor.
+fn estimated_workload_memory(
+    preview: &crate::domain::Preview,
+    plan: &ApprovedPlan,
+) -> Result<u64, &'static str> {
+    let budget = plan
+        .profile
+        .settings
+        .get("memory_gib")
+        .map(|value| {
+            u64::try_from(*value)
+                .ok()
+                .filter(|value| *value > 0)
+                .and_then(|value| value.checked_mul(1024 * 1024 * 1024))
+                .ok_or("memory_estimate_unavailable")
+        })
+        .transpose()?;
+    let calculated = preview
+        .kv_bytes
+        .map(|kv| {
+            preview
+                .artifact_bytes
+                .checked_add(kv)
+                .ok_or("memory_estimate_unavailable")
+        })
+        .transpose()?;
+    match (calculated, budget) {
+        (Some(calculated), Some(budget)) => Ok(calculated.max(budget)),
+        (Some(calculated), None) => Ok(calculated),
+        (None, Some(budget)) => Ok(preview.artifact_bytes.max(budget)),
+        (None, None) => Err("memory_estimate_unavailable"),
+    }
+}
+
+impl PodmanBackend {
+    pub fn new(config: Config) -> Result<Self, &'static str> {
+        if !crate::domain::id(&config.installation_id)
+            || !config.artifact_store.is_absolute()
+            || !config.offline_source.is_absolute()
+            || !config.journal.is_absolute()
+            || !config.serving_credential.is_absolute()
+            || config
+                .hub_ca_bundle
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+            || config.plans.is_empty()
+            || config.memory_reserve_bytes < 2 * 1024 * 1024 * 1024
+        {
+            return Err("invalid_podman_configuration");
+        }
+        let policy = ApprovalPolicy::new(config.plans.clone())?;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let journal =
+            std::fs::symlink_metadata(&config.journal).map_err(|_| "invalid_podman_journal")?;
+        if !journal.is_dir()
+            || journal.uid() != nix::unistd::geteuid().as_raw()
+            || journal.mode() & 0o777 != 0o700
+            || config.journal.canonicalize().ok().as_deref() != Some(config.journal.as_path())
+        {
+            return Err("invalid_podman_journal");
+        }
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(config.journal.join("backend.lock"))
+            .map_err(|_| "invalid_podman_journal")?;
+        let lock_metadata = lock.metadata().map_err(|_| "invalid_podman_journal")?;
+        if !lock_metadata.is_file()
+            || lock_metadata.uid() != nix::unistd::geteuid().as_raw()
+            || lock_metadata.mode() & 0o777 != 0o600
+            || lock_metadata.nlink() != 1
+        {
+            return Err("invalid_podman_journal");
+        }
+        let lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .map_err(|_| "podman_backend_already_running")?;
+        let client = PodmanClient::new(config.socket.clone())?;
+        let gateway =
+            ControlClient::new(config.gateway_control, config.gateway_credential.clone())?;
+        if config.private_network.as_ref().is_some_and(|network| {
+            config.provider.ip() != std::net::IpAddr::V4(network.provider_ip)
+                || config.provider.port() != 8080
+                || !matches!(config.network, PodmanNetwork::Bridge)
+        }) {
+            return Err("invalid_podman_configuration");
+        }
+        let probe = ProviderProbe::new(
+            config.provider,
+            config.serving_credential.clone(),
+            if config.private_network.is_some() {
+                ProviderNetwork::TrustedClusterNetwork
+            } else {
+                ProviderNetwork::HostLoopback
+            },
+        )?;
+        Ok(Self {
+            config,
+            policy,
+            client,
+            gateway,
+            probe,
+            operation: Arc::new(Mutex::new(())),
+            current: Mutex::new(None),
+            _journal_lock: lock,
+        })
+    }
+
+    fn launch(&self, plan: &ApprovedPlan) -> PodmanLaunchConfig {
+        PodmanLaunchConfig {
+            installation_id: self.config.installation_id.clone(),
+            model_directory: self.model_directory(&plan.model),
+            credential_file: self.config.serving_credential.clone(),
+            artifact_owner_uid: self.config.artifact_owner_uid,
+            selinux_shared_relabel: self.config.selinux_shared_relabel,
+            gpu: self.config.gpu.clone(),
+            api_mode: self.config.api_mode,
+            network: self.config.network,
+            private_network: self.config.private_network.clone(),
+            gateway_port: self.config.provider.port(),
+        }
+    }
+
+    fn model_directory(&self, model: &Model) -> PathBuf {
+        self.config
+            .artifact_store
+            .join("models")
+            .join(&model.reference.id)
+            .join(&model.reference.revision)
+    }
+
+    async fn discover(&self, current: &mut Option<Owned>) -> Result<(), &'static str> {
+        if current.is_none() {
+            match self
+                .client
+                .reconcile(
+                    &self.config.journal,
+                    &self.policy,
+                    &self.config.installation_id,
+                    |plan| Ok(self.launch(plan)),
+                )
+                .await?
+            {
+                ReconciledContainer::Inactive => {}
+                ReconciledContainer::Owned {
+                    plan, container, ..
+                } => {
+                    *current = Some(Owned {
+                        plan: *plan,
+                        container,
+                    })
+                }
+            }
+        }
+        let inventory = self.client.inventory().await?;
+        let candidate = podman::managed_candidate(&inventory, &self.config.installation_id)?;
+        match (current.as_ref(), candidate) {
+            (None, None) => Ok(()),
+            (Some(owned), Some(candidate)) if candidate.id == owned.container.id() => Ok(()),
+            (Some(owned), None) => {
+                self.client
+                    .retire_ownership(&owned.container, &self.config.journal)
+                    .await?;
+                *current = None;
+                Ok(())
+            }
+            _ => Err("podman_external_change"),
+        }
+    }
+
+    fn memory_preflight(&self, plan: &ApprovedPlan) -> Result<(), &'static str> {
+        let preview = crate::domain::preview(&plan.model, &plan.runtime, &plan.profile, true)?;
+        let estimated = estimated_workload_memory(&preview, plan)?;
+        let required = estimated
+            .checked_add(self.config.runtime_overhead_bytes)
+            .and_then(|bytes| bytes.checked_add(self.config.memory_reserve_bytes))
+            .ok_or("memory_estimate_unavailable")?;
+        let contents =
+            std::fs::read_to_string("/proc/meminfo").map_err(|_| "memory_info_unavailable")?;
+        let available = memory_available(&contents).ok_or("memory_info_unavailable")?;
+        if available < required {
+            return Err("insufficient_memory_headroom");
+        }
+        Ok(())
+    }
+
+    async fn sample(&self) -> Result<Sample, &'static str> {
+        let mut current = self.current.lock().await;
+        self.discover(&mut current).await?;
+        let Some(owned) = current.as_ref() else {
+            self.gateway.suspend().await?;
+            return Ok(Sample {
+                timestamp: now(),
+                observed: true,
+                backend_status: "inactive".into(),
+                ..Sample::default()
+            });
+        };
+        let state = self.client.state_created(&owned.container).await?;
+        if state != CreatedState::Running {
+            self.gateway.suspend().await?;
+            return Ok(Sample {
+                timestamp: now(),
+                observed: true,
+                active_profile: Some(owned.plan.profile.id.clone()),
+                backend_status: if state == CreatedState::Created {
+                    "loading"
+                } else {
+                    "failed"
+                }
+                .into(),
+                ..Sample::default()
+            });
+        }
+        if self
+            .client
+            .verify_running_identity(&owned.container, &self.policy, &owned.plan, &self.probe)
+            .await
+            .is_err()
+        {
+            self.gateway.suspend().await?;
+            return Ok(Sample {
+                timestamp: now(),
+                observed: true,
+                active_profile: Some(owned.plan.profile.id.clone()),
+                backend_status: "loading".into(),
+                ..Sample::default()
+            });
+        }
+        self.gateway.resume().await?;
+        let metrics = self.probe.metrics(&self.policy, &owned.plan).await.ok();
+        Ok(Sample {
+            timestamp: now(),
+            observed: true,
+            active_profile: Some(owned.plan.profile.id.clone()),
+            backend_status: "ready".into(),
+            gateway_available: Some(true),
+            active_requests: metrics.as_ref().and_then(|m| m.active_requests),
+            queued_requests: metrics.as_ref().and_then(|m| m.queued_requests),
+            prompt_counter: metrics.as_ref().and_then(|m| m.prompt_counter),
+            decode_counter: metrics.as_ref().and_then(|m| m.decode_counter),
+            ..Sample::default()
+        })
+    }
+
+    async fn execute(&self, command: Command) -> Result<(), &'static str> {
+        let _operation = self.operation.lock().await;
+        let mut current = self.current.lock().await;
+        self.discover(&mut current).await?;
+        match command {
+            Command::Preflight {
+                profile,
+                model,
+                runtime,
+            } => {
+                let plan = ApprovedPlan {
+                    profile,
+                    model: *model,
+                    runtime: *runtime,
+                };
+                self.client
+                    .preflight(&self.policy, &plan, &self.launch(&plan))
+                    .await
+            }
+            Command::Load {
+                profile,
+                model,
+                runtime,
+            } => {
+                let plan = ApprovedPlan {
+                    profile,
+                    model: *model,
+                    runtime: *runtime,
+                };
+                self.policy.authorize(&plan)?;
+                if current.is_some() {
+                    return Err("podman_workload_exists");
+                }
+                self.gateway.drain().await?;
+                self.memory_preflight(&plan)?;
+                let container = self
+                    .client
+                    .create_recorded(
+                        &self.config.journal,
+                        &self.policy,
+                        &plan,
+                        &self.launch(&plan),
+                    )
+                    .await?;
+                *current = Some(Owned { plan, container });
+                let owned = current.as_ref().ok_or("podman_workload_missing")?;
+                if let Err(error) = self.client.start_created(&owned.container).await {
+                    // A failed or lost response can still mean Podman started
+                    // the container. Report success only if its identity is
+                    // already verified; otherwise preserve the original error.
+                    if self
+                        .client
+                        .verify_running_identity(
+                            &owned.container,
+                            &self.policy,
+                            &owned.plan,
+                            &self.probe,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        return self.gateway.resume().await;
+                    }
+                    return Err(error);
+                }
+                for _ in 0..90 {
+                    let readiness = self
+                        .client
+                        .verify_running_identity(
+                            &owned.container,
+                            &self.policy,
+                            &owned.plan,
+                            &self.probe,
+                        )
+                        .await;
+                    #[cfg(test)]
+                    if std::env::var_os("STRIX_REAL_MODEL").is_some()
+                        && let Err(error) = &readiness
+                    {
+                        eprintln!("hardware fixture readiness: {error}");
+                    }
+                    if readiness.is_ok() {
+                        return self.gateway.resume().await;
+                    }
+                    if matches!(readiness, Err("podman_not_running"))
+                        && self.client.state_created(&owned.container).await?
+                            == CreatedState::Stopped
+                    {
+                        return Err("podman_workload_failed");
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Err("readiness_identity_failed")
+            }
+            Command::Unload { profile } => {
+                let owned = current.as_ref().ok_or("podman_workload_missing")?;
+                if owned.plan.profile.id != profile {
+                    return Err("podman_external_change");
+                }
+                self.gateway.drain().await?;
+                if self.client.state_created(&owned.container).await? == CreatedState::Running {
+                    self.client.stop_created(&owned.container).await?;
+                    if self.client.state_created(&owned.container).await? != CreatedState::Stopped {
+                        return Err("podman_workload_not_stopped");
+                    }
+                }
+                self.client.remove_created(&owned.container).await?;
+                self.client
+                    .retire_ownership(&owned.container, &self.config.journal)
+                    .await?;
+                *current = None;
+                Ok(())
+            }
+            _ => Err("unsupported_podman_operation"),
+        }
+    }
+}
+
+impl Orchestrator for PodmanBackend {
+    fn simulated(&self) -> bool {
+        false
+    }
+
+    fn profile_approved(
+        &self,
+        model: &Model,
+        runtime: &crate::domain::Runtime,
+        profile: &crate::domain::Profile,
+    ) -> Option<bool> {
+        Some(
+            self.policy
+                .authorize(&ApprovedPlan {
+                    model: model.clone(),
+                    runtime: runtime.clone(),
+                    profile: profile.clone(),
+                })
+                .is_ok(),
+        )
+    }
+
+    fn observe(&self) -> BackendFuture<'_, Sample> {
+        Box::pin(async move {
+            let mut sample = match self.sample().await {
+                Ok(sample) => sample,
+                Err(_) => {
+                    let _ = self.gateway.suspend().await;
+                    Sample {
+                        timestamp: now(),
+                        backend_status: "unavailable".into(),
+                        ..Sample::default()
+                    }
+                }
+            };
+            sample.host_available_bytes = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|text| memory_available(&text));
+            sample.host_memory_pressure_percent = std::fs::read_to_string("/proc/pressure/memory")
+                .ok()
+                .and_then(|text| memory_pressure(&text));
+            sample
+        })
+    }
+
+    fn import<'a>(
+        &'a self,
+        model: Model,
+        cancelled: BackendFuture<'a, ()>,
+    ) -> BackendFuture<'a, Result<(), &'static str>> {
+        Box::pin(async move {
+            self.policy.authorize_model(&model)?;
+            let mut cancelled = cancelled;
+            let _operation = tokio::select! {
+                biased;
+                () = &mut cancelled => return Err("host_import_cancelled"),
+                guard = self.operation.clone().lock_owned() => guard,
+            };
+            if matches!(model.source, Source::HuggingFace { .. }) {
+                use tokio::io::AsyncReadExt;
+                let path = self
+                    .config
+                    .hub_ca_bundle
+                    .as_ref()
+                    .ok_or("hub_ca_not_configured")?;
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(|_| "invalid_hub_ca")?;
+                let mut pem = Vec::new();
+                file.take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut pem)
+                    .await
+                    .map_err(|_| "invalid_hub_ca")?;
+                let client = crate::hub::HubClient::new(&pem)?;
+                return client
+                    .import_with_guard(
+                        &self.policy,
+                        &model,
+                        &self.config.artifact_store,
+                        self.config.artifact_owner_uid,
+                        cancelled,
+                        Some(_operation),
+                    )
+                    .await;
+            }
+            let source = self
+                .config
+                .offline_source
+                .join(&model.reference.id)
+                .join(&model.reference.revision);
+            let store = self.config.artifact_store.clone();
+            let owner = self.config.artifact_owner_uid;
+            let policy = self.policy.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let _stop_on_drop = artifacts::CancelOnDrop(stop.clone());
+            let worker_stop = stop.clone();
+            let mut worker = tokio::task::spawn_blocking(move || {
+                // The blocking copy can outlive its caller if the future is
+                // dropped. Keep mutations serialized until the worker exits.
+                let _operation = _operation;
+                artifacts::import_offline(&policy, &model, &source, &store, owner, &worker_stop)
+            });
+            tokio::select! {
+                biased;
+                () = cancelled => {
+                    stop.store(true, Ordering::Release);
+                    let _ = worker.await;
+                    Err("host_import_cancelled")
+                }
+                result = &mut worker => result.map_err(|_| "artifact_import_failed")?.map(|_| ()),
+            }
+        })
+    }
+
+    fn call(
+        &self,
+        command: Command,
+        timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            tokio::time::timeout(timeout, self.execute(command))
+                .await
+                .map_err(|_| "podman_operation_deadline")?
+        })
+    }
+
+    fn benchmark(
+        &self,
+        profile: String,
+    ) -> BackendFuture<'_, Result<BenchmarkReading, &'static str>> {
+        Box::pin(async move {
+            let _operation = self.operation.lock().await;
+            let mut current = self.current.lock().await;
+            self.discover(&mut current).await?;
+            let owned = current.as_ref().ok_or("serving_profile_required")?;
+            if owned.plan.profile.id != profile {
+                return Err("podman_external_change");
+            }
+            self.client
+                .verify_running_identity(&owned.container, &self.policy, &owned.plan, &self.probe)
+                .await?;
+            let reading = self
+                .gateway
+                .benchmark(owned.plan.runtime.adapter, &owned.plan.profile.alias)
+                .await?;
+            self.client
+                .verify_running_identity(&owned.container, &self.policy, &owned.plan, &self.probe)
+                .await?;
+            Ok(reading)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::{Adapter, Format, Profile},
+        engine::Catalog,
+    };
+    use axum::{
+        Json, Router,
+        body::{Body, to_bytes},
+        extract::State,
+        http::{Request, Response, StatusCode},
+        routing::any,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn host_memory_telemetry_rejects_invalid_or_ambiguous_readings() {
+        assert_eq!(memory_available("MemAvailable: 123 kB\n"), Some(125952));
+        assert_eq!(memory_available("MemAvailable: 1 MB\n"), None);
+        assert_eq!(
+            memory_available("MemAvailable: 1 kB\nMemAvailable: 2 kB\n"),
+            None
+        );
+        assert_eq!(
+            memory_pressure("some avg10=1.25 avg60=0.00 avg300=0.00 total=1\n"),
+            Some(1.25)
+        );
+        assert_eq!(memory_pressure("some avg10=NaN avg60=0.00\n"), None);
+        assert_eq!(memory_pressure("some avg10=101.0\n"), None);
+    }
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
+
+    #[test]
+    fn memory_estimate_uses_approved_budget_when_kv_is_unknown() {
+        let catalog: Catalog =
+            serde_json::from_str(include_str!("../fixtures/catalog.json")).unwrap();
+        let mut model = catalog.models[0].clone();
+        let mut runtime = catalog.runtimes[0].clone();
+        model.estimated_kv_bytes_per_token = None;
+        runtime.parameters.insert(
+            "memory_gib".into(),
+            crate::domain::Parameter {
+                label: "Memory estimate".into(),
+                min: 1,
+                max: 128,
+                default: 8,
+            },
+        );
+        let profile = Profile {
+            schema: 1,
+            id: "fixture".into(),
+            model: model.reference.clone(),
+            runtime: runtime.reference.clone(),
+            alias: "fixture".into(),
+            settings: runtime
+                .parameters
+                .iter()
+                .map(|(name, parameter)| (name.clone(), parameter.default))
+                .collect(),
+        };
+        let mut plan = ApprovedPlan {
+            model,
+            runtime,
+            profile,
+        };
+        let mut preview =
+            crate::domain::preview(&plan.model, &plan.runtime, &plan.profile, true).unwrap();
+        assert_eq!(
+            estimated_workload_memory(&preview, &plan),
+            Ok(8 * 1024 * 1024 * 1024)
+        );
+        preview.artifact_bytes = 10 * 1024 * 1024 * 1024;
+        assert_eq!(
+            estimated_workload_memory(&preview, &plan),
+            Ok(preview.artifact_bytes)
+        );
+        preview.kv_bytes = Some(2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            estimated_workload_memory(&preview, &plan),
+            Ok(12 * 1024 * 1024 * 1024)
+        );
+        plan.profile.settings.remove("memory_gib");
+        preview.kv_bytes = None;
+        assert_eq!(
+            estimated_workload_memory(&preview, &plan),
+            Err("memory_estimate_unavailable")
+        );
+        preview.kv_bytes = Some(u64::MAX);
+        assert_eq!(
+            estimated_workload_memory(&preview, &plan),
+            Err("memory_estimate_unavailable")
+        );
+    }
+
+    /// Run only with the disposable service and fixture image created by
+    /// scripts/check-podman-backend.sh; never point this at a live service.
+    #[tokio::test]
+    #[ignore = "requires an isolated disposable Podman service and synthetic image"]
+    async fn real_podman_backend_lifecycle() {
+        let root = PathBuf::from(std::env::var_os("STRIX_REAL_WORKDIR").unwrap()).join("runtime");
+        std::fs::create_dir(&root).unwrap();
+        let journal = root.join("journal");
+        let store = root.join("store");
+        let source = root.join("source");
+        for path in [&journal, &store, &source] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut catalog: Catalog =
+            serde_json::from_str(include_str!("../fixtures/catalog.json")).unwrap();
+        let mut model = catalog.models.remove(0);
+        let mut runtime = catalog.runtimes.remove(0);
+        model.format = Format::Gguf;
+        model.files[0].path = "model.gguf".into();
+        let hardware_model = std::env::var_os("STRIX_REAL_MODEL").map(PathBuf::from);
+        if let Some(path) = &hardware_model {
+            model.files[0].bytes = 105_454_432;
+            model.files[0].digest =
+                "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d".into();
+            assert!(path.is_file());
+        }
+        runtime.adapter = Adapter::AiBoxGgufV1;
+        if matches!(std::env::var("STRIX_GPU_ADAPTER").as_deref(), Ok("local")) {
+            runtime.adapter = Adapter::LlamaCppLocalV1;
+        }
+        runtime.formats = vec![Format::Gguf];
+        runtime.image = std::env::var("STRIX_REAL_IMAGE").unwrap();
+        let profile = Profile {
+            schema: 1,
+            id: "fixture".into(),
+            model: model.reference.clone(),
+            runtime: runtime.reference.clone(),
+            alias: "fixture".into(),
+            settings: runtime
+                .parameters
+                .iter()
+                .map(|(k, v)| (k.clone(), v.default))
+                .collect(),
+        };
+        let input = source
+            .join(&model.reference.id)
+            .join(&model.reference.revision);
+        std::fs::create_dir_all(&input).unwrap();
+        if let Some(path) = &hardware_model {
+            std::fs::copy(path, input.join("model.gguf")).unwrap();
+        } else {
+            std::fs::write(
+                input.join("model.gguf"),
+                include_bytes!("../fixtures/model.bin"),
+            )
+            .unwrap();
+        }
+        let serving_key = root.join("serving");
+        let gateway_key = root.join("gateway");
+        std::fs::write(&serving_key, "x".repeat(32)).unwrap();
+        std::fs::write(&gateway_key, "a".repeat(64)).unwrap();
+        let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = control_listener.local_addr().unwrap();
+        let gate = Arc::new(crate::gateway::AdmissionGate::initially_closed());
+        let private_network = std::env::var("STRIX_REAL_PRIVATE_NETWORK_NAME")
+            .ok()
+            .map(|name| PrivateNetwork {
+                name,
+                id: std::env::var("STRIX_REAL_PRIVATE_NETWORK_ID").unwrap(),
+                provider_ip: std::env::var("STRIX_REAL_PRIVATE_PROVIDER_IP")
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            });
+        let provider = if let Some(network) = &private_network {
+            SocketAddr::new(network.provider_ip.into(), 8080)
+        } else {
+            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            reservation.local_addr().unwrap()
+        };
+        let provider_network = if private_network.is_some() {
+            ProviderNetwork::TrustedClusterNetwork
+        } else {
+            ProviderNetwork::HostLoopback
+        };
+        let control_app = crate::gateway::control_router_with_benchmark_network(
+            gate.clone(),
+            "a".repeat(64),
+            provider,
+            serving_key.clone(),
+            provider_network,
+        )
+        .unwrap();
+        let control_task =
+            tokio::spawn(async move { axum::serve(control_listener, control_app).await.unwrap() });
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = proxy_listener.local_addr().unwrap();
+        let proxy_app =
+            crate::gateway::router_with_network(gate, provider, provider_network).unwrap();
+        let proxy_task =
+            tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await.unwrap() });
+        async fn proxy_request(address: SocketAddr) -> String {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            String::from_utf8(reply).unwrap()
+        }
+        assert!(
+            proxy_request(proxy)
+                .await
+                .contains("503 Service Unavailable")
+        );
+        let config = Config {
+            socket: PathBuf::from(std::env::var_os("STRIX_REAL_PODMAN_SOCKET").unwrap()),
+            installation_id: std::env::var("STRIX_REAL_INSTALLATION_ID")
+                .unwrap_or_else(|_| "real-fixture".into()),
+            artifact_store: store,
+            offline_source: source,
+            hub_ca_bundle: None,
+            journal: journal.clone(),
+            serving_credential: serving_key,
+            gateway_credential: gateway_key,
+            gateway_control: control,
+            provider,
+            artifact_owner_uid: nix::unistd::geteuid().as_raw(),
+            selinux_shared_relabel: true,
+            memory_reserve_bytes: 2 * 1024 * 1024 * 1024,
+            runtime_overhead_bytes: 0,
+            gpu: PodmanGpu::Direct {
+                render_node: "/dev/dri/renderD128".into(),
+            },
+            api_mode: PodmanApiMode::Rootless,
+            network: if private_network.is_some() {
+                PodmanNetwork::Bridge
+            } else {
+                PodmanNetwork::Pasta
+            },
+            private_network,
+            plans: vec![ApprovedPlan {
+                profile: profile.clone(),
+                model: model.clone(),
+                runtime: runtime.clone(),
+            }],
+        };
+        let command = |load: bool| {
+            if load {
+                Command::Load {
+                    profile: profile.clone(),
+                    model: Box::new(model.clone()),
+                    runtime: Box::new(runtime.clone()),
+                }
+            } else {
+                Command::Preflight {
+                    profile: profile.clone(),
+                    model: Box::new(model.clone()),
+                    runtime: Box::new(runtime.clone()),
+                }
+            }
+        };
+        let backend = PodmanBackend::new(config.clone()).unwrap();
+        backend
+            .import(model.clone(), Box::pin(std::future::pending()))
+            .await
+            .unwrap();
+        backend.execute(command(false)).await.unwrap();
+        let load = tokio::time::timeout(Duration::from_secs(30), backend.execute(command(true)))
+            .await
+            .expect("load deadline");
+        if matches!(
+            std::env::var("STRIX_EXPECT_RUNTIME_FAILURE").as_deref(),
+            Ok("1")
+        ) {
+            assert_eq!(load, Err("podman_workload_failed"));
+            backend
+                .execute(Command::Unload {
+                    profile: "fixture".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(backend.sample().await.unwrap().backend_status, "inactive");
+            assert!(!journal.join("podman-ownership.json").exists());
+            assert!(
+                proxy_request(proxy)
+                    .await
+                    .contains("503 Service Unavailable")
+            );
+            drop(backend);
+            control_task.abort();
+            proxy_task.abort();
+            println!("PASS: failed runtime was detected and removed; no inference succeeded");
+            return;
+        }
+        load.expect("load failed");
+        let sample = backend.sample().await.unwrap();
+        assert_eq!(sample.backend_status, "ready");
+        assert_eq!(sample.active_profile.as_deref(), Some("fixture"));
+        let response = proxy_request(proxy).await;
+        assert!(response.contains("200 OK") && response.contains("\"id\":\"fixture\""));
+        let benchmark_result = backend.benchmark("fixture".into()).await;
+        if benchmark_result.is_err()
+            && let Some(seconds) = std::env::var("STRIX_GPU_DEBUG_HOLD_SECS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value <= 60)
+        {
+            eprintln!("hardware fixture holding failed benchmark for {seconds} seconds");
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        let benchmark = benchmark_result.unwrap();
+        if hardware_model.is_some() {
+            assert!(benchmark.output_tokens.is_some_and(|count| count > 0));
+        } else {
+            assert_eq!(
+                (benchmark.prompt_tokens, benchmark.output_tokens),
+                (Some(12), Some(7))
+            );
+        }
+        drop(backend);
+        let restarted = PodmanBackend::new(config).unwrap();
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "ready");
+        restarted
+            .execute(Command::Unload {
+                profile: "fixture".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            proxy_request(proxy)
+                .await
+                .contains("503 Service Unavailable")
+        );
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "inactive");
+        assert!(!journal.join("podman-ownership.json").exists());
+        drop(restarted);
+        control_task.abort();
+        proxy_task.abort();
+        if hardware_model.is_some() {
+            println!(
+                "PASS: rootless Podman backend served and benchmarked a real model; inspect runtime logs to verify GPU offload"
+            );
+        } else {
+            println!(
+                "PASS: real rootless Podman backend lifecycle with synthetic provider; no GPU inference"
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct PodmanFixture {
+        spec: Option<serde_json::Value>,
+        running: bool,
+        stopped: bool,
+        fail_start: bool,
+        lose_start_response: bool,
+        exit_after_start: bool,
+        starts: usize,
+        stops: usize,
+        network_changed: bool,
+        endpoint_changed: bool,
+    }
+
+    async fn podman_api(
+        State(state): State<Arc<Mutex<PodmanFixture>>>,
+        request: Request<Body>,
+    ) -> Response<Body> {
+        let method = request.method().clone();
+        let path = request.uri().to_string();
+        let body = to_bytes(request.into_body(), 1_048_576).await.unwrap();
+        let mut state = state.lock().await;
+        let id = "a".repeat(64);
+        let (status, body) = if method == "GET" && path == "/_ping" {
+            (StatusCode::OK, "OK".to_string())
+        } else if method == "GET"
+            && path == format!("/v4.0.0/libpod/networks/{}/json", "c".repeat(64))
+        {
+            (StatusCode::OK, serde_json::json!({"name":"strix-internal", "id":"c".repeat(64), "driver":"bridge", "internal":!state.network_changed, "subnets":[{"subnet":"10.89.1.0/24","gateway":"10.89.1.1"}]}).to_string())
+        } else if method == "GET" && path == "/v4.0.0/libpod/containers/json?all=true" {
+            let entries = state.spec.as_ref().map(|spec| vec![serde_json::json!({"Id": id, "Names":["strix-fixture"], "Image":spec["image"], "State":if state.running {"running"} else {"exited"}, "Labels":spec["labels"]})]).unwrap_or_default();
+            (StatusCode::OK, serde_json::json!(entries).to_string())
+        } else if method == "POST" && path == "/v4.0.0/libpod/containers/create" {
+            assert!(state.spec.is_none());
+            state.spec = Some(serde_json::from_slice(&body).unwrap());
+            state.running = false;
+            state.stopped = false;
+            (
+                StatusCode::CREATED,
+                serde_json::json!({"Id":id}).to_string(),
+            )
+        } else if method == "GET" && path == format!("/v4.0.0/libpod/containers/{id}/json") {
+            let spec = state.spec.as_ref().unwrap();
+            let mounts: Vec<_> = spec["mounts"].as_array().unwrap().iter().map(|mount| serde_json::json!({"Type":"bind", "Source":mount["source"], "Destination":mount["destination"], "RW":false})).collect();
+            let digest = spec["image"].as_str().unwrap().split_once('@').unwrap().1;
+            let private = spec.get("networks").is_some();
+            let bindings = if private {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"8080/tcp":[{"HostIp":"127.0.0.1", "HostPort":spec["portmappings"][0]["host_port"].as_u64().unwrap().to_string()}]})
+            };
+            let networks = if private {
+                serde_json::json!({"strix-internal":{"NetworkID":"c".repeat(64),"IPAddress":if state.endpoint_changed {"10.89.1.43"} else if state.running {"10.89.1.42"} else {""},"MacAddress":if state.running {"02:53:0a:59:01:2a"} else {""}}})
+            } else {
+                serde_json::json!({})
+            };
+            (StatusCode::OK, serde_json::json!({"Id":id, "ImageDigest":digest, "State":{"Status":if state.running {"running"} else if state.stopped {"exited"} else {"created"}, "Running":state.running}, "Config":{"Entrypoint":spec["entrypoint"], "Cmd":spec["command"], "Labels":spec["labels"]}, "Mounts":mounts, "HostConfig":{"Privileged":false, "ReadonlyRootfs":true, "NetworkMode":if private {"bridge"} else {"pasta"}, "SecurityOpt":["no-new-privileges"], "CapAdd":[], "PortBindings":bindings},"NetworkSettings":{"Networks":networks}}).to_string())
+        } else if method == "POST" && path == format!("/v4.0.0/libpod/containers/{id}/start") {
+            if state.fail_start {
+                state.fail_start = false;
+                (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+            } else {
+                state.running = !state.exit_after_start;
+                state.stopped = state.exit_after_start;
+                state.exit_after_start = false;
+                state.starts += 1;
+                if state.lose_start_response {
+                    state.lose_start_response = false;
+                    (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+                } else {
+                    (StatusCode::NO_CONTENT, String::new())
+                }
+            }
+        } else if method == "POST" && path == format!("/v4.0.0/libpod/containers/{id}/stop?t=10") {
+            assert!(state.running);
+            state.running = false;
+            state.stopped = true;
+            state.stops += 1;
+            (StatusCode::NO_CONTENT, String::new())
+        } else if method == "DELETE" && path == format!("/v4.0.0/libpod/containers/{id}") {
+            assert!(!state.running);
+            state.spec = None;
+            (StatusCode::OK, serde_json::json!([{"Id":id}]).to_string())
+        } else {
+            panic!("unexpected fixture request: {method} {path}")
+        };
+        Response::builder()
+            .status(status)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn offline_lifecycle_recovers_after_restart_and_failed_start() {
+        lifecycle_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn private_network_lifecycle_recovers_and_fails_closed() {
+        lifecycle_fixture(true).await;
+    }
+
+    async fn lifecycle_fixture(private: bool) {
+        let root =
+            std::env::temp_dir().join(format!("strix-lifecycle-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let journal = root.join("journal");
+        let store = root.join("store");
+        let source = root.join("source");
+        for path in [&journal, &store, &source] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut catalog: Catalog =
+            serde_json::from_str(include_str!("../fixtures/catalog.json")).unwrap();
+        let mut model = catalog.models.remove(0);
+        let mut runtime = catalog.runtimes.remove(0);
+        model.format = Format::Gguf;
+        model.files[0].path = "model.gguf".into();
+        runtime.adapter = Adapter::AiBoxGgufV1;
+        runtime.formats = vec![Format::Gguf];
+        let profile = Profile {
+            schema: 1,
+            id: "fixture".into(),
+            model: model.reference.clone(),
+            runtime: runtime.reference.clone(),
+            alias: "fixture".into(),
+            settings: runtime
+                .parameters
+                .iter()
+                .map(|(k, v)| (k.clone(), v.default))
+                .collect(),
+        };
+        let input = source
+            .join(&model.reference.id)
+            .join(&model.reference.revision);
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(
+            input.join("model.gguf"),
+            include_bytes!("../fixtures/model.bin"),
+        )
+        .unwrap();
+        let serving_key = root.join("serving");
+        let gateway_key = root.join("gateway");
+        std::fs::write(&serving_key, "x".repeat(32)).unwrap();
+        std::fs::write(&gateway_key, "a".repeat(64)).unwrap();
+        let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = provider_listener.local_addr().unwrap();
+        let valid_identity = Arc::new(AtomicBool::new(true));
+        let identity = valid_identity.clone();
+        let provider_app = Router::new().route("/health", axum::routing::get(|| async { Json(serde_json::json!({"status":"ok"})) }))
+            .route("/v1/models", axum::routing::get(move || { let identity = identity.clone(); async move { Json(serde_json::json!({"data":[{"id":if identity.load(Ordering::Acquire) {"fixture"} else {"wrong"}}]})) } }))
+            .route("/metrics", axum::routing::get(|| async { "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n" }))
+            .route("/v1/chat/completions", axum::routing::post(|| async { ([("content-type", "text/event-stream")], "data: {\"model\":\"fixture\",\"choices\":[{\"delta\":{\"content\":\"discarded\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n") }));
+        let provider_task =
+            tokio::spawn(
+                async move { axum::serve(provider_listener, provider_app).await.unwrap() },
+            );
+        let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = control_listener.local_addr().unwrap();
+        let gate = Arc::new(crate::gateway::AdmissionGate::initially_closed());
+        let control_app = crate::gateway::control_router_with_benchmark(
+            gate.clone(),
+            "a".repeat(64),
+            provider,
+            serving_key.clone(),
+        )
+        .unwrap();
+        let control_task =
+            tokio::spawn(async move { axum::serve(control_listener, control_app).await.unwrap() });
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        let proxy = crate::gateway::router(gate, provider).unwrap();
+        let proxy_task =
+            tokio::spawn(async move { axum::serve(proxy_listener, proxy).await.unwrap() });
+        async fn proxy_status(address: SocketAddr) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        }
+        let socket = root.join("api.sock");
+        let api_listener = UnixListener::bind(&socket).unwrap();
+        let api_state = Arc::new(Mutex::new(PodmanFixture::default()));
+        let api_app = Router::new()
+            .fallback(any(podman_api))
+            .with_state(api_state.clone());
+        let api_task =
+            tokio::spawn(async move { axum::serve(api_listener, api_app).await.unwrap() });
+        let mut broken = profile.clone();
+        broken.id = "broken".into();
+        let config = Config {
+            socket,
+            installation_id: "fixture".into(),
+            artifact_store: store,
+            offline_source: source,
+            hub_ca_bundle: None,
+            journal: journal.clone(),
+            serving_credential: serving_key,
+            gateway_credential: gateway_key,
+            gateway_control: control,
+            provider: if private {
+                "10.89.1.42:8080".parse().unwrap()
+            } else {
+                provider
+            },
+            artifact_owner_uid: nix::unistd::geteuid().as_raw(),
+            selinux_shared_relabel: false,
+            memory_reserve_bytes: 2 * 1024 * 1024 * 1024,
+            runtime_overhead_bytes: 0,
+            gpu: PodmanGpu::Cdi {
+                name: "amd.com/gpu=0".into(),
+            },
+            api_mode: PodmanApiMode::Rootless,
+            network: if private {
+                PodmanNetwork::Bridge
+            } else {
+                PodmanNetwork::Pasta
+            },
+            private_network: if private {
+                Some(PrivateNetwork {
+                    name: "strix-internal".into(),
+                    id: "c".repeat(64),
+                    provider_ip: "10.89.1.42".parse().unwrap(),
+                })
+            } else {
+                None
+            },
+            plans: vec![
+                ApprovedPlan {
+                    profile: profile.clone(),
+                    model: model.clone(),
+                    runtime: runtime.clone(),
+                },
+                ApprovedPlan {
+                    profile: broken.clone(),
+                    model: model.clone(),
+                    runtime: runtime.clone(),
+                },
+            ],
+        };
+        let command = |load: bool| {
+            if load {
+                Command::Load {
+                    profile: profile.clone(),
+                    model: Box::new(model.clone()),
+                    runtime: Box::new(runtime.clone()),
+                }
+            } else {
+                Command::Preflight {
+                    profile: profile.clone(),
+                    model: Box::new(model.clone()),
+                    runtime: Box::new(runtime.clone()),
+                }
+            }
+        };
+        let mut backend = PodmanBackend::new(config.clone()).unwrap();
+        assert_eq!(
+            backend.profile_approved(&model, &runtime, &profile),
+            Some(true)
+        );
+        let mut unapproved_profile = profile.clone();
+        unapproved_profile.alias = "different".into();
+        assert_eq!(
+            backend.profile_approved(&model, &runtime, &unapproved_profile),
+            Some(false)
+        );
+        if private {
+            backend.probe.route_fixture(provider);
+        }
+        backend
+            .import(model.clone(), Box::pin(std::future::pending()))
+            .await
+            .unwrap();
+        backend.execute(command(false)).await.unwrap();
+        backend.execute(command(true)).await.unwrap();
+        let observed = backend.sample().await.unwrap();
+        assert_eq!(observed.backend_status, "ready");
+        assert_eq!(observed.active_profile.as_deref(), Some("fixture"));
+        assert!(journal.join("podman-ownership.json").is_file());
+        drop(backend);
+        let mut restarted = PodmanBackend::new(config).unwrap();
+        if private {
+            restarted.probe.route_fixture(provider);
+        }
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "ready");
+        if private {
+            api_state.lock().await.network_changed = true;
+            assert_eq!(restarted.observe().await.backend_status, "unavailable");
+            assert!(
+                proxy_status(proxy_address)
+                    .await
+                    .starts_with("HTTP/1.1 503")
+            );
+            api_state.lock().await.network_changed = false;
+            assert_eq!(restarted.sample().await.unwrap().backend_status, "ready");
+            api_state.lock().await.endpoint_changed = true;
+            assert_eq!(restarted.observe().await.backend_status, "unavailable");
+            assert!(
+                proxy_status(proxy_address)
+                    .await
+                    .starts_with("HTTP/1.1 503")
+            );
+            api_state.lock().await.endpoint_changed = false;
+            assert_eq!(restarted.sample().await.unwrap().backend_status, "ready");
+        }
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        valid_identity.store(false, Ordering::Release);
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "loading");
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        valid_identity.store(true, Ordering::Release);
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "ready");
+        let original = {
+            let mut state = api_state.lock().await;
+            let labels = &mut state.spec.as_mut().unwrap()["labels"];
+            let original = labels["io.strix-manager.operation"].clone();
+            labels["io.strix-manager.operation"] = serde_json::json!("f".repeat(32));
+            original
+        };
+        assert_eq!(restarted.observe().await.backend_status, "unavailable");
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        let stops_before = api_state.lock().await.stops;
+        assert!(
+            restarted
+                .execute(Command::Unload {
+                    profile: "fixture".into(),
+                })
+                .await
+                .is_err()
+        );
+        {
+            let state = api_state.lock().await;
+            assert!(state.running);
+            assert_eq!(state.stops, stops_before);
+            assert!(state.spec.is_some());
+        }
+        api_state.lock().await.spec.as_mut().unwrap()["labels"]["io.strix-manager.operation"] =
+            original;
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "ready");
+        restarted
+            .execute(Command::Unload {
+                profile: "fixture".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "inactive");
+        assert!(!journal.join("podman-ownership.json").exists());
+        api_state.lock().await.fail_start = true;
+        assert!(restarted.execute(command(true)).await.is_err());
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "loading");
+        restarted
+            .execute(Command::Unload {
+                profile: "fixture".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(restarted.sample().await.unwrap().backend_status, "inactive");
+        let engine = crate::engine::Engine::with_backend(
+            crate::store::Store::open(&root.join("state.sqlite"), true).unwrap(),
+            Arc::new(restarted),
+            Catalog {
+                models: vec![model.clone()],
+                runtimes: vec![runtime.clone()],
+            },
+        )
+        .unwrap();
+        {
+            let mut db = engine.store().unwrap();
+            assert!(db.save_profile(&profile).unwrap());
+            assert!(db.save_profile(&broken).unwrap());
+            db.mark_imported(&model.reference).unwrap();
+        }
+        let worker = tokio::spawn(engine.clone().work());
+        let enqueue = |key: &str, action: crate::domain::Action| {
+            let result = engine.store().unwrap().enqueue(key, &action).unwrap();
+            engine.notice.notify_one();
+            match result {
+                crate::store::Enqueue::Accepted(id) => id,
+                _ => panic!("job rejected"),
+            }
+        };
+        async fn finished(engine: &crate::engine::Engine, id: i64) -> crate::store::Job {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let job = engine.store().unwrap().job_log(id).unwrap().unwrap().0;
+                    if ["succeeded", "failed", "cancelled"].contains(&job.phase.as_str()) {
+                        return job;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("job timed out")
+        }
+        let first = enqueue(
+            "fixture-first",
+            crate::domain::Action::Activate {
+                profile: "fixture".into(),
+            },
+        );
+        assert_eq!(finished(&engine, first).await.phase, "succeeded");
+        let benchmark = enqueue("fixture-benchmark", crate::domain::Action::Benchmark);
+        assert_eq!(finished(&engine, benchmark).await.phase, "succeeded");
+        let benchmarks = engine.store().unwrap().benchmarks().unwrap();
+        assert_eq!(benchmarks.len(), 1);
+        assert_eq!(benchmarks[0].output_tokens, Some(7));
+        assert!(benchmarks[0].energy.is_none());
+        api_state.lock().await.fail_start = true;
+        crate::engine::lifecycle_contract::failed_switch_restores(
+            &engine,
+            "fixture",
+            "broken",
+            "podman_unavailable",
+        )
+        .await;
+        let switched = enqueue(
+            "fixture-switch",
+            crate::domain::Action::Activate {
+                profile: "broken".into(),
+            },
+        );
+        assert_eq!(finished(&engine, switched).await.phase, "succeeded");
+        assert_eq!(
+            engine.snapshot().await.active_profile.as_deref(),
+            Some("broken")
+        );
+        crate::engine::lifecycle_contract::rollback_to(&engine, "fixture").await;
+        let stop = enqueue("fixture-stop", crate::domain::Action::Stop);
+        let restart = enqueue(
+            "fixture-restart",
+            crate::domain::Action::Activate {
+                profile: "fixture".into(),
+            },
+        );
+        assert_eq!(finished(&engine, stop).await.phase, "succeeded");
+        assert_eq!(finished(&engine, restart).await.phase, "succeeded");
+        assert_eq!(engine.snapshot().await.backend_status, "ready");
+        let final_stop = enqueue("fixture-final-stop", crate::domain::Action::Stop);
+        assert_eq!(finished(&engine, final_stop).await.phase, "succeeded");
+        let counts = api_state.lock().await;
+        assert_eq!((counts.starts, counts.stops), (6, 6));
+        drop(counts);
+        api_state.lock().await.lose_start_response = true;
+        let uncertain_start = enqueue(
+            "fixture-uncertain-start",
+            crate::domain::Action::Activate {
+                profile: "fixture".into(),
+            },
+        );
+        assert_eq!(finished(&engine, uncertain_start).await.phase, "succeeded");
+        assert_eq!(engine.snapshot().await.backend_status, "ready");
+        let final_stop = enqueue(
+            "fixture-stop-after-uncertain-start",
+            crate::domain::Action::Stop,
+        );
+        assert_eq!(finished(&engine, final_stop).await.phase, "succeeded");
+        valid_identity.store(false, Ordering::Release);
+        api_state.lock().await.lose_start_response = true;
+        let wrong_identity = enqueue(
+            "fixture-uncertain-wrong-identity",
+            crate::domain::Action::Activate {
+                profile: "fixture".into(),
+            },
+        );
+        let failed = finished(&engine, wrong_identity).await;
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(failed.error.as_deref(), Some("podman_unavailable"));
+        assert_eq!(engine.snapshot().await.backend_status, "inactive");
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        assert!(api_state.lock().await.spec.is_none());
+        valid_identity.store(true, Ordering::Release);
+        api_state.lock().await.exit_after_start = true;
+        let exited_start = enqueue(
+            "fixture-exited-start",
+            crate::domain::Action::Activate {
+                profile: "fixture".into(),
+            },
+        );
+        let failed = finished(&engine, exited_start).await;
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(failed.error.as_deref(), Some("podman_workload_failed"));
+        assert!(api_state.lock().await.spec.is_none());
+        crate::engine::lifecycle_contract::exercise(&engine, "fixture", &model.reference).await;
+        worker.abort();
+        let _ = worker.await;
+        drop(engine);
+        api_task.abort();
+        provider_task.abort();
+        control_task.abort();
+        proxy_task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn backend_serializes_owners_and_denies_unapproved_plans() {
+        let root = std::env::temp_dir().join(format!("strix-backend-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let journal = root.join("journal");
+        std::fs::create_dir(&journal).unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(root.join("gateway"), "a".repeat(64)).unwrap();
+        let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = control_listener.local_addr().unwrap();
+        let control_app = crate::gateway::control_router(
+            Arc::new(crate::gateway::AdmissionGate::initially_closed()),
+            "a".repeat(64),
+        )
+        .unwrap();
+        let control_task =
+            tokio::spawn(async move { axum::serve(control_listener, control_app).await.unwrap() });
+        let socket = root.join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                assert!(
+                    std::str::from_utf8(&header)
+                        .unwrap()
+                        .starts_with("GET /v4.0.0/libpod/containers/json?all=true ")
+                );
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut catalog: Catalog =
+            serde_json::from_str(include_str!("../fixtures/catalog.json")).unwrap();
+        let mut model = catalog.models.remove(0);
+        let mut runtime = catalog.runtimes.remove(0);
+        model.format = Format::Gguf;
+        model.files[0].path = "model.gguf".into();
+        runtime.adapter = Adapter::AiBoxGgufV1;
+        runtime.formats = vec![Format::Gguf];
+        let profile = Profile {
+            schema: 1,
+            id: "fixture".into(),
+            model: model.reference.clone(),
+            runtime: runtime.reference.clone(),
+            alias: "fixture".into(),
+            settings: runtime
+                .parameters
+                .iter()
+                .map(|(k, v)| (k.clone(), v.default))
+                .collect(),
+        };
+        let config = Config {
+            socket,
+            installation_id: "fixture".into(),
+            artifact_store: root.clone(),
+            offline_source: root.clone(),
+            hub_ca_bundle: None,
+            journal,
+            serving_credential: root.join("serving"),
+            gateway_credential: root.join("gateway"),
+            gateway_control: control,
+            provider: "127.0.0.1:38080".parse().unwrap(),
+            artifact_owner_uid: nix::unistd::geteuid().as_raw(),
+            selinux_shared_relabel: false,
+            memory_reserve_bytes: 2 * 1024 * 1024 * 1024,
+            runtime_overhead_bytes: 0,
+            gpu: PodmanGpu::Cdi {
+                name: "amd.com/gpu=0".into(),
+            },
+            api_mode: PodmanApiMode::Rootless,
+            network: PodmanNetwork::Pasta,
+            private_network: None,
+            plans: vec![ApprovedPlan {
+                profile: profile.clone(),
+                model: model.clone(),
+                runtime: runtime.clone(),
+            }],
+        };
+        let backend = PodmanBackend::new(config.clone()).unwrap();
+        assert!(matches!(
+            PodmanBackend::new(config),
+            Err("podman_backend_already_running")
+        ));
+        let observed = backend.sample().await.unwrap();
+        assert!(observed.observed && observed.backend_status == "inactive");
+        {
+            let operation = backend.operation.lock().await;
+            assert_eq!(
+                backend.import(model.clone(), Box::pin(async {})).await,
+                Err("host_import_cancelled")
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), backend.sample())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .observed
+            );
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(10),
+                    backend.execute(Command::Preflight {
+                        profile: profile.clone(),
+                        model: Box::new(model.clone()),
+                        runtime: Box::new(runtime.clone()),
+                    }),
+                )
+                .await
+                .is_err()
+            );
+            drop(operation);
+        }
+        let mut changed = profile;
+        changed.alias = "unapproved".into();
+        assert_eq!(
+            backend
+                .execute(Command::Preflight {
+                    profile: changed,
+                    model: Box::new(model),
+                    runtime: Box::new(runtime)
+                })
+                .await,
+            Err("unapproved_plan")
+        );
+        drop(backend);
+        server.abort();
+        control_task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

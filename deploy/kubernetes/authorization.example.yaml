@@ -1,0 +1,75 @@
+# EXAMPLE ONLY: review and replace namespace and names before installing.
+# Cluster administrators must independently install and protect the validating
+# webhook; RBAC alone cannot restrict top-level create requests by name.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strix-manager
+  namespace: strix
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strix-inference
+  namespace: strix
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: strix-manager
+  namespace: strix
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create]
+  - apiGroups: [batch]
+    resources: [jobs]
+    resourceNames: [strix-node-1-import]
+    verbs: [get, delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [strix-node-1]
+    verbs: [get, delete]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [configmaps, persistentvolumeclaims]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [strix-node-1]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [strix-node-1-runtime]
+    verbs: [get, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    resourceNames: [models]
+    verbs: [get]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: strix-manager
+  namespace: strix
+subjects:
+  - kind: ServiceAccount
+    name: strix-manager
+    namespace: strix
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: strix-manager

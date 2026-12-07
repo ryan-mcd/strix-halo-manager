@@ -1,0 +1,5 @@
+# Historical, fixed credentials used only by local test fixtures. Current
+# fixtures generate fresh values. Do not add broad file or commit exclusions.
+bbc5909b94bb3397b441ea17337c7e87ed5489d0:scripts/check-vllm-diagnostic.sh:curl-auth-header:61
+bbc5909b94bb3397b441ea17337c7e87ed5489d0:scripts/check-vllm-diagnostic.sh:curl-auth-header:67
+4db40fed3e9c918672f512e3357702a9676ff805:scripts/check-host-patch.py:generic-api-key:19

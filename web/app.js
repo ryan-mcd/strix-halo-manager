@@ -14,11 +14,14 @@ const errors = {
   unsupported_format: "This runtime cannot read the model’s artifact format.",
   unsupported_gguf_sidecars: "The llama.cpp adapter accepts one draft GGUF and one projector GGUF in an approved offline bundle.",
   known_incompatible: "The catalog records this pairing as incompatible.",
-  runtime_unapproved: "The host administrator has not approved this runtime revision.",
+  runtime_unapproved: "The administrator has not approved this runtime revision.",
+  unapproved_plan: "The administrator must approve this exact model, runtime, and profile before activation.",
+  unapproved_model: "The administrator must approve this exact model before import.",
   host_profile_unapproved: "The host administrator must approve this exact profile before activation.",
   import_required: "Verify the model artifacts in Library before staging this profile.",
   host_drain_failed_or_external_change: "The host could not confirm a safe drain. Check the gateway and serving account.",
   host_load_failed: "The runtime failed to load. Check the serving account’s inference journal.",
+  podman_workload_failed: "The inference container exited before it was ready. Check its runtime logs and GPU configuration.",
   readiness_identity_failed: "The runtime did not report the expected model identity before the deadline.",
   restoring_previous_profile: "Restoring the previous profile",
   previous_profile_restored: "The previous profile is serving again",
@@ -463,7 +466,9 @@ profileForm.addEventListener("submit",async (event) => {
       const estimate = preview.estimate;
       target.textContent = "Artifact " + size(estimate.artifact_bytes) + " · KV cache " + size(estimate.kv_bytes) +
         (estimate.kv_bytes == null ? "" : " estimated") + " · target " + estimate.target + " · " + (preview.imported ? "Verified" : "Import required") +
-        " · " + (preview.approved ? "Approved runtime" : "Approval required") + " · active " + (preview.active_profile || "none") + " · " + estimate.detail;
+        " · " + (preview.approved ? "Approved runtime" : "Runtime approval required") +
+        (preview.profile_approved == null ? "" : preview.profile_approved ? " · Approved profile" : " · Profile approval required") +
+        " · active " + (preview.active_profile || "none") + " · " + estimate.detail;
     }
   } catch (error) { target.textContent = explain(error.message); }
 });

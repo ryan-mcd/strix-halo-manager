@@ -1,0 +1,43 @@
+# EXAMPLE ONLY: do not install without an independently reviewed TLS Service,
+# trust bundle, guard configuration and negative admission tests on the cluster.
+# Requires a Kubernetes version that supports webhook matchConditions.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: strix-manager.example.invalid
+webhooks:
+  - name: workload.strix-manager.example.invalid
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        namespace: strix-system
+        name: strix-admission
+        path: /validate
+        port: 443
+      caBundle: REPLACE_BASE64_CA
+    matchConditions:
+      - name: manager-identity
+        expression: 'request.userInfo.username == "system:serviceaccount:strix:strix-manager"'
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: strix
+    rules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [deployments, deployments/scale, deployments/status]
+        scope: Namespaced
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [jobs, jobs/status]
+        scope: Namespaced
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE, CONNECT]
+        resources: [pods, pods/exec, pods/attach, pods/portforward, pods/ephemeralcontainers, services, configmaps, persistentvolumeclaims]
+        scope: Namespaced

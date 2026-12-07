@@ -1,0 +1,578 @@
+//! Restricted pinned Hugging Face downloads into verified private staging.
+//! Only public files are supported; no ambient credentials or proxies are used.
+use crate::{
+    artifacts::ImportStage,
+    domain::{Model, Source},
+    engine::BackendFuture,
+    orchestration::ApprovalPolicy,
+};
+use axum::body::Body;
+use hyper::{Request, StatusCode, Uri};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+use tokio_stream::StreamExt;
+
+const HOSTS: &[&str] = &[
+    "huggingface.co",
+    "us.aws.cdn.hf.co",
+    "eu.aws.cdn.hf.co",
+    "cas-bridge.xethub.hf.co",
+    "cdn-lfs.hf.co",
+    "cdn-lfs-us-1.hf.co",
+    "cdn-lfs-eu-1.hf.co",
+];
+
+#[derive(Clone)]
+pub struct HubClient {
+    client: Client<HttpsConnector<HttpConnector>, Body>,
+    #[cfg(test)]
+    fixture_port: Option<u16>,
+}
+
+impl HubClient {
+    pub fn new(ca_pem: &[u8]) -> Result<Self, &'static str> {
+        if ca_pem.is_empty() || ca_pem.len() > 4 * 1024 * 1024 {
+            return Err("invalid_hub_ca");
+        }
+        let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(ca_pem))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid_hub_ca")?;
+        if certs.is_empty() || certs.len() > 512 {
+            return Err("invalid_hub_ca");
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert).map_err(|_| "invalid_hub_ca")?;
+        }
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_only()
+            .enable_http1()
+            .build();
+        Ok(Self {
+            client: Client::builder(TokioExecutor::new()).build(connector),
+            #[cfg(test)]
+            fixture_port: None,
+        })
+    }
+
+    fn allowed(&self, uri: &Uri) -> bool {
+        if uri.scheme_str() != Some("https")
+            || uri
+                .authority()
+                .is_none_or(|authority| authority.as_str().contains('@'))
+            || uri.to_string().contains('#')
+            || uri.path().contains('\\')
+        {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(port) = self.fixture_port {
+            return uri.host() == Some("127.0.0.1") && uri.port_u16() == Some(port);
+        }
+        HOSTS.contains(&uri.host().unwrap_or("")) && uri.port_u16().is_none_or(|port| port == 443)
+    }
+
+    fn initial(&self, repo: &str, commit: &str, path: &str) -> Result<Uri, &'static str> {
+        #[cfg(test)]
+        if let Some(port) = self.fixture_port {
+            return format!("https://127.0.0.1:{port}/{repo}/resolve/{commit}/{path}")
+                .parse()
+                .map_err(|_| "invalid_hub_url");
+        }
+        format!("https://huggingface.co/{repo}/resolve/{commit}/{path}")
+            .parse()
+            .map_err(|_| "invalid_hub_url")
+    }
+
+    fn redirect(&self, previous: &Uri, location: &str) -> Result<Uri, &'static str> {
+        if location.len() > 16 * 1024 || location.contains('#') || location.contains('\\') {
+            return Err("invalid_hub_redirect");
+        }
+        let value = if location.starts_with('/') && !location.starts_with("//") {
+            format!(
+                "https://{}{location}",
+                previous.authority().ok_or("invalid_hub_redirect")?
+            )
+        } else {
+            location.to_owned()
+        };
+        let uri: Uri = value.parse().map_err(|_| "invalid_hub_redirect")?;
+        if !self.allowed(&uri) {
+            return Err("invalid_hub_redirect");
+        }
+        Ok(uri)
+    }
+
+    /// Download exactly the approved files at the approved immutable commit.
+    /// Files are streamed, verified and published without overwriting a revision.
+    pub async fn import<'a>(
+        &self,
+        policy: &ApprovalPolicy,
+        model: &Model,
+        store: &Path,
+        owner_uid: u32,
+        cancelled: BackendFuture<'a, ()>,
+    ) -> Result<(), &'static str> {
+        self.import_with_guard(policy, model, store, owner_uid, cancelled, None)
+            .await
+    }
+
+    /// The optional operation guard remains held by the publication worker if
+    /// its async caller is dropped while blocking verification is running.
+    pub(crate) async fn import_with_guard<'a>(
+        &self,
+        policy: &ApprovalPolicy,
+        model: &Model,
+        store: &Path,
+        owner_uid: u32,
+        mut cancelled: BackendFuture<'a, ()>,
+        operation: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), &'static str> {
+        policy.authorize_model(model)?;
+        if !model.valid() {
+            return Err("invalid_model");
+        }
+        let Source::HuggingFace { repo, commit, .. } = &model.source else {
+            return Err("unsupported_import_source");
+        };
+        let free = nix::sys::statvfs::statvfs(store).map_err(|_| "artifact_space_unavailable")?;
+        let available = u128::from(free.blocks_available()) * u128::from(free.fragment_size());
+        if available < u128::from(model.bytes()) + 512 * 1024 * 1024 {
+            return Err("insufficient_artifact_space");
+        }
+        let stage = ImportStage::new(policy, model, store, owner_uid)?;
+        macro_rules! until_cancelled {
+            ($operation:expr) => {
+                tokio::select! { biased; () = &mut cancelled => return Err("host_import_cancelled"), result = $operation => result }
+            };
+        }
+        for expected in &model.files {
+            let mut uri = self.initial(repo, commit, &expected.path)?;
+            let mut redirects = 0;
+            let response = loop {
+                if !self.allowed(&uri) {
+                    return Err("invalid_hub_url");
+                }
+                let request = Request::get(uri.clone())
+                    .header("accept-encoding", "identity")
+                    .body(Body::empty())
+                    .map_err(|_| "hub_download_failed")?;
+                let result = until_cancelled!(tokio::time::timeout(
+                    Duration::from_secs(60),
+                    self.client.request(request)
+                ));
+                let response = result
+                    .map_err(|_| "hub_download_deadline")?
+                    .map_err(|_| "hub_download_failed")?;
+                if response.status() == StatusCode::OK {
+                    break response;
+                }
+                if !matches!(
+                    response.status(),
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                ) || redirects >= 5
+                {
+                    return Err("hub_download_failed");
+                }
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or("invalid_hub_redirect")?;
+                uri = self.redirect(&uri, location)?;
+                redirects += 1;
+            };
+            if response
+                .headers()
+                .get("content-encoding")
+                .is_some_and(|value| value.as_bytes() != b"identity")
+            {
+                return Err("hub_download_failed");
+            }
+            if let Some(length) = response.headers().get("content-length")
+                && length.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(expected.bytes)
+            {
+                return Err("artifact_size_or_type_mismatch");
+            }
+            let mut output = tokio::fs::File::from_std(stage.file(&expected.path)?);
+            let mut stream = Body::new(response.into_body()).into_data_stream();
+            let mut digest = Sha256::new();
+            let mut total = 0u64;
+            while let Some(chunk) =
+                until_cancelled!(tokio::time::timeout(Duration::from_secs(60), stream.next()))
+                    .map_err(|_| "hub_download_deadline")?
+            {
+                let chunk = chunk.map_err(|_| "hub_download_failed")?;
+                if chunk.len() > 4 * 1024 * 1024 {
+                    return Err("hub_download_failed");
+                }
+                total = total
+                    .checked_add(chunk.len() as u64)
+                    .ok_or("artifact_size_or_type_mismatch")?;
+                if total > expected.bytes {
+                    return Err("artifact_size_or_type_mismatch");
+                }
+                digest.update(&chunk);
+                until_cancelled!(output.write_all(&chunk)).map_err(|_| "artifact_import_failed")?;
+            }
+            if total != expected.bytes || hex::encode(digest.finalize()) != expected.digest {
+                return Err("artifact_digest_or_metadata_mismatch");
+            }
+            until_cancelled!(output.sync_all()).map_err(|_| "artifact_import_failed")?;
+        }
+        let policy = policy.clone();
+        let model = model.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_on_drop = crate::artifacts::CancelOnDrop(stop.clone());
+        let worker_stop = stop.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            stage.publish(&policy, &model, owner_uid, &worker_stop)
+        });
+        tokio::select! {
+            biased;
+            () = &mut cancelled => { stop.store(true, Ordering::Release); let _ = worker.await; Err("host_import_cancelled") }
+            result = &mut worker => result.map_err(|_| "artifact_import_failed")?.map(|_| ()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::{Adapter, Format, Profile},
+        engine::Catalog,
+        orchestration::ApprovedPlan,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tokio_rustls::TlsAcceptor;
+
+    fn plan() -> ApprovedPlan {
+        let mut catalog: Catalog =
+            serde_json::from_str(include_str!("../fixtures/catalog.json")).unwrap();
+        let mut model = catalog.models.remove(0);
+        let mut runtime = catalog.runtimes.remove(0);
+        model.format = Format::Gguf;
+        model.files[0].path = "model.gguf".into();
+        model.source = Source::HuggingFace {
+            repo: "org/repo".into(),
+            commit: "a".repeat(40),
+            first: "model.gguf".into(),
+        };
+        runtime.adapter = Adapter::AiBoxGgufV1;
+        runtime.formats = vec![Format::Gguf];
+        let profile = Profile {
+            schema: 1,
+            id: "fixture".into(),
+            model: model.reference.clone(),
+            runtime: runtime.reference.clone(),
+            alias: "fixture".into(),
+            settings: runtime
+                .parameters
+                .iter()
+                .map(|(k, v)| (k.clone(), v.default))
+                .collect(),
+        };
+        ApprovedPlan {
+            profile,
+            model,
+            runtime,
+        }
+    }
+
+    fn acceptor() -> TlsAcceptor {
+        let certificate = rustls_pemfile::certs(
+            &mut &include_bytes!("../fixtures/kubernetes-tls/server.pem")[..],
+        )
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+            include_bytes!("../fixtures/kubernetes-tls/server-key.der").to_vec(),
+        )
+        .into();
+        TlsAcceptor::from(Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certificate, key)
+                .unwrap(),
+        ))
+    }
+
+    /// Explicit opt-in only: downloads one small public pinned file. It does
+    /// not fetch weights and must run in a disposable network/test container.
+    #[tokio::test]
+    #[ignore = "requires explicit network access and a trusted CA bundle"]
+    async fn live_public_hub_import_verifies_pinned_file() {
+        live_public_hub_file(
+            "config.json",
+            861,
+            "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a",
+        )
+        .await;
+    }
+
+    /// Explicit opt-in only: downloads approximately 257 MiB of public weights.
+    #[tokio::test]
+    #[ignore = "downloads public model weights and requires network access"]
+    async fn live_public_hub_import_verifies_pinned_weights() {
+        live_public_hub_file(
+            "model.safetensors",
+            269_060_552,
+            "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+        )
+        .await;
+    }
+
+    async fn live_public_hub_file(name: &str, size: u64, digest: &str) {
+        use std::io::Read;
+        let root =
+            std::env::temp_dir().join(format!("strix-live-hub-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut approved = plan();
+        approved.model.source = Source::HuggingFace {
+            repo: "HuggingFaceTB/SmolLM2-135M-Instruct".into(),
+            commit: "12fd25f77366fa6b3b4b768ec3050bf629380bac".into(),
+            first: name.into(),
+        };
+        approved.model.files[0].path = name.into();
+        approved.model.files[0].bytes = size;
+        approved.model.files[0].digest = digest.into();
+        // This test exercises the downloader and atomic publication, not a runtime.
+        approved.runtime.adapter = Adapter::MockV1;
+        let policy = ApprovalPolicy::new(vec![approved.clone()]).unwrap();
+        let ca = std::fs::read(std::env::var_os("STRIX_TEST_HUB_CA").unwrap()).unwrap();
+        let client = HubClient::new(&ca).unwrap();
+        client
+            .import(
+                &policy,
+                &approved.model,
+                &root,
+                nix::unistd::geteuid().as_raw(),
+                Box::pin(std::future::pending()),
+            )
+            .await
+            .unwrap();
+        let published = root
+            .join("models")
+            .join(&approved.model.reference.id)
+            .join(&approved.model.reference.revision)
+            .join(name);
+        let mut input = std::fs::File::open(published).unwrap();
+        assert_eq!(input.metadata().unwrap().len(), size);
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            let n = input.read(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        assert_eq!(hex::encode(hash.finalize()), digest);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_redirects_outside_the_fixed_https_hosts() {
+        let client = HubClient::new(include_bytes!("../fixtures/kubernetes-tls/ca.pem")).unwrap();
+        let origin: Uri = "https://huggingface.co/org/repo/resolve/abc/file"
+            .parse()
+            .unwrap();
+        assert!(client.allowed(&origin));
+        assert!(client.redirect(&origin, "/same-host").is_ok());
+        assert!(
+            client
+                .redirect(&origin, "https://cdn-lfs.hf.co/path?signature=example")
+                .is_ok()
+        );
+        for location in [
+            "http://huggingface.co/file",
+            "https://huggingface.co.evil/file",
+            "https://huggingface.co:444/file",
+            "https://user@huggingface.co/file",
+            "//evil.example/file",
+            "https://127.0.0.1/file",
+            "https://huggingface.co/file#fragment",
+        ] {
+            assert!(client.redirect(&origin, location).is_err(), "{location}");
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_redirected_pinned_file_and_publishes_verified_revision() {
+        let root = std::env::temp_dir().join(format!("strix-hub-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = acceptor();
+        let server = tokio::spawn(async move {
+            for (expected, status, extra, body) in [
+                (
+                    format!("/org/repo/resolve/{}/model.gguf", "a".repeat(40)),
+                    "302 Found",
+                    "Location: /blob\r\n",
+                    &b""[..],
+                ),
+                (
+                    "/blob".into(),
+                    "200 OK",
+                    "",
+                    &include_bytes!("../fixtures/model.bin")[..],
+                ),
+                (
+                    format!("/org/repo/resolve/{}/model.gguf", "a".repeat(40)),
+                    "200 OK",
+                    "",
+                    &[b'x'; include_bytes!("../fixtures/model.bin").len()][..],
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(socket).await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                let header = String::from_utf8(header).unwrap();
+                assert!(header.starts_with(&format!("GET {expected} HTTP/1.1\r\n")));
+                assert!(!header.to_ascii_lowercase().contains("authorization:"));
+                stream.write_all(format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+            }
+        });
+        let plan = plan();
+        let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+        let mut client =
+            HubClient::new(include_bytes!("../fixtures/kubernetes-tls/ca.pem")).unwrap();
+        client.fixture_port = Some(port);
+        client
+            .import(
+                &policy,
+                &plan.model,
+                &root,
+                nix::unistd::geteuid().as_raw(),
+                Box::pin(std::future::pending()),
+            )
+            .await
+            .unwrap();
+        let target = root
+            .join("models")
+            .join(&plan.model.reference.id)
+            .join(&plan.model.reference.revision);
+        crate::artifacts::verify_approved_files(
+            &policy,
+            &plan.model,
+            &target,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .import(
+                    &policy,
+                    &plan.model,
+                    &root,
+                    nix::unistd::geteuid().as_raw(),
+                    Box::pin(std::future::pending())
+                )
+                .await,
+            Err("artifact_digest_or_metadata_mismatch")
+        );
+        crate::artifacts::verify_approved_files(
+            &policy,
+            &plan.model,
+            &target,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .unwrap();
+        server.await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_removes_unpublished_download() {
+        let root =
+            std::env::temp_dir().join(format!("strix-hub-cancel-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = acceptor();
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(socket).await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\nx",
+                        include_bytes!("../fixtures/model.bin").len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let plan = plan();
+        let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+        let mut client =
+            HubClient::new(include_bytes!("../fixtures/kubernetes-tls/ca.pem")).unwrap();
+        client.fixture_port = Some(port);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let operation = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = operation.clone().lock_owned().await;
+        let import = client.import_with_guard(
+            &policy,
+            &plan.model,
+            &root,
+            nix::unistd::geteuid().as_raw(),
+            Box::pin(async {
+                let _ = cancelled.await;
+            }),
+            Some(guard),
+        );
+        tokio::pin!(import);
+        tokio::select! { _ = wait_started => {}, result = &mut import => panic!("import ended early: {result:?}") }
+        assert!(operation.try_lock().is_err());
+        cancel.send(()).unwrap();
+        assert_eq!(import.await, Err("host_import_cancelled"));
+        assert!(operation.try_lock().is_ok());
+        let parent = root.join("models").join(&plan.model.reference.id);
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 0);
+        server.abort();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

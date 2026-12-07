@@ -1,0 +1,22 @@
+# EXAMPLE ONLY: the cluster administrator must verify CNI enforcement, all
+# other applicable policies, namespace access, and node/host-network bypasses.
+# The manager service account must not be able to modify this policy or the
+# identity labels used below. Adjust namespace and installation together with
+# the console and inference Service examples.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strix-node-1-inference-ingress
+  namespace: strix
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: strix-inference
+      app.kubernetes.io/instance: node-1
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: strix-manager}
+      ports:
+        - {protocol: TCP, port: 8080}

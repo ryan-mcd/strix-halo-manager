@@ -1,5 +1,7 @@
 # Operator guide
 
+This guide describes the legacy uCore broker and SSH integration. For a standalone container that manages inference through a Podman API, see the [direct Podman instructions](orchestration.md#standalone-target); for an existing Kubernetes cluster, see the [experimental Kubernetes instructions](orchestration.md#kubernetes-target). The kube-play example below is still a legacy broker deployment.
+
 ## Host integration
 
 The patches were prepared for host main `dc295c8900caebf251dd46e5ec94fe1e29438b2a`, with Bifrost 2.6.0. Apply the patches in numeric order in a clean checkout of that revision. Build the uCore image normally. The host’s image build already copies the patched files. If the host already carries the Bifrost lifecycle repair, reconcile the unit hunk with that checkout before building. [Console bridge](../host/0001-strix-manager-bridge.patch) · [ROCm adapters](../host/0002-strix-runtime-adapters.patch) · [Import supervisor](../host/0003-strix-import-cancellation.patch) · [GGUF sidecars and telemetry](../host/0004-strix-gguf-sidecars-telemetry.patch) · [Request outcomes](../host/0005-strix-request-outcomes.patch) · [Local vLLM images](../host/0006-strix-local-vllm-image.patch) · [Backend port reuse](../host/0007-strix-backend-port-reuse.patch) · [ROCm SELinux domain](../host/0008-strix-rocm-device-policy.patch) · [Download retry wording](../host/0009-strix-download-retry-message.patch)

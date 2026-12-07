@@ -24,7 +24,10 @@ use strix_manager::{
     domain::{self, Action, Model, Profile, Runtime},
     engine::{Catalog, Engine},
     host::{self, Client},
-    now, random,
+    kubernetes_backend::{Config as KubernetesConfig, KubernetesBackend},
+    now,
+    podman_backend::{Config as PodmanConfig, PodmanBackend},
+    random,
     store::{Enqueue, Store},
 };
 use subtle::ConstantTimeEq;
@@ -295,6 +298,7 @@ fn preview_profile(app: &App, profile: &Profile) -> ApiResult<Value> {
         domain::preview(&model, &runtime, profile, app.engine.demo()).map_err(rejected)?;
     Ok(
         json!({"estimate":preview,"approved":app.engine.approved(&runtime),
+        "profile_approved":app.engine.profile_approved(&model, &runtime, profile),
         "imported":store.imported(&model.reference).map_err(db_error)?,
         "active_profile":store.deployment().map_err(db_error)?.active}),
     )
@@ -587,6 +591,84 @@ fn catalog_file(path: &Path) -> Result<Catalog, Box<dyn std::error::Error + Send
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+fn podman_config(path: &Path) -> Result<PodmanConfig, Box<dyn std::error::Error + Send + Sync>> {
+    use nix::{
+        fcntl::{OFlag, open},
+        sys::stat::Mode,
+    };
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    if !path.is_absolute() || path.canonicalize()?.as_path() != path {
+        return Err("Podman config path must be absolute and canonical".into());
+    }
+    let uid = nix::unistd::geteuid().as_raw();
+    for parent in path.ancestors().skip(1) {
+        let metadata = std::fs::metadata(parent)?;
+        if !metadata.is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != uid)
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err("Podman config parent is not trusted".into());
+        }
+    }
+    let file = std::fs::File::from(open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || (metadata.uid() != 0 && metadata.uid() != uid)
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > 1_048_576
+    {
+        return Err("Podman config is not trusted".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err("Podman config exceeds size limit".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Kubernetes ConfigMap projections use a kubelet-managed symlink. Trust the
+/// containing directories and the opened file's owner and mode, not its name.
+fn kubernetes_config(
+    path: &Path,
+) -> Result<KubernetesConfig, Box<dyn std::error::Error + Send + Sync>> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    if !path.is_absolute() {
+        return Err("Kubernetes config path must be absolute".into());
+    }
+    let uid = nix::unistd::geteuid().as_raw();
+    for parent in path.ancestors().skip(1) {
+        let metadata = std::fs::metadata(parent)?;
+        if !metadata.is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != uid)
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err("Kubernetes config parent is not trusted".into());
+        }
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || (metadata.uid() != 0 && metadata.uid() != uid)
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > 1_048_576
+    {
+        return Err("Kubernetes config is not trusted".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err("Kubernetes config exceeds size limit".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn healthcheck() -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Read, Write};
 
@@ -615,6 +697,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if arguments.len() == 2 && arguments[1] == "healthcheck" {
         return Ok(healthcheck()?);
     }
+    if arguments
+        .get(1)
+        .is_some_and(|arg| arg == "import-worker" || arg == "verify-worker")
+    {
+        use tokio::io::AsyncReadExt;
+        let [_, _, id, revision] = arguments.as_slice() else {
+            return Err("usage: strix-manager import-worker MODEL_ID REVISION".into());
+        };
+        let id = id.to_str().ok_or("invalid model identifier")?;
+        let revision = revision.to_str().ok_or("invalid model revision")?;
+        let mut approval = Vec::new();
+        tokio::fs::File::open("/run/strix-import/approval.json")
+            .await?
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut approval)
+            .await?;
+        let (policy, model) = strix_manager::import_worker::select_model(&approval, id, revision)?;
+        let verify = arguments[1] == "verify-worker";
+        let ca = if !verify
+            && matches!(
+                model.source,
+                strix_manager::domain::Source::HuggingFace { .. }
+            ) {
+            let mut ca = Vec::new();
+            tokio::fs::File::open("/run/strix-import/hub-ca.pem")
+                .await?
+                .take(4 * 1024 * 1024 + 1)
+                .read_to_end(&mut ca)
+                .await?;
+            Some(ca)
+        } else {
+            None
+        };
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let cancelled = Box::pin(async move {
+            tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+        });
+        if verify {
+            strix_manager::import_worker::verify(
+                policy,
+                model,
+                Path::new("/var/lib/strix-models"),
+                nix::unistd::geteuid().as_raw(),
+                cancelled,
+            )
+            .await?;
+        } else {
+            strix_manager::import_worker::import(
+                policy,
+                model,
+                Path::new("/var/lib/strix-models"),
+                Path::new("/var/lib/strix-source"),
+                nix::unistd::geteuid().as_raw(),
+                ca.as_deref(),
+                cancelled,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
     if arguments.get(1).is_some_and(|arg| arg == "backup") {
         let [_, _, source, target] = arguments.as_slice() else {
             return Err("usage: strix-manager backup SOURCE DESTINATION".into());
@@ -630,7 +773,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err("usage: strix-manager [--demo]".into());
     }
     if nix::unistd::geteuid().is_root() {
-        return Err("run the console as an unprivileged account".into());
+        if std::env::var("STRIX_ALLOW_ROOT").as_deref() != Ok("1") {
+            return Err(
+                "run the console as an unprivileged account or set STRIX_ALLOW_ROOT=1".into(),
+            );
+        }
+        eprintln!("warning: console is running as root");
     }
     let dir = optional_path("STRIX_STATE")
         .unwrap_or_else(|| PathBuf::from(if demo { "demo-data" } else { "/state" }));
@@ -663,7 +811,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if operator == viewer {
         return Err("viewer and operator credentials must differ".into());
     }
-    let client = if demo {
+    let backend = std::env::var("STRIX_BACKEND").unwrap_or_else(|_| "legacy".into());
+    if !(backend == "legacy"
+        || !demo
+            && matches!(
+                backend.as_str(),
+                "podman-experimental" | "kubernetes-experimental"
+            ))
+    {
+        return Err("invalid STRIX_BACKEND".into());
+    }
+    let client = if demo || backend != "legacy" {
         None
     } else {
         Some(Client {
@@ -682,12 +840,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         return Err("STRIX_CATALOG_FILE missing".into());
     };
-    let engine = Engine::new(
-        Store::open(&dir.join("console.sqlite"), true)?,
-        client,
-        &dir,
-        catalog,
-    )?;
+    let store = Store::open(&dir.join("console.sqlite"), true)?;
+    let engine = if backend == "podman-experimental" {
+        let path = optional_path("STRIX_PODMAN_CONFIG").ok_or("STRIX_PODMAN_CONFIG missing")?;
+        let backend = PodmanBackend::new(podman_config(&path)?)?;
+        eprintln!("warning: experimental Podman backend is not hardware-qualified");
+        Engine::with_backend(store, Arc::new(backend), catalog)?
+    } else if backend == "kubernetes-experimental" {
+        let path =
+            optional_path("STRIX_KUBERNETES_CONFIG").ok_or("STRIX_KUBERNETES_CONFIG missing")?;
+        let backend = KubernetesBackend::new(kubernetes_config(&path)?)?;
+        eprintln!("warning: experimental Kubernetes backend is not cluster or hardware qualified");
+        Engine::with_backend(store, Arc::new(backend), catalog)?
+    } else {
+        Engine::new(store, client, &dir, catalog)?
+    };
     tokio::spawn(engine.clone().work());
     tokio::spawn(engine.clone().monitor());
     let app = Arc::new(App {
@@ -701,6 +868,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("Strix Manager listening on {listen} (demo={demo})");
-    axum::serve(listener, router(app)).await?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (shutdown, receiver) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, router(app))
+            .with_graceful_shutdown(async {
+                let _ = receiver.await;
+            })
+            .await
+    });
+    tokio::select! {
+        result = &mut server => result??,
+        _ = async { tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} } } => {
+            let _ = shutdown.send(());
+            match tokio::time::timeout(Duration::from_secs(8), &mut server).await {
+                Ok(result) => result??,
+                Err(_) => server.abort(),
+            }
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn kubernetes_config_accepts_trusted_projection_and_rejects_writable_file() {
+        let root = std::env::current_dir().unwrap().join(format!(
+            ".strix-config-test-{}",
+            strix_manager::random().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let data = root.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let target = data.join("backend.json");
+        let value = serde_json::json!({"api_host":"127.0.0.1","api_port":443,"ca_path":"/ca","token_path":"/token","journal":"/journal","workload":{"namespace":"strix","installation":"node-1","storage":{"mode":"existing","claim":"models"},"gpu_resource":"amd.com/gpu","credential_secret":"runtime-key","run_as_uid":1000,"run_as_gid":1000,"service_port":8080,"service_cluster_ip":"10.0.0.20"},"import":{"image":"example.org/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","approval_config_map":"approval","offline_source_claim":null},"existing_claim_uid":"claim-1","service_uid":"service-1","gateway_control":"127.0.0.1:9091","gateway_credential":"/gateway","provider_credential":"/provider","plans":[]});
+        std::fs::write(&target, value.to_string()).unwrap();
+        let projected = root.join("backend.json");
+        symlink("data/backend.json", &projected).unwrap();
+        assert!(kubernetes_config(&projected).is_ok());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(kubernetes_config(&projected).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

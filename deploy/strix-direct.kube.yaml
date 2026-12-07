@@ -1,0 +1,99 @@
+# EXPERIMENTAL Podman kube-play example, not an ordinary Kubernetes manifest.
+# Replace every REPLACE value, the UID/GID, origin and both image references.
+# kube-play relabels hostPath volumes: use dedicated application and API paths.
+# The Podman API socket grants the authority of its service account. spc_t
+# weakens SELinux confinement and requires independent review before deployment.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: strix-direct
+  annotations:
+    io.podman.annotations.userns: keep-id
+    io.podman.annotations.keep-original-groups: "true"
+spec:
+  restartPolicy: Always
+  securityContext:
+    # Replace both values with the rootless Podman account's numeric UID/GID.
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    seLinuxOptions: {type: spc_t}
+  containers:
+    - name: console
+      image: localhost/strix-manager:test
+      imagePullPolicy: Never
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      env:
+        - {name: STRIX_BACKEND, value: podman-experimental}
+        - {name: STRIX_PODMAN_CONFIG, value: /var/home/REPLACE/strix-direct/backend.json}
+        - {name: STRIX_CATALOG_FILE, value: /var/home/REPLACE/strix-direct/catalog.json}
+        - {name: STRIX_STATE, value: /var/home/REPLACE/strix-direct/state}
+        - {name: STRIX_OPERATOR_FILE, value: /var/home/REPLACE/strix-direct/secrets/operator}
+        - {name: STRIX_VIEWER_FILE, value: /var/home/REPLACE/strix-direct/secrets/viewer}
+        - {name: STRIX_LISTEN, value: "127.0.0.1:8090"}
+        - {name: STRIX_ORIGIN, value: "https://REPLACE:8443"}
+      resources:
+        limits:
+          memory: 512Mi
+          cpu: "1"
+          "podman.io/device=/dev/kfd": 1
+          "podman.io/device=/dev/dri/renderD128": 1
+      volumeMounts:
+        - {name: app, mountPath: /var/home/REPLACE/strix-direct}
+        - {name: api, mountPath: /run/user/REPLACE/strix-direct-api, readOnly: true}
+    - name: gateway
+      image: localhost/strix-manager:test
+      imagePullPolicy: Never
+      command: ["/strix-gateway"]
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      env:
+        - {name: STRIX_GATEWAY_LISTEN, value: "0.0.0.0:8081"}
+        - {name: STRIX_GATEWAY_CONTROL, value: "127.0.0.1:9091"}
+        - {name: STRIX_GATEWAY_TARGET, value: "10.89.1.42:8080"}
+        - {name: STRIX_GATEWAY_TRUST_CLUSTER_NETWORK, value: "1"}
+        - {name: STRIX_GATEWAY_TOKEN_FILE, value: /secrets/gateway}
+        - {name: STRIX_GATEWAY_SERVING_CREDENTIAL, value: /secrets/provider}
+      resources:
+        limits: {memory: 256Mi, cpu: "1"}
+      volumeMounts:
+        - {name: gateway-key, mountPath: /secrets/gateway, readOnly: true}
+        - {name: provider-key, mountPath: /secrets/provider, readOnly: true}
+    - name: nginx
+      # Review and scan this pinned image before deployment.
+      image: docker.io/nginxinc/nginx-unprivileged@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+      imagePullPolicy: IfNotPresent
+      command: ["nginx"]
+      args: ["-c", "/etc/nginx/strix-nginx.conf", "-g", "daemon off;"]
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      resources:
+        limits: {memory: 64Mi, cpu: "0.25"}
+      ports:
+        - {containerPort: 8443, protocol: TCP}
+      volumeMounts:
+        - {name: nginx-config, mountPath: /etc/nginx/strix-nginx.conf, readOnly: true}
+        - {name: nginx-tmp, mountPath: /tmp}
+        - {name: tls, mountPath: /tls, readOnly: true}
+  volumes:
+    - name: app
+      hostPath: {path: /var/home/REPLACE/strix-direct, type: Directory}
+    - name: api
+      hostPath: {path: /run/user/REPLACE/strix-direct-api, type: Directory}
+    - name: gateway-key
+      hostPath: {path: /var/home/REPLACE/strix-direct/secrets/gateway, type: File}
+    - name: provider-key
+      hostPath: {path: /var/home/REPLACE/strix-direct/secrets/provider, type: File}
+    - name: nginx-config
+      hostPath: {path: /var/home/REPLACE/strix-direct/nginx.conf, type: File}
+    - name: nginx-tmp
+      hostPath: {path: /var/home/REPLACE/strix-direct/nginx-tmp, type: Directory}
+    - name: tls
+      hostPath: {path: /var/home/REPLACE/strix-direct/tls, type: Directory}

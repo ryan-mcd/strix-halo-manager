@@ -7,7 +7,9 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -30,18 +32,225 @@ struct Plan {
 #[derive(Clone)]
 pub struct Engine {
     store: Arc<Mutex<Store>>,
-    backend: Arc<Backend>,
+    backend: Arc<dyn Orchestrator>,
     installed: Arc<Vec<Runtime>>,
     pub notice: Arc<Notify>,
     pub version: watch::Sender<u64>,
 }
 
-enum Backend {
-    Host(Client),
-    Demo {
-        root: PathBuf,
-        running: Mutex<Option<(String, i64)>>,
-    },
+pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Lifecycle boundary used by the job engine. Implementations must independently
+/// enforce their administrator-approved configuration and report actual state.
+pub trait Orchestrator: Send + Sync {
+    fn simulated(&self) -> bool;
+    /// The legacy backend cannot determine profile approval locally.
+    fn profile_approved(
+        &self,
+        _model: &Model,
+        _runtime: &Runtime,
+        _profile: &Profile,
+    ) -> Option<bool> {
+        None
+    }
+    fn observe(&self) -> BackendFuture<'_, Sample>;
+    fn import<'a>(
+        &'a self,
+        model: Model,
+        cancelled: BackendFuture<'a, ()>,
+    ) -> BackendFuture<'a, Result<(), &'static str>>;
+    fn call(
+        &self,
+        command: Command,
+        timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>>;
+    fn benchmark(
+        &self,
+        profile: String,
+    ) -> BackendFuture<'_, Result<BenchmarkReading, &'static str>>;
+}
+
+struct HostBackend(Client);
+
+struct DemoBackend {
+    root: PathBuf,
+    running: Mutex<Option<(String, i64)>>,
+}
+
+impl Orchestrator for HostBackend {
+    fn simulated(&self) -> bool {
+        false
+    }
+
+    fn observe(&self) -> BackendFuture<'_, Sample> {
+        Box::pin(async move {
+            self.0
+                .call(Command::Observe, Duration::from_secs(8))
+                .await
+                .ok()
+                .and_then(|reply| reply.sample)
+                .unwrap_or_else(|| Sample {
+                    timestamp: now(),
+                    backend_status: "unavailable".into(),
+                    ..Sample::default()
+                })
+        })
+    }
+
+    fn import<'a>(
+        &'a self,
+        model: Model,
+        cancelled: BackendFuture<'a, ()>,
+    ) -> BackendFuture<'a, Result<(), &'static str>> {
+        Box::pin(async move {
+            match self.0.import(model, cancelled).await?.error.as_deref() {
+                None => Ok(()),
+                Some("host_import_cancelled") => Err("host_import_cancelled"),
+                Some("host_manifest_unapproved") => Err("host_manifest_unapproved"),
+                Some("host_busy") => Err("host_busy"),
+                Some(_) => Err("host_import_failed"),
+            }
+        })
+    }
+
+    fn call(
+        &self,
+        command: Command,
+        timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            let reply = self.0.call(command, timeout).await?;
+            if let Some(error) = reply.error {
+                return Err(match error.as_str() {
+                    "host_busy" => "host_busy",
+                    "host_manifest_unapproved" => "host_manifest_unapproved",
+                    "host_profile_unapproved" => "host_profile_unapproved",
+                    "host_import_failed" => "host_import_failed",
+                    "host_preflight_failed" => "host_preflight_failed",
+                    "host_load_failed" => "host_load_failed",
+                    "host_drain_failed_or_external_change" => {
+                        "host_drain_failed_or_external_change"
+                    }
+                    _ => "host_error",
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn benchmark(
+        &self,
+        profile: String,
+    ) -> BackendFuture<'_, Result<BenchmarkReading, &'static str>> {
+        Box::pin(async move {
+            self.0
+                .call(Command::Benchmark { profile }, Duration::from_secs(140))
+                .await?
+                .benchmark
+                .ok_or("benchmark_failed_or_busy")
+        })
+    }
+}
+
+impl Orchestrator for DemoBackend {
+    fn simulated(&self) -> bool {
+        true
+    }
+
+    fn observe(&self) -> BackendFuture<'_, Sample> {
+        Box::pin(async move {
+            let active = self.running.lock().ok().and_then(|active| active.clone());
+            Sample {
+                timestamp: now(),
+                observed: true,
+                simulated: true,
+                active_profile: active.as_ref().map(|(profile, _)| profile.clone()),
+                backend_status: if active.is_some() {
+                    "ready"
+                } else {
+                    "inactive"
+                }
+                .into(),
+                uptime_seconds: active
+                    .as_ref()
+                    .map(|(_, at)| now().saturating_sub(*at) as u64),
+                active_requests: active.as_ref().map(|_| 0),
+                queued_requests: active.as_ref().map(|_| 0),
+                disk_available_bytes: disk_space(&self.root),
+                ..Sample::default()
+            }
+        })
+    }
+
+    fn import<'a>(
+        &'a self,
+        model: Model,
+        cancelled: BackendFuture<'a, ()>,
+    ) -> BackendFuture<'a, Result<(), &'static str>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = cancelled => return Err("host_import_cancelled"),
+                () = tokio::time::sleep(Duration::from_millis(700)) => {}
+            }
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || import_fixture(&root, &model))
+                .await
+                .map_err(|_| "fixture_error")?
+        })
+    }
+
+    fn call(
+        &self,
+        command: Command,
+        _timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            match command {
+                Command::Import { .. } => unreachable!(),
+                Command::Preflight { .. } => Ok(()),
+                Command::Unload { profile } => {
+                    let mut running = self.running.lock().map_err(|_| "fixture_error")?;
+                    if running.as_ref().is_none_or(|(id, _)| id != &profile) {
+                        return Err("host_drain_failed_or_external_change");
+                    }
+                    running.take();
+                    Ok(())
+                }
+                Command::Load { profile, .. } => {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    if profile.alias == "fixture-failure" {
+                        return Err("host_load_failed");
+                    }
+                    let mut running = self.running.lock().map_err(|_| "fixture_error")?;
+                    if running.is_some() {
+                        return Err("host_busy");
+                    }
+                    *running = Some((profile.id, now()));
+                    Ok(())
+                }
+                Command::Observe | Command::Benchmark { .. } => unreachable!(),
+            }
+        })
+    }
+
+    fn benchmark(
+        &self,
+        _profile: String,
+    ) -> BackendFuture<'_, Result<BenchmarkReading, &'static str>> {
+        Box::pin(async {
+            Ok(BenchmarkReading {
+                prompt_tokens: Some(128),
+                output_tokens: Some(100),
+                prefill_tokens_per_second: Some(512.0),
+                decode_tokens_per_second: Some(10.26),
+                ttft_ms: Some(250.0),
+                elapsed_ms: 10_000.0,
+                runtime_memory_bytes: Some(32 * 1024 * 1024),
+                power_samples: vec![(0.0, 50.0), (10.0, 50.0)],
+            })
+        })
+    }
 }
 
 impl Engine {
@@ -51,21 +260,29 @@ impl Engine {
         state_dir: &Path,
         catalog: Catalog,
     ) -> store::Result<Self> {
-        let backend = match client {
-            Some(client) => Backend::Host(client),
+        let backend: Arc<dyn Orchestrator> = match client {
+            Some(client) => Arc::new(HostBackend(client)),
             None => {
                 let root = state_dir.join("fixture-artifacts");
                 std::fs::create_dir_all(&root)?;
-                Backend::Demo {
+                Arc::new(DemoBackend {
                     root,
                     running: Mutex::new(None),
-                }
+                })
             }
         };
+        Self::with_backend(store, backend, catalog)
+    }
+
+    pub fn with_backend(
+        store: Store,
+        backend: Arc<dyn Orchestrator>,
+        catalog: Catalog,
+    ) -> store::Result<Self> {
         let (version, _) = watch::channel(0);
         let engine = Self {
             store: Arc::new(Mutex::new(store)),
-            backend: Arc::new(backend),
+            backend,
             installed: Arc::new(catalog.runtimes),
             notice: Arc::new(Notify::new()),
             version,
@@ -96,7 +313,7 @@ impl Engine {
             .send_modify(|current| *current = current.wrapping_add(1));
     }
     pub fn demo(&self) -> bool {
-        matches!(*self.backend, Backend::Demo { .. })
+        self.backend.simulated()
     }
     pub fn approved(&self, runtime: &Runtime) -> bool {
         if self.demo() {
@@ -104,6 +321,15 @@ impl Engine {
         } else {
             runtime.adapter.host_format().is_some() && self.installed.contains(runtime)
         }
+    }
+
+    pub fn profile_approved(
+        &self,
+        model: &Model,
+        runtime: &Runtime,
+        profile: &Profile,
+    ) -> Option<bool> {
+        self.backend.profile_approved(model, runtime, profile)
     }
 
     fn plan(&self, id: &str) -> Result<Plan, &'static str> {
@@ -138,40 +364,7 @@ impl Engine {
     }
 
     pub async fn snapshot(&self) -> Sample {
-        match self.backend.as_ref() {
-            Backend::Host(client) => client
-                .call(Command::Observe, Duration::from_secs(8))
-                .await
-                .ok()
-                .and_then(|reply| reply.sample)
-                .unwrap_or_else(|| Sample {
-                    timestamp: now(),
-                    backend_status: "unavailable".into(),
-                    ..Sample::default()
-                }),
-            Backend::Demo { running, root } => {
-                let active = running.lock().ok().and_then(|active| active.clone());
-                Sample {
-                    timestamp: now(),
-                    observed: true,
-                    simulated: true,
-                    active_profile: active.as_ref().map(|(profile, _)| profile.clone()),
-                    backend_status: if active.is_some() {
-                        "ready"
-                    } else {
-                        "inactive"
-                    }
-                    .into(),
-                    uptime_seconds: active
-                        .as_ref()
-                        .map(|(_, at)| now().saturating_sub(*at) as u64),
-                    active_requests: active.as_ref().map(|_| 0),
-                    queued_requests: active.as_ref().map(|_| 0),
-                    disk_available_bytes: disk_space(root),
-                    ..Sample::default()
-                }
-            }
-        }
+        self.backend.observe().await
     }
 
     pub async fn monitor(self) {
@@ -266,76 +459,13 @@ impl Engine {
                 }
             }
         };
-        match self.backend.as_ref() {
-            Backend::Host(client) => {
-                match client.import(model, cancelled).await?.error.as_deref() {
-                    None => Ok(()),
-                    Some("host_import_cancelled") => Err("host_import_cancelled"),
-                    Some("host_manifest_unapproved") => Err("host_manifest_unapproved"),
-                    Some("host_busy") => Err("host_busy"),
-                    Some(_) => Err("host_import_failed"),
-                }
-            }
-            Backend::Demo { root, .. } => {
-                tokio::select! {
-                    biased;
-                    () = cancelled => return Err("host_import_cancelled"),
-                    () = tokio::time::sleep(Duration::from_millis(700)) => {}
-                }
-                let root = root.clone();
-                tokio::task::spawn_blocking(move || import_fixture(&root, &model))
-                    .await
-                    .map_err(|_| "fixture_error")?
-            }
-        }
+        self.backend.import(model, Box::pin(cancelled)).await
     }
 
     async fn call(&self, command: Command, seconds: u64) -> Result<(), &'static str> {
-        match self.backend.as_ref() {
-            Backend::Host(client) => {
-                let reply = client.call(command, Duration::from_secs(seconds)).await?;
-                if let Some(error) = reply.error {
-                    return Err(match error.as_str() {
-                        "host_busy" => "host_busy",
-                        "host_manifest_unapproved" => "host_manifest_unapproved",
-                        "host_profile_unapproved" => "host_profile_unapproved",
-                        "host_import_failed" => "host_import_failed",
-                        "host_preflight_failed" => "host_preflight_failed",
-                        "host_load_failed" => "host_load_failed",
-                        "host_drain_failed_or_external_change" => {
-                            "host_drain_failed_or_external_change"
-                        }
-                        _ => "host_error",
-                    });
-                }
-                Ok(())
-            }
-            Backend::Demo { running, .. } => match command {
-                Command::Import { .. } => unreachable!(),
-                Command::Preflight { .. } => Ok(()),
-                Command::Unload { profile } => {
-                    let mut running = running.lock().map_err(|_| "fixture_error")?;
-                    if running.as_ref().is_none_or(|(id, _)| id != &profile) {
-                        return Err("host_drain_failed_or_external_change");
-                    }
-                    running.take();
-                    Ok(())
-                }
-                Command::Load { profile, .. } => {
-                    tokio::time::sleep(Duration::from_millis(700)).await;
-                    if profile.alias == "fixture-failure" {
-                        return Err("host_load_failed");
-                    }
-                    let mut running = running.lock().map_err(|_| "fixture_error")?;
-                    if running.is_some() {
-                        return Err("host_busy");
-                    }
-                    *running = Some((profile.id, now()));
-                    Ok(())
-                }
-                Command::Observe | Command::Benchmark { .. } => unreachable!(),
-            },
-        }
+        self.backend
+            .call(command, Duration::from_secs(seconds))
+            .await
     }
 
     async fn preflight(&self, plan: &Plan) -> Result<(), &'static str> {
@@ -364,7 +494,9 @@ impl Engine {
         self.phase(job, "readiness")?;
         for _ in 0..90 {
             let sample = self.snapshot().await;
-            if sample.active_profile.as_deref() == Some(&plan.profile.id) {
+            if sample.backend_status == "ready"
+                && sample.active_profile.as_deref() == Some(&plan.profile.id)
+            {
                 return Ok(());
             }
             if matches!(
@@ -383,7 +515,9 @@ impl Engine {
         if !before.observed {
             return Err("host_unavailable");
         }
-        if before.active_profile.as_deref() == Some(&target.profile.id) {
+        if before.backend_status == "ready"
+            && before.active_profile.as_deref() == Some(&target.profile.id)
+        {
             return self
                 .store()
                 .and_then(|mut store| store.ready(&target.profile.id))
@@ -429,7 +563,11 @@ impl Engine {
             Err(code) => {
                 self.record_job_event(job, code);
                 let observed = self.snapshot().await;
-                let mut restored = observed.active_profile;
+                let mut restored = if observed.backend_status == "ready" {
+                    observed.active_profile
+                } else {
+                    None
+                };
                 if restored.is_none()
                     && matches!(
                         observed.backend_status.as_str(),
@@ -526,28 +664,7 @@ impl Engine {
                 let plan =
                     self.plan(&observed.active_profile.ok_or("serving_profile_required")?)?;
                 let simulated = self.demo();
-                let reading = match self.backend.as_ref() {
-                    Backend::Host(client) => client
-                        .call(
-                            Command::Benchmark {
-                                profile: plan.profile.id.clone(),
-                            },
-                            Duration::from_secs(140),
-                        )
-                        .await?
-                        .benchmark
-                        .ok_or("benchmark_failed_or_busy")?,
-                    Backend::Demo { .. } => BenchmarkReading {
-                        prompt_tokens: Some(128),
-                        output_tokens: Some(100),
-                        prefill_tokens_per_second: Some(512.0),
-                        decode_tokens_per_second: Some(10.26),
-                        ttft_ms: Some(250.0),
-                        elapsed_ms: 10_000.0,
-                        runtime_memory_bytes: Some(32 * 1024 * 1024),
-                        power_samples: vec![(0.0, 50.0), (10.0, 50.0)],
-                    },
-                };
+                let reading = self.backend.benchmark(plan.profile.id.clone()).await?;
                 let seconds = reading.elapsed_ms / 1000.0;
                 let energy = telemetry::integrate(
                     &reading.power_samples,
@@ -570,7 +687,7 @@ impl Engine {
                     simulated,
                     workload: match plan.runtime.adapter {
                         Adapter::MockV1 => "fixture-power-v1",
-                        Adapter::AiBoxGgufV1 => "llama-chat-v1",
+                        Adapter::AiBoxGgufV1 | Adapter::LlamaCppLocalV1 => "llama-chat-v1",
                         _ => "openai-chat-v1",
                     }
                     .into(),
@@ -642,4 +759,324 @@ fn import_fixture(root: &Path, model: &Model) -> Result<(), &'static str> {
         let _ = std::fs::remove_file(&temp);
     }
     result.map_err(|_| "fixture_storage_failed")
+}
+
+#[cfg(test)]
+pub(crate) mod lifecycle_contract {
+    use super::Engine;
+    use crate::{
+        domain::{Action, Revision},
+        store::Enqueue,
+    };
+    use std::time::Duration;
+
+    /// Roll back an already successful switch and observe the previous profile.
+    pub async fn rollback_to(engine: &Engine, previous: &str) {
+        let Enqueue::Accepted(id) = engine
+            .store()
+            .unwrap()
+            .enqueue("contract-rollback", &Action::Rollback)
+            .unwrap()
+        else {
+            panic!("contract rollback was not accepted")
+        };
+        engine.notice.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let record = engine.store().unwrap().job_log(id).unwrap().unwrap().0;
+                if ["succeeded", "failed", "cancelled"].contains(&record.phase.as_str()) {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("contract rollback timed out");
+        assert_eq!(result.phase, "succeeded", "{:?}", result.error);
+        let sample = engine.snapshot().await;
+        assert_eq!(sample.backend_status, "ready");
+        assert_eq!(sample.active_profile.as_deref(), Some(previous));
+    }
+
+    /// Each fixture injects a backend failure after the previous profile is ready.
+    pub async fn failed_switch_restores(
+        engine: &Engine,
+        previous: &str,
+        target: &str,
+        expected_error: &str,
+    ) {
+        let Enqueue::Accepted(id) = engine
+            .store()
+            .unwrap()
+            .enqueue(
+                "contract-failed-switch",
+                &Action::Activate {
+                    profile: target.into(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("contract switch was not accepted")
+        };
+        engine.notice.notify_one();
+        let (result, events) = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let result = engine.store().unwrap().job_log(id).unwrap().unwrap();
+                if ["succeeded", "failed", "cancelled"].contains(&result.0.phase.as_str()) {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("contract switch timed out");
+        assert_eq!(result.phase, "failed");
+        assert_eq!(result.error.as_deref(), Some(expected_error));
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event == "previous_profile_restored")
+        );
+        let sample = engine.snapshot().await;
+        assert_eq!(sample.backend_status, "ready");
+        assert_eq!(sample.active_profile.as_deref(), Some(previous));
+    }
+
+    /// Run against an inactive backend with an approved model and profile.
+    pub async fn exercise(engine: &Engine, profile: &str, model: &Revision) {
+        async fn job(engine: &Engine, key: &str, action: Action) {
+            let Enqueue::Accepted(id) = engine.store().unwrap().enqueue(key, &action).unwrap()
+            else {
+                panic!("contract job was not accepted: {key}")
+            };
+            assert!(
+                matches!(engine.store().unwrap().enqueue(key, &action).unwrap(), Enqueue::Accepted(replayed) if replayed == id)
+            );
+            engine.notice.notify_one();
+            let result = tokio::time::timeout(Duration::from_secs(40), async {
+                loop {
+                    let record = engine.store().unwrap().job_log(id).unwrap().unwrap().0;
+                    if ["succeeded", "failed", "cancelled"].contains(&record.phase.as_str()) {
+                        break record;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("contract job timed out");
+            assert_eq!(result.phase, "succeeded", "{key}: {:?}", result.error);
+        }
+
+        assert_eq!(engine.snapshot().await.backend_status, "inactive");
+        job(
+            engine,
+            "contract-import",
+            Action::Import {
+                model: model.clone(),
+            },
+        )
+        .await;
+        job(
+            engine,
+            "contract-stage",
+            Action::Stage {
+                profile: profile.into(),
+            },
+        )
+        .await;
+        assert_eq!(engine.snapshot().await.backend_status, "inactive");
+        let previous_benchmarks = engine.store().unwrap().benchmarks().unwrap().len();
+        job(
+            engine,
+            "contract-activate",
+            Action::Activate {
+                profile: profile.into(),
+            },
+        )
+        .await;
+        let sample = engine.snapshot().await;
+        assert_eq!(sample.backend_status, "ready");
+        assert_eq!(sample.active_profile.as_deref(), Some(profile));
+        job(engine, "contract-benchmark", Action::Benchmark).await;
+        let benchmarks = engine.store().unwrap().benchmarks().unwrap();
+        assert_eq!(benchmarks.len(), previous_benchmarks + 1);
+        assert_eq!(benchmarks[0].output_tokens, Some(7));
+        job(engine, "contract-stop", Action::Stop).await;
+        let sample = engine.snapshot().await;
+        assert_eq!(sample.backend_status, "inactive");
+        assert!(sample.active_profile.is_none());
+    }
+}
+
+#[cfg(test)]
+mod backend_contract_tests {
+    use super::{BackendFuture, Catalog, Engine, Orchestrator};
+    use crate::{
+        domain::{Action, Model, Profile},
+        host::Command,
+        store::Store,
+        telemetry::{BenchmarkReading, Sample},
+    };
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct FixtureBackend {
+        active: Mutex<Option<String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Orchestrator for FixtureBackend {
+        fn simulated(&self) -> bool {
+            true
+        }
+        fn observe(&self) -> BackendFuture<'_, Sample> {
+            Box::pin(async move {
+                let active = self.active.lock().unwrap().clone();
+                Sample {
+                    observed: true,
+                    active_profile: active.clone(),
+                    backend_status: if active.is_some() {
+                        "ready"
+                    } else {
+                        "inactive"
+                    }
+                    .into(),
+                    ..Sample::default()
+                }
+            })
+        }
+        fn import<'a>(
+            &'a self,
+            _model: Model,
+            _cancelled: BackendFuture<'a, ()>,
+        ) -> BackendFuture<'a, Result<(), &'static str>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn call(
+            &self,
+            command: Command,
+            _timeout: Duration,
+        ) -> BackendFuture<'_, Result<(), &'static str>> {
+            Box::pin(async move {
+                match command {
+                    Command::Preflight { profile, .. } => self
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("preflight:{}", profile.id)),
+                    Command::Unload { profile } => {
+                        self.calls.lock().unwrap().push(format!("unload:{profile}"));
+                        let mut active = self.active.lock().unwrap();
+                        if active.as_deref() != Some(profile.as_str()) {
+                            return Err("host_drain_failed_or_external_change");
+                        }
+                        *active = None;
+                    }
+                    Command::Load { profile, .. } => {
+                        self.calls
+                            .lock()
+                            .unwrap()
+                            .push(format!("load:{}", profile.id));
+                        if profile.id == "broken" {
+                            return Err("host_load_failed");
+                        }
+                        let mut active = self.active.lock().unwrap();
+                        if active.is_some() {
+                            return Err("host_busy");
+                        }
+                        *active = Some(profile.id);
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+        }
+        fn benchmark(
+            &self,
+            _profile: String,
+        ) -> BackendFuture<'_, Result<BenchmarkReading, &'static str>> {
+            Box::pin(async { Err("benchmark_failed_or_busy") })
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_backend_uses_shared_switch_and_rollback_flow() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("strix-engine-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let catalog: Catalog =
+            serde_json::from_str(include_str!("../fixtures/catalog.json")).unwrap();
+        let model = catalog.models[0].clone();
+        let runtime = catalog.runtimes[0].clone();
+        let profile = |id: &str| Profile {
+            schema: 1,
+            id: id.into(),
+            model: model.reference.clone(),
+            runtime: runtime.reference.clone(),
+            alias: id.into(),
+            settings: runtime
+                .parameters
+                .iter()
+                .map(|(name, value)| (name.clone(), value.default))
+                .collect(),
+        };
+        let backend = Arc::new(FixtureBackend::default());
+        let engine = Engine::with_backend(
+            Store::open(&root.join("state.sqlite"), true).unwrap(),
+            backend.clone(),
+            catalog,
+        )
+        .unwrap();
+        {
+            let mut store = engine.store().unwrap();
+            store.save_profile(&profile("good")).unwrap();
+            store.save_profile(&profile("broken")).unwrap();
+            store.mark_imported(&model.reference).unwrap();
+            store
+                .enqueue(
+                    "first",
+                    &Action::Activate {
+                        profile: "good".into(),
+                    },
+                )
+                .unwrap();
+        }
+        let first = engine.store().unwrap().claim().unwrap().unwrap();
+        assert_eq!(engine.execute(&first).await, Ok(()));
+        engine
+            .store()
+            .unwrap()
+            .phase(first.id, "succeeded", None)
+            .unwrap();
+        engine
+            .store()
+            .unwrap()
+            .enqueue(
+                "second",
+                &Action::Activate {
+                    profile: "broken".into(),
+                },
+            )
+            .unwrap();
+        let second = engine.store().unwrap().claim().unwrap().unwrap();
+        assert_eq!(engine.execute(&second).await, Err("host_load_failed"));
+        assert_eq!(backend.active.lock().unwrap().as_deref(), Some("good"));
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            [
+                "preflight:good",
+                "load:good",
+                "preflight:broken",
+                "unload:good",
+                "load:broken",
+                "load:good"
+            ]
+        );
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

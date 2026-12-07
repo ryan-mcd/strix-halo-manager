@@ -13,33 +13,37 @@ def sha256(stream):
     return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def console_hash(path):
+def image_hashes(path):
+    names = ('strix-manager', 'strix-gateway', 'strix-admission')
     with tarfile.open(path, 'r:*') as archive:
         manifest_name(archive)
         index = json.load(archive.extractfile('index.json'))
         [descriptor] = [item for item in index['manifests']
                         if item['mediaType'] == 'application/vnd.oci.image.manifest.v1+json']
         manifest = json.load(archive.extractfile('blobs/sha256/' + descriptor['digest'][7:]))
-        result = None
+        results = {name: None for name in names}
         for layer in manifest['layers']:
-            replacement = None
-            removed = False
+            replacements = {}
+            removed = set()
             with tarfile.open(fileobj=archive.extractfile('blobs/sha256/' + layer['digest'][7:]), mode='r|*') as contents:
                 for member in contents:
                     name = member.name.removeprefix('./')
-                    if name in ('.wh.strix-manager', '.wh..wh..opq'):
-                        removed = True
-                    elif name == 'strix-manager':
-                        if not member.isfile():
-                            raise ValueError('console executable is not a regular OCI layer file')
-                        replacement = sha256(contents.extractfile(member))
-            if replacement is not None:
-                result = replacement
-            elif removed:
-                result = None
-        if result is None:
-            raise ValueError('console executable is absent from the OCI archive')
-        return result
+                    if name == '.wh..wh..opq':
+                        removed.update(names)
+                    elif name.startswith('.wh.') and name[4:] in names:
+                        removed.add(name[4:])
+                    elif name in names:
+                        if not member.isfile() or member.size == 0:
+                            raise ValueError(f'{name} is not a nonempty regular OCI layer file')
+                        replacements[name] = sha256(contents.extractfile(member))
+            for name in names:
+                if name in replacements:
+                    results[name] = replacements[name]
+                elif name in removed:
+                    results[name] = None
+        if any(value is None for value in results.values()):
+            raise ValueError('a required executable is absent from the OCI archive')
+        return results
 
 
 def file_hash(path):
@@ -47,9 +51,15 @@ def file_hash(path):
         return sha256(source)
 
 
-console, builder_console, helper, builder_helper = sys.argv[1:]
-if console_hash(console) != file_hash(builder_console):
-    raise ValueError('scanned builder console differs from the candidate OCI')
-if file_hash(helper) != file_hash(builder_helper):
-    raise ValueError('scanned builder helper differs from the shipped helper')
-print('PASS: scanned builder executables match the candidate console and helper')
+if len(sys.argv) == 3 and sys.argv[1] == '--image-only':
+    image_hashes(sys.argv[2])
+    print('PASS: image contains all required console, gateway and admission executables')
+else:
+    console, builder_console, builder_gateway, builder_admission, helper, builder_helper = sys.argv[1:]
+    hashes = image_hashes(console)
+    for name, path in [('strix-manager', builder_console), ('strix-gateway', builder_gateway), ('strix-admission', builder_admission)]:
+        if hashes[name] != file_hash(path):
+            raise ValueError(f'scanned builder {name} differs from the candidate OCI')
+    if file_hash(helper) != file_hash(builder_helper):
+        raise ValueError('scanned builder helper differs from the shipped helper')
+    print('PASS: scanned builder executables match the candidate image and helper')

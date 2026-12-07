@@ -1,0 +1,20 @@
+{
+  "socket": "/run/user/REPLACE_UID/podman/podman.sock",
+  "installation_id": "node-1",
+  "artifact_store": "/var/home/REPLACE/strix-direct/models",
+  "offline_source": "/var/home/REPLACE/strix-direct/offline",
+  "hub_ca_bundle": null,
+  "journal": "/var/home/REPLACE/strix-direct/journal",
+  "serving_credential": "/var/home/REPLACE/strix-direct/secrets/provider",
+  "gateway_credential": "/var/home/REPLACE/strix-direct/secrets/gateway",
+  "gateway_control": "127.0.0.1:9091",
+  "provider": "127.0.0.1:8080",
+  "artifact_owner_uid": 1000,
+  "selinux_shared_relabel": false,
+  "memory_reserve_bytes": 2147483648,
+  "runtime_overhead_bytes": 1073741824,
+  "gpu": {"kind": "direct", "render_node": "/dev/dri/renderD128"},
+  "api_mode": "rootless",
+  "network": "pasta",
+  "plans": []
+}

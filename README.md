@@ -1,8 +1,10 @@
 # Strix Manager
 
-A self-hosted Rust console for a single Strix Halo inference machine. The browser has four screens for deployment status, the model library, deployment profiles and benchmark comparison. The console keeps its own SQLite state. Inference runs under the serving account through the host’s existing ai-box and Bifrost services.
+A self-hosted Rust console for a single Strix Halo inference machine. The browser has four screens for deployment status, the model library, deployment profiles and benchmark comparison. The console keeps its own SQLite state and can be configured to manage inference through a Podman API or an existing Kubernetes cluster. A legacy uCore integration also uses the host's ai-box and Bifrost services.
 
 **Status:** Local candidate. The [candidate evidence](docs/candidate-evidence.md) and [qualification matrix](docs/qualification.md) record the software tests, physical GPU results and remaining release checks.
+
+For a direct Podman proof of concept without the legacy broker, follow the [short setup and start guide](docs/podman-poc.md). Kubernetes is a future, unvalidated deployment path; its design and examples are in [orchestration](docs/orchestration.md#kubernetes-target). The existing kube-play manifest and [legacy operator guide](docs/operator.md) still use the broker. NixOS has not been verified.
 
 ## Run the simulation
 
@@ -23,7 +25,9 @@ For a testing session, try the operator token first: explore the dashboard and m
 
 ## Download a test image
 
-The **Build test image** GitHub Actions workflow runs on pushes to `main` and can also be started manually from the Actions tab for a selected branch. It verifies the OCI archive and runs the simulated API acceptance test against its extracted console executable before uploading. Download the `strix-test-image-<commit>` artifact from its completed run and extract it. It contains the Linux AMD64 OCI archive, the matching host helper, a verified manifest, the source commit and checksums. In the extracted directory:
+The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. It first scans the checked-out files and Git history for secrets with Gitleaks. It then builds an OCI archive, verifies that it contains the console, gateway and admission executables, and runs a simulated API acceptance test before uploading. Download the `strix-test-image-<commit>` artifact from its completed run and extract it. It contains the Linux AMD64 OCI archive, the matching host helper, a verified manifest, the source commit and checksums. In the extracted directory:
+
+GitHub builds the selected committed revision; local uncommitted changes are not included. For the current worktree, build a local image using the [POC guide](docs/podman-poc.md) until the changes are committed and the workflow has run.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -31,7 +35,7 @@ image=$(podman pull --quiet "oci-archive:$PWD/strix-manager.oci.tar")
 podman tag "$image" localhost/strix-manager:test
 ```
 
-This imports the archive and gives the image the local tag `localhost/strix-manager:test`. The artifact is an unsigned test build; use the [operator guide](docs/operator.md) and the release qualification process before deploying it to a real host. The workflow produces a downloadable artifact and does not publish an image to a registry.
+This imports the archive and gives the image the local tag `localhost/strix-manager:test`. The artifact is an unsigned test build; use the [direct Podman instructions](docs/orchestration.md#standalone-target) for a controlled standalone test and complete the release qualification process before production use. The workflow produces a downloadable artifact and does not publish an image to a registry.
 
 To try the downloaded image in simulation mode with rootless Podman, run:
 
@@ -49,9 +53,9 @@ podman run --rm --network host --userns keep-id:uid=65532,gid=65532 \
 
 Open http://127.0.0.1:8090 on that machine. The demo listens only on loopback, so the container uses the host network and is not reachable from another device. The private temporary directory holds the test credentials and SQLite state; remove it after testing. The `:Z` mount label is for SELinux systems.
 
-## Deploy on uCore
+## Legacy uCore integration
 
-See the [operator guide](docs/operator.md) for the host patch, image installation, immutable approval records, TLS and recovery. See the [architecture and threat model](docs/architecture.md), [API and manifests](docs/api.md), and [security review and release policies](docs/security.md).
+For the older broker-based deployment, see the [legacy operator guide](docs/operator.md) for the host patch, image installation, immutable approval records, TLS and recovery. For the direct Podman POC, use the [setup and start guide](docs/podman-poc.md). See also the [architecture and threat model](docs/architecture.md), [API and manifests](docs/api.md), and [security review and release policies](docs/security.md).
 
 The operator guide also includes a [rootless Podman kube play setup with nginx](docs/operator.md#rootless-podman-kube-play-with-nginx).
 

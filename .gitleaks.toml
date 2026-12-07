@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+# Public tokenizer identifiers are not credentials. Scope this exception to
+# the generic API-key rule and the exact manifest and fixture paths.
+[[rules]]
+id = "generic-api-key"
+
+  [[rules.allowlists]]
+  description = "Public model tokenizer identifiers"
+  condition = "AND"
+  regexTarget = "secret"
+  regexes = ['''^(smollm2-135m-instruct|smolvlm-256m-instruct)$''']
+  paths = ['''(^|/)(deploy/(vllm\.model\.example|catalog\.example|host\.example)\.json|scripts/check-(console-chain|cross-engine-chain)\.py)$''']

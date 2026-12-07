@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify adapter counters, model identity and fixed SSE result against a local fixture."""
+import secrets
 import errno
 import http.server
 import importlib.util
@@ -16,7 +17,7 @@ source = checkout / 'system_files/usr/share/ai-box/service.py'
 spec = importlib.util.spec_from_file_location('strix_bridge_fixture', source)
 bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
-key = 'synthetic-key-32-characters-12345'
+key = secrets.token_hex(32)
 state = {'served': 'fixture', 'metrics': True, 'requests': 0, 'adapter': None}
 
 

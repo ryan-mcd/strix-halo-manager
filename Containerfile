@@ -42,6 +42,8 @@ FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f4
 ARG SOURCE_REVISION=uncommitted
 LABEL org.opencontainers.image.title="Strix Manager" org.opencontainers.image.version="0.5.0" org.opencontainers.image.revision=$SOURCE_REVISION
 COPY --from=builder /source/target/release/strix-manager /strix-manager
+COPY --from=builder /source/target/release/strix-gateway /strix-gateway
+COPY --from=builder /source/target/release/strix-admission /strix-admission
 USER 65532:65532
 HEALTHCHECK --interval=30s --timeout=3s CMD ["/strix-manager", "healthcheck"]
 ENTRYPOINT ["/strix-manager"]

@@ -49,22 +49,23 @@ verify_model "$work/model"
 chmod 755 "$work" "$work/model"
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 printf '%s\n' "$expected" > "$evidence/image-digest.txt"
+diagnostic_key=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 podman run -d --name "$name" --pull=never --read-only --tmpfs /tmp:rw,size=1g --shm-size=1g \
     --memory=10g --memory-swap=10g --pids-limit=512 --cap-drop all --security-opt no-new-privileges \
     --security-opt label=disable --device /dev/kfd --device /dev/dri/renderD128 -p "127.0.0.1:$port:8080" \
     -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HIP_VISIBLE_DEVICES=0 -e HOME=/tmp \
     -v "$work/model:/models:ro" "$image" --host 0.0.0.0 --port 8080 --model /models --tokenizer /models \
     --load-format safetensors --served-model-name strix-diagnostic --max-model-len 512 \
-    --gpu-memory-utilization 0.05 --max-num-seqs 1 --enforce-eager --api-key strix-diagnostic-only >/dev/null
+    --gpu-memory-utilization 0.05 --max-num-seqs 1 --enforce-eager --api-key "$diagnostic_key" >/dev/null
 ready=false
 for _ in {1..180}; do
-    if curl -fsS --max-time 2 -H 'Authorization: Bearer strix-diagnostic-only' \
+    if curl -fsS --max-time 2 -H "Authorization: Bearer $diagnostic_key" \
         "http://127.0.0.1:$port/v1/models" > "$work/models.json" 2>/dev/null; then ready=true; break; fi
     [[ $(podman inspect "$name" --format '{{.State.Running}}') == true ]] || break
     sleep 2
 done
 if ! "$ready"; then printf 'FAIL: vLLM did not become ready\n' > "$evidence/result.txt"; exit 1; fi
-curl -fsS --max-time 120 -H 'Authorization: Bearer strix-diagnostic-only' -H 'Content-Type: application/json' \
+curl -fsS --max-time 120 -H "Authorization: Bearer $diagnostic_key" -H 'Content-Type: application/json' \
     -d '{"model":"strix-diagnostic","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16,"temperature":0}' \
     "http://127.0.0.1:$port/v1/chat/completions" > "$work/completion.json"
 python3 - "$work/models.json" "$work/completion.json" <<'PY'

@@ -35,7 +35,7 @@ pub fn relative(value: &str) -> bool {
         })
 }
 
-fn image(value: &str) -> bool {
+pub(crate) fn image(value: &str) -> bool {
     value
         .split_once("@sha256:")
         .is_some_and(|(repo, digest)| relative(repo) && repo.contains('/') && hex_len(digest, 64))
@@ -190,6 +190,7 @@ impl Model {
 pub enum Adapter {
     MockV1,
     AiBoxGgufV1,
+    LlamaCppLocalV1,
     VllmRocmV1,
     StrataHipV1,
     OpenAiV1,
@@ -198,7 +199,7 @@ pub enum Adapter {
 impl Adapter {
     pub fn host_format(self) -> Option<Format> {
         match self {
-            Self::AiBoxGgufV1 => Some(Format::Gguf),
+            Self::AiBoxGgufV1 | Self::LlamaCppLocalV1 => Some(Format::Gguf),
             Self::VllmRocmV1 => Some(Format::HfSnapshot),
             Self::StrataHipV1 => Some(Format::StrataPack),
             _ => None,
@@ -310,15 +311,15 @@ pub fn preview(
     {
         return Err("unsupported_format");
     }
-    if runtime.adapter == Adapter::AiBoxGgufV1
-        && (model.files.iter().any(|file| {
-            !file.path.ends_with(".gguf")
-                || matches!(file.role, FileRole::Config | FileRole::Tokenizer)
-        }) || [FileRole::Draft, FileRole::Vision].iter().any(|role| {
-            let count = model.files.iter().filter(|file| &file.role == role).count();
-            count > 1 || (count == 1 && model.source != Source::Offline)
-        }))
-    {
+    if matches!(
+        runtime.adapter,
+        Adapter::AiBoxGgufV1 | Adapter::LlamaCppLocalV1
+    ) && (model.files.iter().any(|file| {
+        !file.path.ends_with(".gguf") || matches!(file.role, FileRole::Config | FileRole::Tokenizer)
+    }) || [FileRole::Draft, FileRole::Vision].iter().any(|role| {
+        let count = model.files.iter().filter(|file| &file.role == role).count();
+        count > 1 || (count == 1 && model.source != Source::Offline)
+    })) {
         return Err("unsupported_gguf_sidecars");
     }
     let pairing = model

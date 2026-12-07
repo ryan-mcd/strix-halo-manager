@@ -2,6 +2,8 @@
 
 Independent review remains pending. Repository protection and publication approval remain pending. The local candidate is unsigned. Review the broker, host patch, catalog approval, browser authentication, registry promotion and CI before approving a digest.
 
+The Gitleaks check scans the checked-out files and reachable Git history with redacted findings. Its narrowly scoped exceptions cover public tokenizer names and three historical test-fixture findings; the current diagnostic fixtures generate their credentials instead. The loopback Kubernetes test fixture intentionally includes a public test-only private key, documented in [its README](../fixtures/kubernetes-tls/README.md). The local scan of the current non-ignored worktree and four available commits reported no other findings on 2026-12-07. A secret scanner cannot prove that no credentials exist, and this result does not cover ignored local files or Git history not present in the clone.
+
 ## Evidence and findings
 
 | Finding | Status and required evidence |
