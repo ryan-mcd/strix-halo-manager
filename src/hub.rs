@@ -38,6 +38,49 @@ pub struct GgufFile {
     pub path: String,
     pub bytes: u64,
     pub digest: String,
+    pub shards: Vec<GgufShard>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GgufShard {
+    pub path: String,
+    pub bytes: u64,
+    pub digest: String,
+}
+
+/// Parse llama.cpp's standard fixed-width shard suffix and retain the full prefix.
+pub(crate) fn gguf_shard(path: &str) -> Option<(&str, usize, usize)> {
+    let stem = path.strip_suffix(".gguf")?;
+    let (before, total) = stem.rsplit_once("-of-")?;
+    let (prefix, index) = before.rsplit_once('-')?;
+    if prefix.is_empty()
+        || index.len() != 5
+        || total.len() != 5
+        || !index.bytes().all(|b| b.is_ascii_digit())
+        || !total.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let index = index.parse().ok()?;
+    let total = total.parse().ok()?;
+    if !(2..=128).contains(&total) || index == 0 || index > total {
+        return None;
+    }
+    Some((prefix, index, total))
+}
+
+pub(crate) fn complete_gguf_paths(paths: &[&str]) -> bool {
+    if paths.len() == 1 {
+        return paths[0].ends_with(".gguf") && !paths[0].contains("-of-");
+    }
+    let Some((prefix, 1, total)) = paths.first().and_then(|path| gguf_shard(path)) else {
+        return false;
+    };
+    paths.len() == total
+        && paths
+            .iter()
+            .enumerate()
+            .all(|(i, path)| gguf_shard(path) == Some((prefix, i + 1, total)))
 }
 
 const HOSTS: &[&str] = &[
@@ -88,7 +131,7 @@ impl HubClient {
     }
 
     /// Fetch metadata directly from the public Hub; callers cannot choose URLs
-    /// or supply checksums. Only immutable, single-file LFS GGUFs are offered.
+    /// or supply checksums. Only complete immutable LFS GGUFs are offered.
     pub async fn gguf_repository(
         &self,
         repo: &str,
@@ -331,6 +374,11 @@ fn parse_gguf_repository(
     }
     let siblings = info["siblings"].as_array().ok_or("hub_metadata_failed")?;
     let mut files = Vec::new();
+    let mut groups: std::collections::BTreeMap<(String, usize), Vec<GgufShard>> =
+        std::collections::BTreeMap::new();
+    if siblings.len() > 4096 {
+        return Err("hub_too_many_files");
+    }
     for entry in siblings {
         let Some(path) = entry["rfilename"]
             .as_str()
@@ -338,10 +386,6 @@ fn parse_gguf_repository(
         else {
             continue;
         };
-        // Split GGUF sets require all shards and are not represented as a single file.
-        if path.as_bytes().windows(4).any(|part| part == b"-of-") {
-            continue;
-        }
         let Some(digest) = entry["lfs"]["sha256"]
             .as_str()
             .filter(|s| crate::domain::hex_len(s, 64))
@@ -357,14 +401,50 @@ fn parse_gguf_repository(
         if entry["lfs"]["size"].as_u64() != Some(size) {
             continue;
         }
-        files.push(GgufFile {
+        let shard = GgufShard {
             path: path.to_owned(),
             bytes: size,
             digest: digest.to_owned(),
-        });
-        if files.len() > 128 {
-            return Err("hub_too_many_files");
+        };
+        if let Some((prefix, _, total)) = gguf_shard(path) {
+            groups
+                .entry((prefix.to_owned(), total))
+                .or_default()
+                .push(shard);
+        } else if !path.contains("-of-") {
+            files.push(GgufFile {
+                path: shard.path.clone(),
+                bytes: size,
+                digest: shard.digest.clone(),
+                shards: vec![shard],
+            });
         }
+    }
+    for (_, mut shards) in groups {
+        shards.sort_by(|a, b| a.path.cmp(&b.path));
+        let paths: Vec<_> = shards.iter().map(|file| file.path.as_str()).collect();
+        if !complete_gguf_paths(&paths) {
+            continue;
+        }
+        let Some(bytes) = shards
+            .iter()
+            .try_fold(0u64, |sum, file| sum.checked_add(file.bytes))
+        else {
+            continue;
+        };
+        if bytes > crate::domain::MAX_ARTIFACT_BYTES {
+            continue;
+        }
+        files.push(GgufFile {
+            path: shards[0].path.clone(),
+            digest: shards[0].digest.clone(),
+            bytes,
+            shards,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if files.len() > 128 {
+        return Err("hub_too_many_files");
     }
     Ok(GgufRepository {
         repo: repo.to_owned(),
@@ -389,21 +469,37 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     #[test]
-    fn hub_metadata_accepts_only_pinned_single_file_gguf_entries() {
+    fn hub_metadata_offers_only_complete_verified_gguf_sets() {
         let sha = "a".repeat(40);
         let digest = "b".repeat(64);
         let metadata = serde_json::json!({"sha":sha,"siblings":[
             {"rfilename":"model.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
             {"rfilename":"../../escape.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
             {"rfilename":"split-00001-of-00002.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
+            {"rfilename":"split-00002-of-00002.gguf","size":12,"lfs":{"sha256":digest,"size":12}},
+            {"rfilename":"missing-00001-of-00002.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
+            {"rfilename":"wrong-00001-of-00002.gguf","size":10,"lfs":{"sha256":digest,"size":10}},
+            {"rfilename":"wrong-00002-of-00002.gguf","size":11,"lfs":{"sha256":digest,"size":10}},
             {"rfilename":"wrong.gguf","size":11,"lfs":{"sha256":digest,"size":10}},
             {"rfilename":"model.safetensors","size":10,"lfs":{"sha256":digest,"size":10}}
         ]});
         let bytes = serde_json::to_vec(&metadata).unwrap();
         let result = parse_gguf_repository("owner/model", Some(&sha), &bytes).unwrap();
-        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files.len(), 2);
         assert_eq!(result.files[0].path, "model.gguf");
         assert_eq!(result.files[0].digest, digest);
+        assert_eq!(result.files[1].path, "split-00001-of-00002.gguf");
+        assert_eq!(result.files[1].bytes, 22);
+        assert_eq!(result.files[1].shards.len(), 2);
+        assert_eq!(result.files[1].shards[1].path, "split-00002-of-00002.gguf");
+        assert!(!complete_gguf_paths(&[
+            "x-00002-of-00002.gguf",
+            "x-00001-of-00002.gguf"
+        ]));
+        assert!(!complete_gguf_paths(&[
+            "x-00001-of-00003.gguf",
+            "x-00002-of-00003.gguf"
+        ]));
         assert!(parse_gguf_repository("owner/model", Some(&"c".repeat(40)), &bytes).is_err());
     }
 
@@ -560,7 +656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downloads_redirected_pinned_file_and_publishes_verified_revision() {
+    async fn downloads_all_shards_and_publishes_verified_revision() {
         let root = std::env::temp_dir().join(format!("strix-hub-{}", crate::random().unwrap()));
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -570,7 +666,10 @@ mod tests {
         let server = tokio::spawn(async move {
             for (expected, status, extra, body) in [
                 (
-                    format!("/org/repo/resolve/{}/model.gguf", "a".repeat(40)),
+                    format!(
+                        "/org/repo/resolve/{}/model-00001-of-00002.gguf",
+                        "a".repeat(40)
+                    ),
                     "302 Found",
                     "Location: /blob\r\n",
                     &b""[..],
@@ -582,7 +681,28 @@ mod tests {
                     &include_bytes!("../fixtures/model.bin")[..],
                 ),
                 (
-                    format!("/org/repo/resolve/{}/model.gguf", "a".repeat(40)),
+                    format!(
+                        "/org/repo/resolve/{}/model-00002-of-00002.gguf",
+                        "a".repeat(40)
+                    ),
+                    "200 OK",
+                    "",
+                    &include_bytes!("../fixtures/model.bin")[..],
+                ),
+                (
+                    format!(
+                        "/org/repo/resolve/{}/model-00001-of-00002.gguf",
+                        "a".repeat(40)
+                    ),
+                    "200 OK",
+                    "",
+                    &include_bytes!("../fixtures/model.bin")[..],
+                ),
+                (
+                    format!(
+                        "/org/repo/resolve/{}/model-00002-of-00002.gguf",
+                        "a".repeat(40)
+                    ),
                     "200 OK",
                     "",
                     &[b'x'; include_bytes!("../fixtures/model.bin").len()][..],
@@ -601,7 +721,14 @@ mod tests {
                 stream.write_all(body).await.unwrap();
             }
         });
-        let plan = plan();
+        let mut plan = plan();
+        plan.model.files[0].path = "model-00001-of-00002.gguf".into();
+        let mut shard = plan.model.files[0].clone();
+        shard.path = "model-00002-of-00002.gguf".into();
+        plan.model.files.push(shard);
+        if let Source::HuggingFace { first, .. } = &mut plan.model.source {
+            *first = plan.model.files[0].path.clone();
+        }
         let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
         let mut client =
             HubClient::new(include_bytes!("../fixtures/kubernetes-tls/ca.pem")).unwrap();
@@ -627,6 +754,8 @@ mod tests {
             nix::unistd::geteuid().as_raw(),
         )
         .unwrap();
+        assert!(target.join("model-00001-of-00002.gguf").is_file());
+        assert!(target.join("model-00002-of-00002.gguf").is_file());
         assert_eq!(
             client
                 .import(

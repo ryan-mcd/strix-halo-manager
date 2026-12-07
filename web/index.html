@@ -54,7 +54,7 @@
         <div class="heading"><div><h1>Library</h1><p>Browse model revisions and verify their artifacts.</p></div><span id="disk" class="badge"></span></div>
         <div id="hub-panel" class="panel operator" hidden>
           <h2>Add from Hugging Face</h2>
-          <p>Find a public single-file GGUF. Compatibility and memory requirements depend on the model.</p>
+          <p>Find a public GGUF, including split models. Compatibility and memory requirements depend on the model.</p>
           <form id="hub-form"><label>Repository (owner/name)<input name="repo" placeholder="owner/model-GGUF" required maxlength="256"></label><button type="submit">Find models</button></form>
           <div id="hub-results" hidden><label>Model file<select id="hub-file"></select></label><button id="hub-add" type="button" class="primary">Add and download</button></div>
           <output id="hub-feedback" class="feedback" aria-live="polite"></output>

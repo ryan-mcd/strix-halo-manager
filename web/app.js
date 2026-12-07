@@ -316,11 +316,11 @@ let hubSearchSequence = 0;
 byId("hub-form").elements.repo.addEventListener("input", () => {
   hubSearchSequence++;
   hubSelection = null;
-  const sequence = ++hubSearchSequence;
   byId("hub-results").hidden = true;
 });
 byId("hub-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const sequence = ++hubSearchSequence;
   hubSelection = null;
   byId("hub-results").hidden = true;
   const output = byId("hub-feedback");
@@ -328,12 +328,12 @@ byId("hub-form").addEventListener("submit", async (event) => {
   try {
     const result = await request(endpoints + "/hub/search", {repo: event.currentTarget.elements.repo.value.trim()});
     if (sequence !== hubSearchSequence) return;
-    if (!result.files.length) { output.textContent = "No supported single-file GGUF models were found."; return; }
+    if (!result.files.length) { output.textContent = "No supported complete GGUF models were found."; return; }
     hubSelection = result;
-    byId("hub-file").replaceChildren(...result.files.map((file) => option(file.path + " · " + size(file.bytes), file.path)));
+    byId("hub-file").replaceChildren(...result.files.map((file) => option(file.path + " · " + size(file.bytes) + (file.shards.length > 1 ? " · " + file.shards.length + " shards" : ""), file.path)));
     byId("hub-results").hidden = false;
     output.textContent = "Choose a file. The download is pinned and verified; model compatibility is not guaranteed.";
-  } catch (error) { output.textContent = explain(error.message); }
+  } catch (error) { if (sequence === hubSearchSequence) output.textContent = explain(error.message); }
 });
 byId("hub-add").addEventListener("click", async (event) => {
   if (!hubSelection) return;

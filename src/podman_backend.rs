@@ -38,7 +38,7 @@ pub struct Config {
     /// Administrator-provided PEM trust bundle for public Hub downloads.
     #[serde(default)]
     pub hub_ca_bundle: Option<PathBuf>,
-    /// Permit an authenticated operator to add public single-file GGUF models.
+    /// Permit an authenticated operator to add public GGUF models.
     #[serde(default)]
     pub operator_hub_gguf: bool,
     pub journal: PathBuf,
@@ -103,9 +103,18 @@ fn operator_plan(
     if !model.valid()
         || model.format != Format::Gguf
         || !matches!(model.source, Source::HuggingFace { .. })
-        || model.files.len() != 1
-        || model.files[0].role != FileRole::Weights
-        || !model.files[0].path.ends_with(".gguf")
+        || model
+            .files
+            .iter()
+            .any(|file| file.role != FileRole::Weights)
+        || !crate::hub::complete_gguf_paths(
+            &model
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+        )
+        || !matches!(&model.source, Source::HuggingFace { first, .. } if first == &model.files[0].path)
         || !matches!(
             runtime.adapter,
             Adapter::AiBoxGgufV1 | Adapter::LlamaCppLocalV1
@@ -677,12 +686,22 @@ impl Orchestrator for PodmanBackend {
             let id = format!("hub-{}", &hex::encode(digest.finalize())[..24]);
             let name = path.rsplit('/').next().unwrap_or("GGUF");
             let name: String = name.chars().take(128).collect();
+            let revision = if file.shards.len() == 1 {
+                file.digest.clone()
+            } else {
+                let mut hash = Sha256::new();
+                for shard in &file.shards {
+                    hash.update(shard.path.as_bytes());
+                    hash.update(b"\0");
+                    hash.update(shard.digest.as_bytes());
+                    hash.update(b"\0");
+                    hash.update(shard.bytes.to_be_bytes());
+                }
+                hex::encode(hash.finalize())
+            };
             let model = Model {
                 schema: 1,
-                reference: Revision {
-                    id,
-                    revision: file.digest.clone(),
-                },
+                reference: Revision { id, revision },
                 name,
                 architecture: "GGUF".into(),
                 format: Format::Gguf,
@@ -693,12 +712,16 @@ impl Orchestrator for PodmanBackend {
                     commit,
                     first: path.clone(),
                 },
-                files: vec![ArtifactFile {
-                    path,
-                    digest: file.digest,
-                    bytes: file.bytes,
-                    role: FileRole::Weights,
-                }],
+                files: file
+                    .shards
+                    .into_iter()
+                    .map(|shard| ArtifactFile {
+                        path: shard.path,
+                        digest: shard.digest,
+                        bytes: shard.bytes,
+                        role: FileRole::Weights,
+                    })
+                    .collect(),
                 // Conservative planning allowance; this is not model metadata
                 // and cannot guarantee that inference fits in memory.
                 estimated_kv_bytes_per_token: Some(4_194_304),
@@ -932,6 +955,20 @@ mod tests {
         let plan = operator_plan(model.clone(), &runtime).unwrap();
         assert_eq!(plan.runtime, runtime);
         assert_eq!(plan.model, model);
+        let mut split = model.clone();
+        split.files[0].path = "model-00001-of-00002.gguf".into();
+        let mut second = split.files[0].clone();
+        second.path = "model-00002-of-00002.gguf".into();
+        split.files.push(second);
+        if let Source::HuggingFace { first, .. } = &mut split.source {
+            *first = split.files[0].path.clone();
+        }
+        let split_plan = operator_plan(split.clone(), &runtime).unwrap();
+        let policy = crate::orchestration::ApprovalPolicy::new(vec![split_plan.clone()]).unwrap();
+        let command = crate::orchestration::runtime_command(&policy, &split_plan).unwrap();
+        assert_eq!(command.args[1], "/models/model-00001-of-00002.gguf");
+        split.files.pop();
+        assert!(operator_plan(split, &runtime).is_err());
         let root =
             std::env::temp_dir().join(format!("strix-operator-plans-{}", crate::random().unwrap()));
         std::fs::create_dir(&root).unwrap();
