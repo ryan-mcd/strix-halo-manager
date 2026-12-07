@@ -25,7 +25,16 @@ For a testing session, try the operator token first: explore the dashboard and m
 
 ## Download a test image
 
-The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. It first scans the checked-out files and Git history for secrets with Gitleaks. It then builds an OCI archive, verifies that it contains the console, gateway and admission executables, and runs a simulated API acceptance test before uploading. Download the `strix-test-image-<commit>` artifact from its completed run and extract it. It contains the Linux AMD64 OCI archive, the matching host helper, a verified manifest, the source commit and checksums. In the extracted directory:
+The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. It first scans the checked-out files and Git history for secrets with Gitleaks. It then builds an OCI archive, verifies that it contains the console, gateway and admission executables, and runs a simulated API acceptance test. Successful pushes to `main` also publish the tested image to GitHub Container Registry:
+
+```sh
+podman pull ghcr.io/ryan-mcd/strix-halo-manager:test
+podman tag ghcr.io/ryan-mcd/strix-halo-manager:test localhost/strix-manager:test
+```
+
+The package may require authentication until its GitHub package visibility is set to public. Pull requests and manual runs do not publish. The `test` tag moves with successful main-branch builds; use the manifest digest from the workflow summary to pin a particular image.
+
+Alternatively, download the `strix-test-image-<commit>` artifact from a completed run and extract it. It contains the Linux AMD64 OCI archive, the matching host helper, a verified manifest, the source commit and checksums. In the extracted directory:
 
 GitHub builds the selected committed revision; local uncommitted changes are not included. For the current worktree, build a local image using the [POC guide](docs/podman-poc.md) until the changes are committed and the workflow has run.
 
@@ -35,7 +44,7 @@ image=$(podman pull --quiet "oci-archive:$PWD/strix-manager.oci.tar")
 podman tag "$image" localhost/strix-manager:test
 ```
 
-This imports the archive and gives the image the local tag `localhost/strix-manager:test`. The artifact is an unsigned test build; use the [direct Podman instructions](docs/orchestration.md#standalone-target) for a controlled standalone test and complete the release qualification process before production use. The workflow produces a downloadable artifact and does not publish an image to a registry.
+This imports the archive and gives the image the local tag `localhost/strix-manager:test`. The image is an unsigned test build; use the [direct Podman instructions](docs/orchestration.md#standalone-target) for a controlled standalone test and complete the release qualification process before production use.
 
 To try the downloaded image in simulation mode with rootless Podman, run:
 

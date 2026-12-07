@@ -21,6 +21,9 @@ jobs:
   image:
     needs: secret-scan
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: {persist-credentials: false}
@@ -65,6 +68,19 @@ jobs:
             out/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
+      - name: Publish test image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:test"
+          digest="$(python3 -c 'import json; print(json.load(open("out/manifest.json"))["digest"])')"
+          skopeo copy --preserve-digests "oci-archive:out/strix-manager.oci.tar" "docker://$image"
+          test "$digest" = "$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://$image")"
+          echo "Published test image: $image ($digest)" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove builder
         if: always()
         run: docker buildx rm strix-test || true

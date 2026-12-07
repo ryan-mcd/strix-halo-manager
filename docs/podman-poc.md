@@ -2,7 +2,7 @@
 
 This starts Strix Manager and its gateway with rootless Podman. The console uses the Podman API to start the inference container; it does not manage host systemd services or require the legacy broker. This is a test setup, not a production release.
 
-You need Podman, this repository, an image tagged `localhost/strix-manager:test` (see [Download a test image](../README.md#download-a-test-image)), and a TLS reverse proxy or Tailscale HTTPS endpoint forwarding to this machine's port 8090. If no workflow artifact is available, build it with `podman build --target console -t localhost/strix-manager:test -f Containerfile .`. The commands below use ports 18080, 18081, 8090 and 19091; check that they are free first. They also assume the GPU devices are `/dev/kfd` and `/dev/dri/renderD128` and that your user can access them. Stop any other GPU inference workload before activating the test model if memory is insufficient.
+You need Podman, this repository, an image tagged `localhost/strix-manager:test` (see [Download a test image](../README.md#download-a-test-image) for the GHCR pull and artifact options), and a TLS reverse proxy or Tailscale HTTPS endpoint forwarding to this machine's port 8090. If no published image or workflow artifact is available, build it with `podman build --target console -t localhost/strix-manager:test -f Containerfile .`. The commands below use ports 18080, 18081, 8090 and 19091; check that they are free first. They also assume the GPU devices are `/dev/kfd` and `/dev/dri/renderD128` and that your user can access them. Stop any other GPU inference workload before activating the test model if memory is insufficient.
 
 ## Prepare the configuration
 
