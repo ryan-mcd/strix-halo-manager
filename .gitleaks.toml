@@ -12,3 +12,16 @@ id = "generic-api-key"
   regexTarget = "secret"
   regexes = ['''^(smollm2-135m-instruct|smolvlm-256m-instruct)$''']
   paths = ['''(^|/)(deploy/(vllm\.model\.example|catalog\.example|host\.example)\.json|scripts/check-(console-chain|cross-engine-chain)\.py)$''']
+
+# The old diagnostic started a disposable localhost-only vLLM container with
+# this fixed test key. Match the value as well as the rule and file so rebased
+# copies of that commit do not hide other authorization headers.
+[[rules]]
+id = "curl-auth-header"
+
+  [[rules.allowlists]]
+  description = "Historical local diagnostic test key"
+  condition = "AND"
+  regexTarget = "match"
+  regexes = ['''Authorization: Bearer strix-diagnostic-only(['"[:space:]]|$)''']
+  paths = ['''(^|/)scripts/check-vllm-diagnostic\.sh$''']
