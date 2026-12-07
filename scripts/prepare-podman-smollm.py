@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import stat
 from urllib.parse import urlsplit
@@ -31,20 +32,32 @@ def main():
     parser.add_argument('--installation', default='smollm-test')
     parser.add_argument('--provider-port', type=int, default=8080)
     parser.add_argument('--gateway-control-port', type=int, default=9091)
-    parser.add_argument('--origin', help='external HTTPS origin; enables generation of kube-play manifests')
+    parser.add_argument('--origin', help='external HTTP or HTTPS origin; stored in the setup environment file')
+    parser.add_argument('--proxy-port', type=int, help='nginx listener port (default: explicit origin port, otherwise 8443)')
     parser.add_argument('--tls-cert', type=Path, help='PEM certificate chain for the separate nginx pod')
     parser.add_argument('--tls-key', type=Path, help='PEM private key for the separate nginx pod')
     parser.add_argument('--image', default='ghcr.io/ryan-mcd/strix-halo-manager:test', help='console and gateway image')
     args = parser.parse_args()
-    if any((args.origin, args.tls_cert, args.tls_key)) and not all((args.origin, args.tls_cert, args.tls_key)):
-        parser.error('--origin, --tls-cert and --tls-key must be provided together')
+    if bool(args.tls_cert) != bool(args.tls_key) or ((args.tls_cert or args.tls_key) and not args.origin):
+        parser.error('--tls-cert and --tls-key must be provided together with --origin')
     if args.origin:
         origin = urlsplit(args.origin)
-        if (origin.scheme != 'https' or not origin.hostname or origin.username or origin.password
+        try:
+            origin_port = origin.port
+        except ValueError:
+            parser.error('origin port must be valid')
+        if (origin.scheme not in ('http', 'https') or not origin.hostname or origin.username or origin.password
                 or origin.path or origin.query or origin.fragment):
-            parser.error('origin must be an HTTPS origin without a path, credentials, query or fragment')
-        if not args.tls_cert.is_file() or not args.tls_key.is_file():
+            parser.error('origin must be an HTTP or HTTPS origin without a path, credentials, query or fragment')
+        if args.tls_cert and (not args.tls_cert.is_file() or not args.tls_key.is_file()):
             parser.error('TLS certificate and key must be readable files')
+        if args.tls_cert and origin.scheme != 'https':
+            parser.error('a TLS-enabled proxy requires an HTTPS origin')
+        args.proxy_port = args.proxy_port if args.proxy_port is not None else (origin_port or 8443)
+        if not 1 <= args.proxy_port <= 65535:
+            parser.error('proxy port must be between 1 and 65535')
+    elif args.proxy_port is not None:
+        parser.error('--proxy-port requires --origin')
     if not all(1 <= port <= 65535 for port in (args.provider_port, args.gateway_control_port)):
         parser.error('ports must be between 1 and 65535')
     if args.provider_port == args.gateway_control_port:
@@ -63,8 +76,10 @@ def main():
         parser.error('socket path must be canonical')
     if args.origin and args.socket.parent != root / 'api':
         parser.error('kube play requires a dedicated socket inside ROOT/api to avoid relabeling a shared Podman socket directory')
-    if args.origin and ({args.provider_port, args.gateway_control_port} & {8090, 8443, 18081}):
-        parser.error('provider and gateway control ports must differ from 8090, 8443 and 18081')
+    if args.origin and args.proxy_port in (8090, 18081):
+        parser.error('proxy port must differ from console port 8090 and gateway port 18081')
+    if args.origin and ({args.provider_port, args.gateway_control_port} & {8090, args.proxy_port, 18081}):
+        parser.error(f'provider and gateway control ports must differ from 8090, {args.proxy_port} and 18081')
     model_path = None
     if args.model is not None:
         if args.model.is_symlink() or not args.model.is_file():
@@ -137,7 +152,7 @@ def main():
                             ('profile.json', profile), ('profile-alternate.json', alternate)]:
             (root / name).write_text(json.dumps(value, indent=2) + '\n')
         if args.origin:
-            write_kube_manifests(root, args)
+            write_environment(root, args)
     except BaseException:
         shutil.rmtree(root)
         raise
@@ -147,52 +162,25 @@ def main():
     print(f'For switching and rollback, also save {root / "profile-alternate.json"}.')
 
 
-def write_kube_manifests(root, args):
-    """Write JSON-formatted Kubernetes manifests; JSON is valid YAML."""
-    tls = root / 'tls'
-    tls.mkdir(mode=0o700)
-    shutil.copyfile(args.tls_cert, tls / 'fullchain.pem')
-    shutil.copyfile(args.tls_key, tls / 'privkey.pem')
+def write_environment(root, args):
+    """Write local setup values and optional proxy credentials, never manifests."""
     (root / 'nginx-tmp').mkdir(mode=0o700)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / 'deploy/strix-nginx.conf', root / 'nginx.conf')
-    security = {'readOnlyRootFilesystem': True, 'allowPrivilegeEscalation': False,
-                'capabilities': {'drop': ['ALL']}}
-    def env(values):
-        return [{'name': name, 'value': str(value)} for name, value in values.items()]
-    def mount(name, path, read_only=False):
-        return {'name': name, 'mountPath': str(path), 'readOnly': read_only}
-    def volume(name, path, kind):
-        return {'name': name, 'hostPath': {'path': str(path), 'type': kind}}
-    def pod(name, containers, volumes):
-        return {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': name, 'annotations': {
-            'io.podman.annotations.userns': 'keep-id', 'io.podman.annotations.keep-original-groups': 'true'}},
-            'spec': {'hostNetwork': True, 'restartPolicy': 'Always', 'securityContext': {
-                'runAsUser': os.geteuid(), 'runAsGroup': os.getegid(), 'runAsNonRoot': True,
-                'seLinuxOptions': {'type': 'spc_t'}}, 'containers': containers, 'volumes': volumes}}
-    console = {'name': 'console', 'image': args.image, 'securityContext': security,
-        'env': env({'STRIX_BACKEND': 'podman-experimental', 'STRIX_PODMAN_CONFIG': root / 'backend.json',
-                    'STRIX_CATALOG_FILE': root / 'catalog.json', 'STRIX_STATE': root / 'state',
-                    'STRIX_OPERATOR_FILE': root / 'secrets/operator', 'STRIX_VIEWER_FILE': root / 'secrets/viewer',
-                    'STRIX_LISTEN': '127.0.0.1:8090', 'STRIX_ORIGIN': args.origin}),
-        'resources': {'limits': {'podman.io/device=/dev/kfd': 1, 'podman.io/device=/dev/dri/renderD128': 1}},
-        'volumeMounts': [mount('app', root), mount('api', args.socket.parent, True)]}
-    gateway = {'name': 'gateway', 'image': args.image, 'command': ['/strix-gateway'], 'securityContext': security,
-        'env': env({'STRIX_GATEWAY_LISTEN': '127.0.0.1:18081',
-                    'STRIX_GATEWAY_CONTROL': f'127.0.0.1:{args.gateway_control_port}',
-                    'STRIX_GATEWAY_TARGET': f'127.0.0.1:{args.provider_port}',
-                    'STRIX_GATEWAY_TOKEN_FILE': '/secrets/gateway', 'STRIX_GATEWAY_SERVING_CREDENTIAL': '/secrets/provider'}),
-        'volumeMounts': [mount('gateway-key', '/secrets/gateway', True), mount('provider-key', '/secrets/provider', True)]}
-    app = pod('strix-direct', [console, gateway], [volume('app', root, 'Directory'),
-        volume('api', args.socket.parent, 'Directory'), volume('gateway-key', root / 'secrets/gateway', 'File'),
-        volume('provider-key', root / 'secrets/provider', 'File')])
-    nginx = {'name': 'nginx', 'image': 'docker.io/nginxinc/nginx-unprivileged@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03',
-        'command': ['nginx'], 'args': ['-c', '/etc/nginx/strix-nginx.conf', '-g', 'daemon off;'],
-        'securityContext': security, 'volumeMounts': [mount('config', '/etc/nginx/strix-nginx.conf', True),
-        mount('tmp', '/tmp'), mount('tls', '/tls', True)]}
-    proxy = pod('strix-proxy', [nginx], [volume('config', root / 'nginx.conf', 'File'),
-        volume('tmp', root / 'nginx-tmp', 'Directory'), volume('tls', tls, 'Directory')])
-    for name, manifest in [('app.kube.yaml', app), ('proxy.kube.yaml', proxy)]:
-        (root / name).write_text(json.dumps(manifest, indent=2) + '\n')
+    if args.tls_cert:
+        tls = root / 'tls'
+        tls.mkdir(mode=0o700)
+        shutil.copyfile(args.tls_cert, tls / 'fullchain.pem')
+        shutil.copyfile(args.tls_key, tls / 'privkey.pem')
+    values = {
+        'STRIX_ROOT': str(root), 'STRIX_API_SOCKET': str(args.socket),
+        'STRIX_UID': str(os.geteuid()), 'STRIX_GID': str(os.getegid()),
+        'STRIX_ORIGIN': args.origin, 'STRIX_PROXY_PORT': str(args.proxy_port),
+        'STRIX_PROVIDER_PORT': str(args.provider_port),
+        'STRIX_GATEWAY_CONTROL_PORT': str(args.gateway_control_port),
+        'STRIX_IMAGE': args.image,
+        'STRIX_ALLOW_HTTP': '1' if args.origin.startswith('http://') else '0',
+        'STRIX_TLS': '1' if args.tls_cert else '0',
+    }
+    (root / '.env').write_text(''.join(f'{key}={shlex.quote(value)}\n' for key, value in values.items()))
 
 
 if __name__ == '__main__':

@@ -83,13 +83,21 @@ with tempfile.TemporaryDirectory() as directory:
     run(kube, None, kube / 'api/podman.sock', '--origin', 'https://example.test:8443',
         '--tls-cert', str(cert), '--tls-key', str(key), '--provider-port', '18080',
         '--gateway-control-port', '19091')
-    app = json.loads((kube / 'app.kube.yaml').read_text())
-    proxy = json.loads((kube / 'proxy.kube.yaml').read_text())
-    assert [c['name'] for c in app['spec']['containers']] == ['console', 'gateway']
-    assert [c['name'] for c in proxy['spec']['containers']] == ['nginx']
-    assert app['spec']['hostNetwork'] and proxy['spec']['hostNetwork']
     assert (kube / 'tls/privkey.pem').read_text() == 'test key'
     assert stat.S_IMODE((kube / 'tls/privkey.pem').stat().st_mode) == 0o600
     assert json.loads((kube / 'backend.json').read_text())['socket'] == str(kube / 'api/podman.sock')
+    assert 'STRIX_TLS=1' in (kube / '.env').read_text()
+    assert not list(kube.glob('*.kube.yaml'))
+    http = base / 'http'
+    run(http, None, http / 'api/podman.sock', '--origin', 'http://example.test:8080', '--provider-port', '18080')
+    environment = (http / '.env').read_text()
+    assert 'STRIX_ALLOW_HTTP=1' in environment and 'STRIX_PROXY_PORT=8080' in environment
+    assert json.loads((http / 'backend.json').read_text())['provider'] == '127.0.0.1:18080'
+    assert not (http / 'tls').exists()
+    assert not list(http.glob('*.kube.yaml'))
+    alternate = base / 'alternate'
+    run(alternate, None, alternate / 'api/podman.sock', '--origin', 'https://example.test:443', '--proxy-port', '18082')
+    assert 'STRIX_PROXY_PORT=18082' in (alternate / '.env').read_text()
+    assert 'STRIX_ALLOW_HTTP=0' in (alternate / '.env').read_text()
 
 print('PASS: private setup, approved plan, refusal to overwrite and failed-import cleanup')

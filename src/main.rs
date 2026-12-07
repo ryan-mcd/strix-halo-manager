@@ -845,7 +845,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         std::env::var("STRIX_ORIGIN")?
     };
-    if !configured_origin(&origin, !demo) || (demo && origin != format!("http://{listen}")) {
+    let secure = !(demo
+        || std::env::var("STRIX_ALLOW_HTTP").as_deref() == Ok("1")
+            && origin.starts_with("http://"));
+    if !configured_origin(&origin, secure) || (demo && origin != format!("http://{listen}")) {
         return Err("invalid external origin".into());
     }
     let operator =
@@ -906,7 +909,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         origin,
         operator,
         viewer,
-        secure: !demo,
+        secure,
         sessions: Default::default(),
         streams: Arc::new(Semaphore::new(16)),
     });

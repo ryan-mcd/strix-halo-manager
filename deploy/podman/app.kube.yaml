@@ -1,0 +1,64 @@
+# Host networking is required for this POC's loopback-only runtime and gateway.
+# Replace /var/home/YOU/strix-direct, UID/GID 1000, origin and ports using .env.
+# Use a dedicated API directory; kube play relabels hostPath volumes.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: strix-direct
+  annotations:
+    io.podman.annotations.userns: keep-id
+    io.podman.annotations.keep-original-groups: "true"
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    seLinuxOptions: {type: spc_t}
+  containers:
+    - name: console
+      image: ghcr.io/ryan-mcd/strix-halo-manager:test
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      env:
+        - {name: STRIX_BACKEND, value: podman-experimental}
+        - {name: STRIX_PODMAN_CONFIG, value: /var/home/YOU/strix-direct/backend.json}
+        - {name: STRIX_CATALOG_FILE, value: /var/home/YOU/strix-direct/catalog.json}
+        - {name: STRIX_STATE, value: /var/home/YOU/strix-direct/state}
+        - {name: STRIX_OPERATOR_FILE, value: /var/home/YOU/strix-direct/secrets/operator}
+        - {name: STRIX_VIEWER_FILE, value: /var/home/YOU/strix-direct/secrets/viewer}
+        - {name: STRIX_LISTEN, value: '127.0.0.1:8090'}
+        - {name: STRIX_ORIGIN, value: 'http://YOUR-HOST:8080'}
+        - {name: STRIX_ALLOW_HTTP, value: '1'}
+      resources:
+        limits:
+          'podman.io/device=/dev/kfd': 1
+          'podman.io/device=/dev/dri/renderD128': 1
+      volumeMounts:
+        - {name: app, mountPath: /var/home/YOU/strix-direct}
+    - name: gateway
+      image: ghcr.io/ryan-mcd/strix-halo-manager:test
+      command: [/strix-gateway]
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      env:
+        - {name: STRIX_GATEWAY_LISTEN, value: '127.0.0.1:18081'}
+        - {name: STRIX_GATEWAY_CONTROL, value: '127.0.0.1:19091'}
+        - {name: STRIX_GATEWAY_TARGET, value: '127.0.0.1:18080'}
+        - {name: STRIX_GATEWAY_TOKEN_FILE, value: /secrets/gateway}
+        - {name: STRIX_GATEWAY_SERVING_CREDENTIAL, value: /secrets/provider}
+      volumeMounts:
+        - {name: gateway-key, mountPath: /secrets/gateway, readOnly: true}
+        - {name: provider-key, mountPath: /secrets/provider, readOnly: true}
+  volumes:
+    - name: app
+      hostPath: {path: /var/home/YOU/strix-direct, type: Directory}
+    - name: gateway-key
+      hostPath: {path: /var/home/YOU/strix-direct/secrets/gateway, type: File}
+    - name: provider-key
+      hostPath: {path: /var/home/YOU/strix-direct/secrets/provider, type: File}

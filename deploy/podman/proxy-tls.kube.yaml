@@ -1,0 +1,37 @@
+# Host networking connects this separate proxy to the loopback-only console.
+# Replace /var/home/YOU/strix-direct and UID/GID 1000 using .env.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: strix-proxy
+  annotations:
+    io.podman.annotations.userns: keep-id
+    io.podman.annotations.keep-original-groups: "true"
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    seLinuxOptions: {type: spc_t}
+  containers:
+    - name: nginx
+      image: docker.io/nginxinc/nginx-unprivileged@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+      command: [nginx]
+      args: [-c, /etc/nginx/strix-nginx.conf, -g, 'daemon off;']
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        - {name: config, mountPath: /etc/nginx/strix-nginx.conf, readOnly: true}
+        - {name: tmp, mountPath: /tmp}
+        - {name: tls, mountPath: /tls, readOnly: true}
+  volumes:
+    - name: config
+      hostPath: {path: /var/home/YOU/strix-direct/nginx-tls.conf, type: File}
+    - name: tmp
+      hostPath: {path: /var/home/YOU/strix-direct/nginx-tmp, type: Directory}
+    - name: tls
+      hostPath: {path: /var/home/YOU/strix-direct/tls, type: Directory}
