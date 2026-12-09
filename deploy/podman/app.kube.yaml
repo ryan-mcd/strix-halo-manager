@@ -1,6 +1,6 @@
-# Host networking keeps the provider, gateway control, and controller on loopback.
+# Host networking keeps the provider and private role listeners on loopback.
 # Replace /var/home/YOU/strix-direct, UID/GID 1000, origin and ports using .env.
-# Use a dedicated API directory. Setup labels the console and gateway file mounts for SELinux.
+# Use a dedicated API directory. Setup labels shared host mounts for SELinux.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -44,10 +44,8 @@ spec:
         readOnlyRootFilesystem: true
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
-        seLinuxOptions: {type: spc_t}
       env:
         - {name: STRIX_BACKEND, value: podman-experimental}
-        - {name: STRIX_PODMAN_CONFIG, value: /etc/strix/backend.json}
         - {name: STRIX_CATALOG_FILE, value: /etc/strix/catalog.json}
         - {name: STRIX_STATE, value: /state}
         - {name: STRIX_CONTROLLER_LISTEN, value: '127.0.0.1:8091'}
@@ -55,24 +53,50 @@ spec:
         - {name: STRIX_CONTROLLER_TLS_CERT, value: /etc/strix/controller.pem}
         - {name: STRIX_CONTROLLER_TLS_KEY, value: /secrets/controller-tls-key.pem}
         - {name: STRIX_HEALTHCHECK_MODE, value: controller}
+        - {name: STRIX_DRIVER_URL, value: 'https://127.0.0.1:8092'}
+        - {name: STRIX_DRIVER_INSTALLATION, value: YOUR-INSTALLATION}
+        - {name: STRIX_DRIVER_CA_FILE, value: /etc/strix/driver-ca.pem}
+        - {name: STRIX_DRIVER_TOKEN_FILE, value: /secrets/driver}
+        - {name: STRIX_DRIVER_HUB_DISCOVERY, value: '1'}
+        - {name: STRIX_GATEWAY_CONTROL, value: '127.0.0.1:19091'}
+        - {name: STRIX_GATEWAY_TOKEN_FILE, value: /secrets/gateway}
+      volumeMounts:
+        - {name: catalog, mountPath: /etc/strix/catalog.json, readOnly: true}
+        - {name: state, mountPath: /state}
+        - {name: gateway-key, mountPath: /secrets/gateway, readOnly: true}
+        - {name: controller-key, mountPath: /secrets/controller, readOnly: true}
+        - {name: controller-cert, mountPath: /etc/strix/controller.pem, readOnly: true}
+        - {name: controller-tls-key, mountPath: /secrets/controller-tls-key.pem, readOnly: true}
+        - {name: driver-key, mountPath: /secrets/driver, readOnly: true}
+        - {name: driver-ca, mountPath: /etc/strix/driver-ca.pem, readOnly: true}
+    - name: driver
+      image: localhost/strix-podman-driver:test
+      args:
+        - '-listen=127.0.0.1:8092'
+        - '-config=/etc/strix/backend.json'
+        - '-tls-cert=/etc/strix/driver.pem'
+        - '-tls-key=/secrets/driver-tls-key.pem'
+        - '-token-file=/secrets/driver'
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+        seLinuxOptions: {type: spc_t}
       resources:
         limits:
           'podman.io/device=/dev/kfd': 1
           'podman.io/device=/dev/dri/renderD128': 1
       volumeMounts:
         - {name: backend, mountPath: /etc/strix/backend.json, readOnly: true}
-        - {name: catalog, mountPath: /etc/strix/catalog.json, readOnly: true}
-        - {name: state, mountPath: /state}
         - {name: api, mountPath: /var/home/YOU/strix-direct/api, readOnly: true}
         - {name: journal, mountPath: /var/home/YOU/strix-direct/journal}
         - {name: models, mountPath: /var/home/YOU/strix-direct/models}
         - {name: offline, mountPath: /var/home/YOU/strix-direct/offline, readOnly: true}
         - {name: hub-ca, mountPath: /var/home/YOU/strix-direct/hub-ca.pem, readOnly: true}
-        - {name: gateway-key, mountPath: /var/home/YOU/strix-direct/secrets/gateway, readOnly: true}
         - {name: provider-key, mountPath: /var/home/YOU/strix-direct/secrets/provider, readOnly: true}
-        - {name: controller-key, mountPath: /secrets/controller, readOnly: true}
-        - {name: controller-cert, mountPath: /etc/strix/controller.pem, readOnly: true}
-        - {name: controller-tls-key, mountPath: /secrets/controller-tls-key.pem, readOnly: true}
+        - {name: driver-key, mountPath: /secrets/driver, readOnly: true}
+        - {name: driver-cert, mountPath: /etc/strix/driver.pem, readOnly: true}
+        - {name: driver-tls-key, mountPath: /secrets/driver-tls-key.pem, readOnly: true}
     - name: gateway
       image: ghcr.io/ryan-mcd/strix-halo-manager:test
       command: [/strix-gateway]
@@ -102,6 +126,14 @@ spec:
       hostPath: {path: /var/home/YOU/strix-direct/controller-tls/server.pem, type: File}
     - name: controller-tls-key
       hostPath: {path: /var/home/YOU/strix-direct/controller-tls/server-key.pem, type: File}
+    - name: driver-key
+      hostPath: {path: /var/home/YOU/strix-direct/secrets/driver, type: File}
+    - name: driver-ca
+      hostPath: {path: /var/home/YOU/strix-direct/driver-tls/ca.pem, type: File}
+    - name: driver-cert
+      hostPath: {path: /var/home/YOU/strix-direct/driver-tls/server.pem, type: File}
+    - name: driver-tls-key
+      hostPath: {path: /var/home/YOU/strix-direct/driver-tls/server-key.pem, type: File}
     - name: backend
       hostPath: {path: /var/home/YOU/strix-direct/backend.json, type: File}
     - name: catalog

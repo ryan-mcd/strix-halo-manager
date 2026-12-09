@@ -20,8 +20,8 @@ webhooks:
         port: 443
       caBundle: REPLACE_BASE64_CA
     matchConditions:
-      - name: manager-identity
-        expression: 'request.userInfo.username == "system:serviceaccount:strix:strix-manager"'
+      - name: driver-identity
+        expression: 'request.userInfo.username == "system:serviceaccount:strix:strix-kubernetes-driver"'
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: strix

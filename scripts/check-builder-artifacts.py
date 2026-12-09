@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare builder executables with the scanned console OCI and shipped helper."""
+"""Verify required OCI executables and compare the console with its builder."""
 import hashlib
 import json
 from pathlib import Path
@@ -13,8 +13,7 @@ def sha256(stream):
     return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def image_hashes(path):
-    names = ('strix-manager', 'strix-gateway', 'strix-admission')
+def image_hashes(path, names=('strix-manager', 'strix-gateway', 'strix-admission')):
     with tarfile.open(path, 'r:*') as archive:
         manifest_name(archive)
         index = json.load(archive.extractfile('index.json'))
@@ -22,8 +21,8 @@ def image_hashes(path):
                         if item['mediaType'] == 'application/vnd.oci.image.manifest.v1+json']
         manifest = json.load(archive.extractfile('blobs/sha256/' + descriptor['digest'][7:]))
         config = json.load(archive.extractfile('blobs/sha256/' + manifest['config']['digest'][7:]))['config']
-        if config.get('Entrypoint') != ['/strix-manager'] or config.get('Cmd'):
-            raise ValueError('manager image must accept console and controller arguments at its entry point')
+        if config.get('Entrypoint') != [f'/{names[0]}'] or config.get('Cmd'):
+            raise ValueError(f'image must accept arguments at its /{names[0]} entry point')
         results = {name: None for name in names}
         for layer in manifest['layers']:
             replacements = {}
@@ -57,6 +56,14 @@ def file_hash(path):
 if len(sys.argv) == 3 and sys.argv[1] == '--image-only':
     image_hashes(sys.argv[2])
     print('PASS: image contains the manager, gateway and admission executables and accepts role arguments')
+elif len(sys.argv) == 4 and sys.argv[1] == '--driver-image':
+    _, _, driver, path = sys.argv
+    files = {
+        'podman-driver': ('strix-podman-driver', 'strix-manager'),
+        'kubernetes-driver': ('strix-kubernetes-driver', 'strix-kube-templates'),
+    }
+    image_hashes(path, files[driver])
+    print(f'PASS: {driver} image contains its driver and worker executables')
 else:
     console, builder_console, builder_gateway, builder_admission, helper, builder_helper = sys.argv[1:]
     hashes = image_hashes(console)

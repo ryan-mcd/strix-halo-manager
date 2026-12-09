@@ -38,6 +38,42 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry cargo fetch --locked && 
 FROM scratch AS helper
 COPY --from=builder /source/target/release/strix-host /strix-host
 
+FROM builder AS go-driver-builder
+RUN set -eu; \
+    wget -q https://go.dev/dl/go1.26.11.linux-amd64.tar.gz -O /tmp/go.tar.gz; \
+    printf '%s  %s\n' 9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec /tmp/go.tar.gz | sha256sum -c -; \
+    tar -C /usr/local -xzf /tmp/go.tar.gz; \
+    rm /tmp/go.tar.gz
+WORKDIR /driver
+COPY driver/go.mod driver/go.sum ./
+COPY driver/internal ./internal
+
+FROM go-driver-builder AS podman-driver-builder
+COPY driver/cmd/podman-driver ./cmd/podman-driver
+RUN --mount=type=cache,target=/root/go/pkg/mod \
+    CGO_ENABLED=0 GOTOOLCHAIN=local /usr/local/go/bin/go build -mod=readonly -trimpath -o /strix-podman-driver ./cmd/podman-driver
+
+FROM go-driver-builder AS kubernetes-driver-builder
+COPY driver/cmd/kubernetes-driver ./cmd/kubernetes-driver
+RUN --mount=type=cache,target=/root/go/pkg/mod \
+    CGO_ENABLED=0 GOTOOLCHAIN=local /usr/local/go/bin/go build -mod=readonly -trimpath -o /strix-kubernetes-driver ./cmd/kubernetes-driver
+
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6 AS podman-driver
+ARG SOURCE_REVISION=uncommitted
+LABEL org.opencontainers.image.title="Strix Podman driver" org.opencontainers.image.version="0.5.0" org.opencontainers.image.revision=$SOURCE_REVISION
+COPY --from=podman-driver-builder /strix-podman-driver /strix-podman-driver
+COPY --from=builder /source/target/release/strix-manager /strix-manager
+USER 65532:65532
+ENTRYPOINT ["/strix-podman-driver"]
+
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6 AS kubernetes-driver
+ARG SOURCE_REVISION=uncommitted
+LABEL org.opencontainers.image.title="Strix Kubernetes driver" org.opencontainers.image.version="0.5.0" org.opencontainers.image.revision=$SOURCE_REVISION
+COPY --from=kubernetes-driver-builder /strix-kubernetes-driver /strix-kubernetes-driver
+COPY --from=builder /source/target/release/strix-kube-templates /strix-kube-templates
+USER 65532:65532
+ENTRYPOINT ["/strix-kubernetes-driver"]
+
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6 AS console
 ARG SOURCE_REVISION=uncommitted
 LABEL org.opencontainers.image.title="Strix Manager" org.opencontainers.image.version="0.5.0" org.opencontainers.image.revision=$SOURCE_REVISION

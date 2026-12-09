@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Exercise the real demo HTTP API over loopback with an isolated state directory."""
-import base64
 import concurrent.futures
 import copy
 import http.cookiejar
@@ -62,6 +61,14 @@ def new_client(ca_file=None):
         context.load_verify_locations(cafile=ca_file)
         handlers.append(urllib.request.HTTPSHandler(context=context))
     return urllib.request.build_opener(*handlers)
+
+
+def write_tls_fixture_key(root, tls):
+    key = root / 'server-key.pem'
+    subprocess.run(['openssl', 'pkey', '-inform', 'DER', '-in', tls / 'server-key.der', '-out', key],
+                   check=True, timeout=10)
+    key.chmod(0o600)
+    return key
 
 
 def write_token(path):
@@ -323,11 +330,7 @@ def split_acceptance(binary, root, database):
     controller_url = f'https://{controller_address}'
     base = f'http://{console_address}'
     tls = ROOT / 'fixtures/kubernetes-tls'
-    key = root / 'server-key.pem'
-    key.write_bytes(b'-----BEGIN PRIVATE KEY-----\n'
-                    + base64.encodebytes((tls / 'server-key.der').read_bytes())
-                    + b'-----END PRIVATE KEY-----\n')
-    key.chmod(0o600)
+    key = write_tls_fixture_key(root, tls)
     credential = write_token(root / 'controller-token')
     controller_env = dict(os.environ, STRIX_STATE=str(state_dir),
                           STRIX_CONTROLLER_LISTEN=controller_address,

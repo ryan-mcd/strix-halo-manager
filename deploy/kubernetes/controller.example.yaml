@@ -1,0 +1,142 @@
+# Install a private controller certificate for strix-controller.strix.svc.
+# Use an administrator-provisioned SQLite claim with safe local locking.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: strix-controller
+  namespace: strix
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: strix-controller}
+  template:
+    metadata:
+      labels: {app: strix-controller}
+    spec:
+      serviceAccountName: strix-controller
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: controller
+          image: ghcr.io/REPLACE/strix-manager@sha256:REPLACE_WITH_64_HEX_DIGEST
+          args: [controller]
+          env:
+            - {name: STRIX_BACKEND, value: kubernetes-experimental}
+            - {name: STRIX_CATALOG_FILE, value: /catalog/catalog.json}
+            - {name: STRIX_STATE, value: /state}
+            - {name: STRIX_CONTROLLER_LISTEN, value: "0.0.0.0:8091"}
+            - {name: STRIX_CONTROLLER_TOKEN_FILE, value: /controller-auth/token}
+            - {name: STRIX_CONTROLLER_TLS_CERT, value: /controller-tls/tls.crt}
+            - {name: STRIX_CONTROLLER_TLS_KEY, value: /controller-tls/tls.key}
+            - {name: STRIX_DRIVER_URL, value: "https://strix-kubernetes-driver.strix.svc:8092"}
+            - {name: STRIX_DRIVER_INSTALLATION, value: node-1}
+            - {name: STRIX_DRIVER_CA_FILE, value: /driver-ca/ca.crt}
+            - {name: STRIX_DRIVER_TOKEN_FILE, value: /driver-auth/token}
+            - {name: STRIX_GATEWAY_CONTROL, value: "127.0.0.1:9091"}
+            - {name: STRIX_GATEWAY_TOKEN_FILE, value: /gateway-secret/token}
+          ports:
+            - {name: controller, containerPort: 8091, protocol: TCP}
+          readinessProbe:
+            exec: {command: ["/strix-manager", healthcheck, controller]}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - {name: state, mountPath: /state}
+            - {name: catalog, mountPath: /catalog, readOnly: true}
+            - {name: controller-auth, mountPath: /controller-auth, readOnly: true}
+            - {name: controller-tls, mountPath: /controller-tls, readOnly: true}
+            - {name: driver-ca, mountPath: /driver-ca, readOnly: true}
+            - {name: driver-auth, mountPath: /driver-auth, readOnly: true}
+            - {name: gateway-secret, mountPath: /gateway-secret, readOnly: true}
+        - name: gateway
+          image: ghcr.io/REPLACE/strix-manager@sha256:REPLACE_WITH_64_HEX_DIGEST
+          command: ["/strix-gateway"]
+          env:
+            - {name: STRIX_GATEWAY_LISTEN, value: "0.0.0.0:8081"}
+            - {name: STRIX_GATEWAY_CONTROL, value: "127.0.0.1:9091"}
+            - {name: STRIX_GATEWAY_TARGET, value: "10.0.0.20:8080"}
+            - {name: STRIX_GATEWAY_TRUST_CLUSTER_NETWORK, value: "1"}
+            - {name: STRIX_GATEWAY_TOKEN_FILE, value: /gateway-secret/token}
+            - {name: STRIX_GATEWAY_SERVING_CREDENTIAL, value: /provider-secret/api-key}
+          ports:
+            - {name: inference, containerPort: 8081, protocol: TCP}
+          readinessProbe:
+            tcpSocket: {port: inference}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          volumeMounts:
+            - {name: gateway-secret, mountPath: /gateway-secret, readOnly: true}
+            - {name: provider-secret, mountPath: /provider-secret, readOnly: true}
+      volumes:
+        - name: state
+          persistentVolumeClaim: {claimName: REPLACE_WITH_STATE_CLAIM}
+        - name: catalog
+          configMap: {name: strix-controller-catalog}
+        - name: controller-auth
+          secret: {secretName: strix-controller-auth, defaultMode: 288}
+        - name: controller-tls
+          secret: {secretName: strix-controller-tls, defaultMode: 288}
+        - name: driver-ca
+          configMap: {name: strix-driver-ca}
+        - name: driver-auth
+          secret: {secretName: strix-driver-auth, defaultMode: 288}
+        - name: gateway-secret
+          secret: {secretName: strix-gateway-credential, defaultMode: 288}
+        - name: provider-secret
+          secret: {secretName: runtime-key, defaultMode: 288}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: strix-controller
+  namespace: strix
+spec:
+  type: ClusterIP
+  selector: {app: strix-controller}
+  ports:
+    - {name: controller, port: 8091, targetPort: controller, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: strix-gateway
+  namespace: strix
+spec:
+  type: ClusterIP
+  selector: {app: strix-controller}
+  ports:
+    - {name: inference, port: 8081, targetPort: inference, protocol: TCP}
+---
+# Create or server-side apply this Service as an administrator. The driver
+# validates its template and pinned UID without client-side apply annotations.
+apiVersion: v1
+kind: Service
+metadata:
+  name: strix-node-1
+  namespace: strix
+  labels: {app.kubernetes.io/name: strix-inference, app.kubernetes.io/instance: node-1}
+spec:
+  type: ClusterIP
+  clusterIP: 10.0.0.20
+  selector: {app.kubernetes.io/name: strix-inference, app.kubernetes.io/instance: node-1}
+  ports:
+    - {name: inference, port: 8080, targetPort: inference, protocol: TCP}

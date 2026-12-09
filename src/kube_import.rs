@@ -86,14 +86,16 @@ pub fn import_job(
     };
     let labels = json!({"app.kubernetes.io/name":"strix-import", "app.kubernetes.io/instance":workload.installation});
     let name = format!("strix-{}-import", workload.installation);
-    Ok(
-        json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":name,"namespace":workload.namespace,"labels":labels},
+    // The storage administrator sets the worker's UID on the private store.
+    // fsGroup would make a writable local volume group-writable on mount.
+    let mut job = json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":name,"namespace":workload.namespace,"labels":labels},
         "spec":{"parallelism":1,"completions":1,"backoffLimit":0,"activeDeadlineSeconds":86400,
           "template":{"metadata":{"labels":labels},"spec":{"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"serviceAccountName":"strix-inference",
-            "securityContext":{"fsGroup":workload.run_as_gid,"seccompProfile":{"type":"RuntimeDefault"}},
-            "containers":[{"name":"import","image":config.image,"imagePullPolicy":"IfNotPresent","command":["/strix-manager"],"args":[command,plan.model.reference.id,plan.model.reference.revision],
-              "securityContext":{"runAsNonRoot":true,"runAsUser":workload.run_as_uid,"runAsGroup":workload.run_as_gid,"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}},"volumeMounts":mounts}],"volumes":volumes}}}}),
-    )
+            "securityContext":{"seccompProfile":{"type":"RuntimeDefault"}},
+            "containers":[{"name":"import","image":config.image,"imagePullPolicy":"IfNotPresent","command":["/strix-manager"],"args":[command,plan.model.reference.id,plan.model.reference.revision],"resources":{},
+              "securityContext":{"runAsNonRoot":true,"runAsUser":workload.run_as_uid,"runAsGroup":workload.run_as_gid,"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}},"volumeMounts":mounts}],"volumes":volumes}}}});
+    workload.apply_node_placement(&mut job["spec"]["template"]["spec"]);
+    Ok(job)
 }
 
 #[cfg(test)]
@@ -140,6 +142,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: 8080,
+            node_placement: None,
             service_cluster_ip: Some("10.0.0.20".parse().unwrap()),
         };
         let mut config = ImportJobConfig {
@@ -151,6 +154,7 @@ mod tests {
         let job = import_job(&policy, &plan, &workload, &config).unwrap();
         let pod = &job["spec"]["template"]["spec"];
         assert_eq!(pod["automountServiceAccountToken"], false);
+        assert!(pod["securityContext"].get("fsGroup").is_none());
         assert_eq!(
             pod["containers"][0]["args"],
             json!([
@@ -172,6 +176,7 @@ mod tests {
         config.offline_source_claim = None;
         let verify = import_job(&policy, &plan, &workload, &config).unwrap();
         let pod = &verify["spec"]["template"]["spec"];
+        assert!(pod["securityContext"].get("fsGroup").is_none());
         assert_eq!(pod["containers"][0]["args"][0], "verify-worker");
         assert_eq!(pod["volumes"][0]["persistentVolumeClaim"]["readOnly"], true);
         assert_eq!(pod["volumes"].as_array().unwrap().len(), 3);

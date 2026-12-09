@@ -1,3 +1,4 @@
+use crate::controller_driver::{DriverFixture, Platform, PlatformDriver};
 use nix::fcntl::{Flock, FlockArg};
 use std::{
     fs::File,
@@ -7,8 +8,6 @@ use std::{
 use strix_manager::{
     engine::{Catalog, Engine},
     host::{self, Client},
-    kubernetes_backend::{Config as KubernetesConfig, KubernetesBackend},
-    podman_backend::{Config as PodmanConfig, PodmanBackend},
     store::{self, Store},
 };
 use tokio::task::JoinHandle;
@@ -27,7 +26,10 @@ impl Drop for RunningController {
     }
 }
 
-pub(super) fn start(demo: bool) -> store::Result<RunningController> {
+pub(super) fn start(
+    demo: bool,
+    controller_credential: Option<&str>,
+) -> store::Result<RunningController> {
     let dir = optional_path("STRIX_STATE")
         .unwrap_or_else(|| PathBuf::from(if demo { "demo-data" } else { "/state" }));
     std::fs::create_dir_all(&dir)?;
@@ -45,7 +47,7 @@ pub(super) fn start(demo: bool) -> store::Result<RunningController> {
         || !demo
             && matches!(
                 backend.as_str(),
-                "podman-experimental" | "kubernetes-experimental"
+                "podman-experimental" | "kubernetes-experimental" | "driver-fixture"
             ))
     {
         return Err("invalid STRIX_BACKEND".into());
@@ -69,18 +71,31 @@ pub(super) fn start(demo: bool) -> store::Result<RunningController> {
     } else {
         return Err("STRIX_CATALOG_FILE missing".into());
     };
-    let store = Store::open(&dir.join("console.sqlite"), true)?;
-    let engine = if backend == "podman-experimental" {
-        let path = optional_path("STRIX_PODMAN_CONFIG").ok_or("STRIX_PODMAN_CONFIG missing")?;
-        let backend = PodmanBackend::new(podman_config(&path)?)?;
-        eprintln!("warning: experimental Podman backend is not hardware-qualified");
-        Engine::with_backend(store, Arc::new(backend), catalog)?
-    } else if backend == "kubernetes-experimental" {
-        let path =
-            optional_path("STRIX_KUBERNETES_CONFIG").ok_or("STRIX_KUBERNETES_CONFIG missing")?;
-        let backend = KubernetesBackend::new(kubernetes_config(&path)?)?;
-        eprintln!("warning: experimental Kubernetes backend is not cluster or hardware qualified");
-        Engine::with_backend(store, Arc::new(backend), catalog)?
+    let database = dir.join("console.sqlite");
+    let platform = match backend.as_str() {
+        "podman-experimental" => Some(Platform::Podman),
+        "kubernetes-experimental" => Some(Platform::Kubernetes),
+        _ => None,
+    };
+    let store = if platform.is_some() {
+        Store::open_for_platform_driver(&database)?
+    } else {
+        Store::open(&database, true)?
+    };
+    let engine = if let Some(platform) = platform {
+        let credential =
+            controller_credential.ok_or("platform driver requires a standalone controller")?;
+        let driver =
+            PlatformDriver::from_env(platform, credential, store.driver_operation_namespace()?)?;
+        Engine::with_backend(store, Arc::new(driver), catalog)?
+    } else if backend == "driver-fixture" {
+        let credential =
+            controller_credential.ok_or("driver fixture requires a standalone controller")?;
+        Engine::with_backend(
+            store,
+            Arc::new(DriverFixture::from_env(credential)?),
+            catalog,
+        )?
     } else {
         Engine::new(store, client, &dir, catalog)?
     };
@@ -108,108 +123,4 @@ fn catalog_file(path: &Path) -> Result<Catalog, Box<dyn std::error::Error + Send
         return Err("catalog exceeds size limit".into());
     }
     Ok(serde_json::from_slice(&bytes)?)
-}
-
-fn podman_config(path: &Path) -> Result<PodmanConfig, Box<dyn std::error::Error + Send + Sync>> {
-    use nix::{
-        fcntl::{OFlag, open},
-        sys::stat::Mode,
-    };
-    use std::{io::Read, os::unix::fs::MetadataExt};
-    if !path.is_absolute() || path.canonicalize()?.as_path() != path {
-        return Err("Podman config path must be absolute and canonical".into());
-    }
-    let uid = nix::unistd::geteuid().as_raw();
-    for parent in path.ancestors().skip(1) {
-        let metadata = std::fs::metadata(parent)?;
-        if !metadata.is_dir()
-            || (metadata.uid() != 0 && metadata.uid() != uid)
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err("Podman config parent is not trusted".into());
-        }
-    }
-    let file = std::fs::File::from(open(
-        path,
-        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-        Mode::empty(),
-    )?);
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || (metadata.uid() != 0 && metadata.uid() != uid)
-        || metadata.mode() & 0o022 != 0
-        || metadata.nlink() != 1
-        || metadata.len() > 1_048_576
-    {
-        return Err("Podman config is not trusted".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(1_048_577).read_to_end(&mut bytes)?;
-    if bytes.len() > 1_048_576 {
-        return Err("Podman config exceeds size limit".into());
-    }
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
-/// Kubernetes ConfigMap projections use a kubelet-managed symlink. Trust the
-/// containing directories and the opened file's owner and mode, not its name.
-fn kubernetes_config(
-    path: &Path,
-) -> Result<KubernetesConfig, Box<dyn std::error::Error + Send + Sync>> {
-    use std::{io::Read, os::unix::fs::MetadataExt};
-    if !path.is_absolute() {
-        return Err("Kubernetes config path must be absolute".into());
-    }
-    let uid = nix::unistd::geteuid().as_raw();
-    for parent in path.ancestors().skip(1) {
-        let metadata = std::fs::metadata(parent)?;
-        if !metadata.is_dir()
-            || (metadata.uid() != 0 && metadata.uid() != uid)
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err("Kubernetes config parent is not trusted".into());
-        }
-    }
-    let file = std::fs::File::open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || (metadata.uid() != 0 && metadata.uid() != uid)
-        || metadata.mode() & 0o022 != 0
-        || metadata.nlink() != 1
-        || metadata.len() > 1_048_576
-    {
-        return Err("Kubernetes config is not trusted".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(1_048_577).read_to_end(&mut bytes)?;
-    if bytes.len() > 1_048_576 {
-        return Err("Kubernetes config exceeds size limit".into());
-    }
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    #[test]
-    fn kubernetes_config_accepts_trusted_projection_and_rejects_writable_file() {
-        let root = std::env::current_dir().unwrap().join(format!(
-            ".strix-config-test-{}",
-            strix_manager::random().unwrap()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let data = root.join("data");
-        std::fs::create_dir(&data).unwrap();
-        let target = data.join("backend.json");
-        let value = serde_json::json!({"api_host":"127.0.0.1","api_port":443,"ca_path":"/ca","token_path":"/token","journal":"/journal","workload":{"namespace":"strix","installation":"node-1","storage":{"mode":"existing","claim":"models"},"gpu_resource":"amd.com/gpu","credential_secret":"runtime-key","run_as_uid":1000,"run_as_gid":1000,"service_port":8080,"service_cluster_ip":"10.0.0.20"},"import":{"image":"example.org/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","approval_config_map":"approval","offline_source_claim":null},"existing_claim_uid":"claim-1","service_uid":"service-1","gateway_control":"127.0.0.1:9091","gateway_credential":"/gateway","provider_credential":"/provider","plans":[]});
-        std::fs::write(&target, value.to_string()).unwrap();
-        let projected = root.join("backend.json");
-        symlink("data/backend.json", &projected).unwrap();
-        assert!(kubernetes_config(&projected).is_ok());
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(kubernetes_config(&projected).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }

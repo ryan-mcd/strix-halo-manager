@@ -27,7 +27,40 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: node --check web/app.js
-      - run: cargo build --locked --bin strix-manager && python3 scripts/smoke.py
+      - run: cargo build --locked --bin strix-manager --bin strix-kube-templates --bin strix-admission && python3 scripts/smoke.py
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: driver/go.sum
+      - name: Verify the generated Go driver bindings
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          tools="$RUNNER_TEMP/strix-driver-tools"
+          mkdir -p "$tools/bin"
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 \
+            https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-x86_64.zip \
+            --output "$tools/protoc.zip"
+          printf '%s  %s\n' 121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278 \
+            "$tools/protoc.zip" | sha256sum --check
+          unzip -j "$tools/protoc.zip" bin/protoc -d "$tools/bin"
+          GOBIN="$tools/bin" go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          GOBIN="$tools/bin" go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+          PATH="$tools/bin:$PATH" scripts/generate-driver-go.sh
+          git diff --exit-code -- driver/internal/driverv1
+      - name: Build and test the Go drivers
+        working-directory: driver
+        env:
+          GOTOOLCHAIN: local
+          STRIX_KUBE_TEMPLATE_BIN: ${{ github.workspace }}/target/debug/strix-kube-templates
+          STRIX_KUBE_ADMISSION_BIN: ${{ github.workspace }}/target/debug/strix-admission
+        run: |
+          go test -mod=readonly ./...
+          go build -mod=readonly -o ../target/strix-driver-fixture ./cmd/driver-fixture
+          go build -mod=readonly -o ../target/strix-podman-driver ./cmd/podman-driver
+          go build -mod=readonly -o ../target/strix-kubernetes-driver ./cmd/kubernetes-driver
+      - name: Exercise the Rust controller and Go driver together
+        run: python3 scripts/check-driver-contract.py target/debug/strix-manager target/strix-driver-fixture
       - name: Verify explicit root opt-in in an isolated container
         run: |
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -43,7 +76,8 @@ jobs:
         run: |
           bash -n scripts/check-podman-backend.sh scripts/check-podman-private-kube.sh \
             scripts/check-podman-private-network.sh scripts/check-podman-gpu.sh \
-            scripts/check-podman-gpu-console.sh scripts/check-podman-devices.sh
+            scripts/check-podman-gpu-console.sh scripts/check-podman-devices.sh \
+            scripts/check-go-podman-driver.sh
           python3 -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(path).read_text()) for path in sys.argv[1:]]' \
             scripts/check-podman-console-api.py scripts/check-podman-split.py \
             scripts/check-podman-halo.py scripts/podman_fixture.py
@@ -166,15 +200,11 @@ jobs:
         run: |
           docker buildx create --name strix-ci --driver docker-container \
             --driver-opt image=moby/buildkit@sha256:6eceb8971ce4fceb3daca562832642706238b7eea72941fcf9896c93c3c4a53e --use
-      - name: Build candidate and helper
+      - name: Build the manager, drivers and matching helper
+        run: bash scripts/build-ci-images.sh
+      - name: Export the builder for scanning
         run: |
-          mkdir -p out
           epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
-          docker buildx build --platform linux/amd64 --provenance=false --file Containerfile --target console \
-            --build-arg "SOURCE_REVISION=$GITHUB_SHA" --build-arg "SOURCE_DATE_EPOCH=$epoch" \
-            --output type=oci,rewrite-timestamp=true,dest=out/strix-manager.oci.tar .
-          docker buildx build --platform linux/amd64 --file Containerfile --target helper --build-arg "SOURCE_DATE_EPOCH=$epoch" \
-            --output type=local,dest=out/helper .
           sha256sum out/helper/strix-host > out/helper/sha256.txt
           docker buildx build --platform linux/amd64 --provenance=false --file Containerfile --target builder \
             --build-arg "SOURCE_DATE_EPOCH=$epoch" \
@@ -243,6 +273,7 @@ jobs:
         with: {name: 'sast-javascript-${{ github.sha }}', path: sast/javascript}
       - name: Verify the archive and scan reports
         run: |
+          (cd out && sha256sum --check SHA256SUMS)
           python3 scripts/oci_manifest.py out/strix-manager.oci.tar > verified-manifest.json
           cmp verified-manifest.json out/security/manifest.json
           python3 scripts/release_gate.py out/security sast

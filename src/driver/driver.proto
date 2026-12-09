@@ -1,0 +1,177 @@
+syntax = "proto3";
+
+package strix.driver.v1;
+
+option go_package = "github.com/ryan-mcd/strix-halo-manager/driver/internal/driverv1";
+
+// Each server acts on exactly one configured installation. It resolves
+// approved definitions locally and owns the platform transaction journal.
+service PlatformDriver {
+  rpc Observe(ObserveRequest) returns (Observation);
+  rpc IsProfileApproved(ProfileApprovalRequest) returns (ProfileApproval);
+  rpc ReadProfileMemory(ProfileApprovalRequest) returns (ProfileMemory);
+  rpc CheckProfile(ProfileRequest) returns (OperationResult);
+  // Launch the approved target in an idle installation. The controller
+  // decides when to drain and stop the previous workload.
+  rpc Activate(ProfileRequest) returns (OperationResult);
+  rpc Stop(StopRequest) returns (OperationResult);
+  rpc Import(ArtifactRequest) returns (OperationResult);
+  rpc Verify(ArtifactRequest) returns (OperationResult);
+  rpc CancelImport(CancelImportRequest) returns (OperationResult);
+  rpc SearchHub(HubSearchRequest) returns (HubRepository);
+  rpc ApproveHub(HubApprovalRequest) returns (HubApproval);
+}
+
+message ObserveRequest {
+  string installation_id = 1;
+}
+
+message RevisionRef {
+  string id = 1;
+  string revision = 2;
+}
+
+message ProfileRef {
+  string id = 1;
+  // Lowercase SHA-256 of the RFC 8785 canonical JSON for the existing
+  // ApprovedPlan object, including its profile, model and runtime fields.
+  string plan_sha256 = 2;
+}
+
+message ProfileApprovalRequest {
+  string installation_id = 1;
+  ProfileRef profile = 2;
+}
+
+message ProfileApproval {
+  bool approved = 1;
+}
+
+message ProfileMemory {
+  ProfileRef profile = 1;
+  optional uint64 host_capacity_bytes = 2;
+  optional uint64 host_available_bytes = 3;
+  uint64 runtime_overhead_bytes = 4;
+  uint64 host_reserve_bytes = 5;
+}
+
+message Operation {
+  string installation_id = 1;
+  // The controller derives this from the durable job and step. It reuses the
+  // ID on retry. Reusing it for a different operation or target is a conflict.
+  string id = 2;
+  // Each attempt also carries a gRPC deadline. Extending the time budget on a
+  // later attempt does not change the identity of the operation.
+  int64 deadline_unix_millis = 3;
+}
+
+message ProfileRequest {
+  Operation operation = 1;
+  ProfileRef profile = 2;
+}
+
+message WorkloadIdentity {
+  // Opaque platform ID (Podman container ID or Kubernetes object UID).
+  string id = 1;
+  ProfileRef profile = 2;
+  string activation_operation_id = 3;
+}
+
+message StopRequest {
+  Operation operation = 1;
+  // Stop only when the driver can prove this is still the owned workload.
+  WorkloadIdentity expected_workload = 2;
+}
+
+message ArtifactRequest {
+  Operation operation = 1;
+  RevisionRef model = 2;
+  string model_sha256 = 3;
+}
+
+message CancelImportRequest {
+  Operation operation = 1;
+  string import_operation_id = 2;
+  RevisionRef model = 3;
+  string model_sha256 = 4;
+}
+
+message HubSearchRequest {
+  string installation_id = 1;
+  string repository = 2;
+}
+
+message HubApprovalRequest {
+  string installation_id = 1;
+  string repository = 2;
+  string commit = 3;
+  string path = 4;
+}
+
+message HubShard {
+  string path = 1;
+  uint64 bytes = 2;
+  string digest = 3;
+}
+
+message HubFile {
+  string path = 1;
+  uint64 bytes = 2;
+  string digest = 3;
+  repeated HubShard shards = 4;
+}
+
+message HubRepository {
+  string repo = 1;
+  string commit = 2;
+  repeated HubFile files = 3;
+}
+
+message HubApproval {
+  // ApprovedPlan JSON from the driver's approval policy. Requests contain
+  // only the repository, immutable commit and selected file path.
+  bytes approved_plan_json = 1;
+}
+
+enum InstallationState {
+  INSTALLATION_STATE_UNSPECIFIED = 0;
+  INSTALLATION_STATE_INACTIVE = 1;
+  INSTALLATION_STATE_STARTING = 2;
+  INSTALLATION_STATE_READY = 3;
+  INSTALLATION_STATE_STOPPING = 4;
+  INSTALLATION_STATE_FAILED = 5;
+  INSTALLATION_STATE_OWNERSHIP_UNCERTAIN = 6;
+  INSTALLATION_STATE_UNAVAILABLE = 7;
+}
+
+message Observation {
+  string installation_id = 1;
+  InstallationState state = 2;
+  // Present for an identified owned workload, and required when state is
+  // READY. Omit when ownership has not been established.
+  WorkloadIdentity workload = 3;
+  optional uint64 host_capacity_bytes = 4;
+  optional uint64 host_available_bytes = 5;
+  // Stable machine-readable reason code when status is uncertain or failed.
+  string reason_code = 6;
+  optional uint64 active_requests = 7;
+  optional uint64 queued_requests = 8;
+  optional uint64 prompt_tokens = 9;
+  optional uint64 decoded_tokens = 10;
+}
+
+enum OperationOutcome {
+  OPERATION_OUTCOME_UNSPECIFIED = 0;
+  OPERATION_OUTCOME_SUCCEEDED = 1;
+  OPERATION_OUTCOME_REJECTED = 2;
+  OPERATION_OUTCOME_UNCERTAIN = 3;
+  OPERATION_OUTCOME_CANCELLED = 4;
+  OPERATION_OUTCOME_IN_PROGRESS = 5;
+}
+
+message OperationResult {
+  string operation_id = 1;
+  OperationOutcome outcome = 2;
+  string reason_code = 3;
+  Observation observed = 4;
+}

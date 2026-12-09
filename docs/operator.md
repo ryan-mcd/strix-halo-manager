@@ -2,6 +2,13 @@
 
 This guide describes the legacy uCore broker and SSH integration. For a standalone container that manages inference through a Podman API, see the [direct Podman instructions](orchestration.md#standalone-target); for an existing Kubernetes cluster, see the [experimental Kubernetes instructions](orchestration.md#kubernetes-target). The kube-play example below is still a legacy broker deployment.
 
+
+## Kubernetes qualification
+
+The Kubernetes split uses a dedicated Go driver with the namespace workload token. The console uses the private Rust controller, and Bifrost routes inference through the gateway Service. On a Halo node, verify the AMD plugin advertises the approved GPU resource and use the same placement label for the import, verification and inference settings. Prepare the model volume for the configured non-root UID with group and world write disabled. For node-local storage, use a storage class with `WaitForFirstConsumer` and match the volume topology to the approved node. [Split deployment setup](platform-drivers.md#kubernetes-deployment-and-acceptance)
+
+The physical check imported both approved GGUFs into a fresh claim, completed a SmolLM2 Bifrost stream across console Pod replacement, switched to Qwen2.5 3B, and stopped. The evidence records the reproduction commands, OCI manifests, node, storage class and GPU counters. [Physical Halo qualification](evidence/kubernetes-halo-2026-12-09.md)
+
 ## Host integration
 
 The patches were prepared for host main `dc295c8900caebf251dd46e5ec94fe1e29438b2a`, with Bifrost 2.6.0. Apply the patches in numeric order in a clean checkout of that revision. Build the uCore image normally. The host’s image build already copies the patched files. If the host already carries the Bifrost lifecycle repair, reconcile the unit hunk with that checkout before building. [Console bridge](../host/0001-strix-manager-bridge.patch) · [ROCm adapters](../host/0002-strix-runtime-adapters.patch) · [Import supervisor](../host/0003-strix-import-cancellation.patch) · [GGUF sidecars and telemetry](../host/0004-strix-gguf-sidecars-telemetry.patch) · [Request outcomes](../host/0005-strix-request-outcomes.patch) · [Local vLLM images](../host/0006-strix-local-vllm-image.patch) · [Backend port reuse](../host/0007-strix-backend-port-reuse.patch) · [ROCm SELinux domain](../host/0008-strix-rocm-device-policy.patch) · [Download retry wording](../host/0009-strix-download-retry-message.patch)

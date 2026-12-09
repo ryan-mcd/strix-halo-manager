@@ -4,7 +4,7 @@ use crate::{
     artifacts::ImportStage,
     domain::{Model, Source},
     engine::BackendFuture,
-    orchestration::ApprovalPolicy,
+    orchestration::{ApprovalPolicy, ApprovedPlan},
 };
 use axum::body::Body;
 use hyper::{Request, StatusCode, Uri};
@@ -46,6 +46,57 @@ pub struct GgufShard {
     pub path: String,
     pub bytes: u64,
     pub digest: String,
+}
+
+pub(crate) fn operator_plan(
+    model: Model,
+    runtime: &crate::domain::Runtime,
+) -> Result<ApprovedPlan, &'static str> {
+    use crate::domain::{Adapter, FileRole, Format, Profile};
+    use sha2::{Digest, Sha256};
+    if !model.valid()
+        || model.format != Format::Gguf
+        || !matches!(model.source, Source::HuggingFace { .. })
+        || model
+            .files
+            .iter()
+            .any(|file| file.role != FileRole::Weights)
+        || !crate::hub::complete_gguf_paths(
+            &model
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+        )
+        || !matches!(&model.source, Source::HuggingFace { first, .. } if first == &model.files[0].path)
+        || !matches!(
+            runtime.adapter,
+            Adapter::AiBoxGgufV1 | Adapter::LlamaCppLocalV1
+        )
+    {
+        return Err("invalid_hub_model");
+    }
+    let mut digest = Sha256::new();
+    digest.update(model.reference.key().as_bytes());
+    let id = format!("hf-{}", &hex::encode(digest.finalize())[..24]);
+    let profile = Profile {
+        schema: 1,
+        id: id.clone(),
+        alias: id,
+        model: model.reference.clone(),
+        runtime: runtime.reference.clone(),
+        settings: runtime
+            .parameters
+            .iter()
+            .map(|(key, value)| (key.clone(), value.default))
+            .collect(),
+    };
+    crate::domain::preview(&model, runtime, &profile, true)?;
+    Ok(ApprovedPlan {
+        model,
+        runtime: runtime.clone(),
+        profile,
+    })
 }
 
 /// Parse llama.cpp's standard fixed-width shard suffix and retain the full prefix.
@@ -169,6 +220,73 @@ impl HubClient {
         .map_err(|_| "hub_metadata_failed")?
         .map_err(|_| "hub_metadata_failed")?;
         parse_gguf_repository(repo, revision, &bytes)
+    }
+
+    /// Resolve an operator-selected complete GGUF against the immutable Hub commit.
+    pub async fn approve_gguf(
+        &self,
+        repo: String,
+        commit: String,
+        path: String,
+        runtime: &crate::domain::Runtime,
+    ) -> Result<ApprovedPlan, &'static str> {
+        use crate::domain::{ArtifactFile, FileRole, Format, Revision};
+        use sha2::{Digest, Sha256};
+        let repository = self.gguf_repository(&repo, Some(&commit)).await?;
+        let file = repository
+            .files
+            .into_iter()
+            .find(|file| file.path == path)
+            .ok_or("hub_file_unavailable")?;
+        let mut digest = Sha256::new();
+        digest.update(repo.as_bytes());
+        digest.update(b"\0");
+        digest.update(path.as_bytes());
+        let id = format!("hub-{}", &hex::encode(digest.finalize())[..24]);
+        let name = path.rsplit('/').next().unwrap_or("GGUF");
+        let name: String = name.chars().take(128).collect();
+        let revision = if file.shards.len() == 1 {
+            file.digest.clone()
+        } else {
+            let mut hash = Sha256::new();
+            for shard in &file.shards {
+                hash.update(shard.path.as_bytes());
+                hash.update(b"\0");
+                hash.update(shard.digest.as_bytes());
+                hash.update(b"\0");
+                hash.update(shard.bytes.to_be_bytes());
+            }
+            hex::encode(hash.finalize())
+        };
+        let model = Model {
+            schema: 1,
+            reference: Revision { id, revision },
+            name,
+            architecture: "GGUF".into(),
+            format: Format::Gguf,
+            quantization: "GGUF".into(),
+            tokenizer: "gguf".into(),
+            source: Source::HuggingFace {
+                repo,
+                commit,
+                first: path.clone(),
+            },
+            files: file
+                .shards
+                .into_iter()
+                .map(|shard| ArtifactFile {
+                    path: shard.path,
+                    digest: shard.digest,
+                    bytes: shard.bytes,
+                    role: FileRole::Weights,
+                })
+                .collect(),
+            // Conservative planning allowance; this is not model metadata
+            // and cannot guarantee that inference fits in memory.
+            estimated_kv_bytes_per_token: Some(4_194_304),
+            compatibility: Vec::new(),
+        };
+        operator_plan(model, runtime)
     }
 
     fn allowed(&self, uri: &Uri) -> bool {

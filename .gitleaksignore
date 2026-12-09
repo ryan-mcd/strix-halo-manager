@@ -1,3 +1,6 @@
 # Historical, fixed credentials used only by local test fixtures. Current
 # fixtures generate fresh values. Do not add broad file or commit exclusions.
 4db40fed3e9c918672f512e3357702a9676ff805:scripts/check-host-patch.py:generic-api-key:19
+# The loopback TLS smoke test in this commit assembles PEM delimiters for the
+# public fixtures/kubernetes-tls/server-key.der file. The source is only a fixture.
+bb9af0d989e4fa0528fdfa43edc9b3d5210bff3a:scripts/smoke.py:private-key:327

@@ -1,19 +1,20 @@
-# Direct Podman proof of concept
+# Rootless Podman proof of concept
 
-This starts the Strix Manager console, controller and inference gateway with rootless Podman. The console sends authenticated requests to the controller over private loopback TLS. The controller owns lifecycle jobs and uses the Podman API to manage the inference container. The separate gateway handles inference and drains in-flight requests before the controller switches or stops a model.
+This starts the Strix Manager console, controller, Go Podman driver and inference gateway. The console and controller use authenticated loopback TLS, as do the controller and driver. The controller owns lifecycle jobs and gateway drain ordering. The driver alone uses the rootless Podman API to manage the inference container.
 
-You need rootless Podman, OpenSSL, this repository, and access to `/dev/kfd` and `/dev/dri/renderD128`. The three app containers listen on host loopback. Choose an unused nginx port and make sure ports 8090, 8091, 18080, 18081 and 19091 are free. Stop another GPU inference workload before activating a model if memory is insufficient.
+You need rootless Podman, OpenSSL, this repository, and access to `/dev/kfd` and `/dev/dri/renderD128`. The four app containers use host loopback. Choose an unused nginx port and make sure ports 8090, 8091, 8092, 18080, 18081 and 19091 are free.
 
 ## One-time setup
 
-This example uses HTTP on port 8080. Replace `YOUR-CONSOLE-HOST` with the address clients will use. The script creates a private directory with backend configuration, credentials, a controller certificate and CA for `127.0.0.1`, and a `.env` containing your paths and settings. Copy the manifest templates in the next command. The controller certificate and its CA are valid for a year. Generate and replace the TLS files together before they expire, then recreate the app pod to pick up the file mounts.
+This example uses HTTP on port 8080. Replace `YOUR-CONSOLE-HOST` with the address clients will use. The script creates a private directory with backend configuration, separate controller and driver TLS and bearer credentials, and a `.env` containing the local paths and settings. The certificates are valid for a year. Replace each role’s TLS files together and recreate the app pod when rotating them.
 
 ```sh
 python3 scripts/prepare-podman-smollm.py \
   --root "$(realpath -e "$HOME")/strix-direct" \
   --socket "$(realpath -e "$HOME")/strix-direct/api/podman.sock" \
   --origin http://YOUR-CONSOLE-HOST:8080 \
-  --controller-port 8091 --provider-port 18080 --gateway-control-port 19091
+  --controller-port 8091 --driver-port 8092 --provider-port 18080 --gateway-control-port 19091 \
+  --image localhost/strix-manager:test --driver-image localhost/strix-podman-driver:test
 
 set -a; . "$HOME/strix-direct/.env"; set +a
 cp deploy/podman/*.kube.yaml deploy/podman/nginx-*.conf "$STRIX_ROOT/"
@@ -21,17 +22,19 @@ cp deploy/podman/*.kube.yaml deploy/podman/nginx-*.conf "$STRIX_ROOT/"
 
 The checked-in [example environment](../deploy/podman/.env.example) describes the values. Podman does not expand this `.env` inside kube-play YAML: **edit the copied files** using the values in `"$STRIX_ROOT/.env"` before starting:
 
-1. In `app.kube.yaml` and the chosen proxy manifest, replace every `/var/home/YOU/strix-direct` with `STRIX_ROOT` and `runAsUser`/`runAsGroup` with `STRIX_UID`/`STRIX_GID`. For the controller's host-path mounts that use `STRIX_ROOT` inside the container, keep the same absolute path as on the host so Podman resolves the same files.
-2. In `app.kube.yaml`, set all three app image references to `STRIX_IMAGE`, and set `STRIX_ORIGIN` and `STRIX_ALLOW_HTTP` from `.env`. Use `STRIX_CONTROLLER_PORT` in the controller listener and the console's controller URL. Set the gateway control and target ports to `STRIX_GATEWAY_CONTROL_PORT` and `STRIX_PROVIDER_PORT`. Set the render device in both `backend.json` and the app manifest if it differs from `/dev/dri/renderD128`.
+1. In `app.kube.yaml` and the chosen proxy manifest, replace every `/var/home/YOU/strix-direct` with `STRIX_ROOT` and `runAsUser`/`runAsGroup` with `STRIX_UID`/`STRIX_GID`. Keep the driver's absolute host-path mounts identical inside and outside the container so Libpod resolves the same files.
+2. In `app.kube.yaml`, use `STRIX_IMAGE` for the console, controller and gateway and `STRIX_DRIVER_IMAGE` for the driver, and set `STRIX_ORIGIN` and `STRIX_ALLOW_HTTP` from `.env`. Use `STRIX_CONTROLLER_PORT` in the controller listener and console URL. Set the driver listener and the controller’s driver URL to `STRIX_DRIVER_PORT`, and replace `YOUR-INSTALLATION` with `STRIX_DRIVER_INSTALLATION`. Keep `STRIX_DRIVER_HUB_DISCOVERY` consistent with `operator_hub_gguf` in `backend.json`. Set the gateway control and target ports to `STRIX_GATEWAY_CONTROL_PORT` and `STRIX_PROVIDER_PORT`. Set the render device in both `backend.json` and the app manifest if it differs from `/dev/dri/renderD128`.
 3. In `nginx-http.conf`, change `listen 8443;` to the `STRIX_PROXY_PORT` value. The external origin and this port may differ if an upstream proxy is used.
 
 HTTP sends credentials and session cookies unencrypted; use it only on a trusted network. If another proxy or Tailscale terminates HTTPS, set `--origin` to the external `https://` address and use `--proxy-port` for nginx's HTTP port. Set `STRIX_ALLOW_HTTP` to `0` in the app manifest and restrict nginx access to the trusted proxy.
 
 For TLS at nginx, pass `--tls-cert /absolute/path/fullchain.pem --tls-key /absolute/path/privkey.pem` during setup and use an HTTPS origin. Edit `proxy-tls.kube.yaml` instead of `proxy-http.kube.yaml`, and set the listener in `nginx-tls.conf` to `STRIX_PROXY_PORT`. The setup copies the certificate and key into the private `tls` directory. Start only one of the proxy manifests.
 
-Review `"$STRIX_ROOT/backend.json"`, especially `selinux_shared_relabel`. The app manifest defaults to the GHCR test image. If the package is private, run `podman login ghcr.io`. Pull the configured inference image before activation:
+Review `"$STRIX_ROOT/backend.json"`, especially `selinux_shared_relabel`. Build both app images from the same checkout and pull the configured inference image before activation:
 
 ```sh
+podman build --target console -t localhost/strix-manager:test .
+podman build --target podman-driver -t localhost/strix-podman-driver:test .
 podman pull docker.io/kyuz0/amd-strix-halo-toolboxes@sha256:c76750126c1adde03f0e6b1b3bce9497d4619bf6f5884a7b58d86724610cfe20
 ```
 
@@ -70,31 +73,43 @@ curl -fsS http://127.0.0.1:18081/v1/models \
 
 The response should include the active profile's alias. A host client can use the OpenAI-compatible base URL `http://127.0.0.1:18081/v1` and the provider credential in `~/strix-direct/secrets/provider`. If connecting Bifrost, route its backend to the gateway on port 18081 and configure its backend credential to match. This puts Bifrost streams under the controller's drain and switch sequence. Gateway control remains on `127.0.0.1:19091` and uses the separate gateway credential.
 
-If the page does not load, check `podman logs strix-direct-console`, `podman logs strix-direct-controller`, and `podman logs strix-proxy-nginx`. Run `podman exec strix-direct-console /strix-manager healthcheck` and `podman exec strix-direct-controller /strix-manager healthcheck controller` to check the app listeners. For inference errors, also check `podman logs strix-direct-gateway`. If the app checks pass, check nginx and make sure `STRIX_ORIGIN` exactly matches the browser's origin.
+If the page does not load, check `podman logs strix-direct-console`, `podman logs strix-direct-controller`, and `podman logs strix-proxy-nginx`. Run `podman exec strix-direct-console /strix-manager healthcheck` and `podman exec strix-direct-controller /strix-manager healthcheck controller` to check the app listeners. For inference errors, check `podman logs strix-direct-gateway` and `podman logs strix-direct-driver`. A driver outage appears as `driver_unavailable` in the job log and suspends new inference requests. If the app checks pass, check nginx and make sure `STRIX_ORIGIN` exactly matches the browser's origin.
 
-The console port is plain HTTP behind nginx. Keep the console, controller, gateway and runtime on loopback. The console mounts only its web login credentials and the controller token and public CA. The controller mounts approved configuration read-only, owns the writable state, models and journal, and receives the Podman socket and GPU devices. The gateway receives the provider and gateway credentials. On SELinux hosts the setup labels the individual file mounts shared with the console and gateway. The controller uses `spc_t` to reach the Podman socket, which grants the authority of its owner. Use the dedicated rootless socket. For configuration and network details, see [orchestration](orchestration.md#standalone-target).
+The console receives the browser login credentials and the controller’s token and CA. The controller receives SQLite state, the catalog, its own TLS material, the driver token and CA, and the gateway-control token. The driver alone mounts the read-only approvals, writable model and journal directories, source files, provider credential, Podman socket and GPU devices. The gateway receives its control token and the provider credential. SELinux setup labels the controller’s state directory and the shared files. The driver uses `spc_t` to reach the dedicated rootless socket.
 
-The Podman dashboard reads available memory and 10-second memory pressure from the controller container's `/proc` view. These figures describe system memory and pressure. Unavailable readings remain blank.
+The dashboard reports available host memory from the driver, memory pressure from the controller, and verified provider metrics from the driver. See [the platform driver notes](platform-drivers.md) for the operation journal and approval boundary.
 
-## Move an existing installation to the split
+## Move an existing installation to the Go driver
 
-1. Submit **Stop** in the old console, wait for the job to succeed, and verify that the managed inference container has been removed. Take down the old app and proxy pods and stop any process still using the old state directory. Only one state writer may run during or after the move.
-2. Back up the stopped installation, including `state/`, `journal/`, `backend.json`, `catalog.json`, and the credentials. Keep the existing root and absolute paths so the controller can read the existing `state/console.sqlite`, verified models and ownership journal in place. Retain the installation ID and the provider key used by Bifrost. Keep the state and journal directories owner-only. If restoring to new storage, restore from the stopped backup and update absolute paths in the configuration and manifests before startup.
-3. The setup command refuses to overwrite an existing root. Run it with a fresh private scratch root and copy only its `controller-tls/` directory and `secrets/controller` file into the stopped installation, preserving modes. Update the new manifest copies using the existing root and port settings. The controller listener and console URL must use the same port. On SELinux hosts, apply the same labels as setup to the existing installation's console and gateway mounts. Repeat the labeling if you replace a credential or CA file.
+1. Submit **Stop** in the old console, wait for success, and verify removal of the owned inference container. Take down the old pods and stop all processes using the old state and journal. Resolve any pending direct Podman ownership or create intent before proceeding.
+2. Back up the stopped installation, including its state, journal, catalog, approvals, model store and credentials. Keep the installation ID and the provider key used by Bifrost. The new controller migrates the existing SQLite file and the Go driver reads the existing published model layout.
+3. Run setup in a fresh private scratch root. Copy its `driver-tls/` directory and `secrets/driver` to the stopped installation, preserving modes. If the old installation lacks controller TLS files, copy those as well. Update the new manifests with the existing paths and ports. On SELinux, apply the setup labels to the existing state and shared files.
 
    ```sh
+   chcon -R -t container_file_t -l s0 "$STRIX_ROOT/state"
    chcon -t container_file_t -l s0 \
-     "$STRIX_ROOT"/secrets/{operator,viewer,controller,gateway,provider} \
-     "$STRIX_ROOT/controller-tls/ca.pem"
+     "$STRIX_ROOT"/secrets/{operator,viewer,controller,gateway,provider,driver} \
+     "$STRIX_ROOT"/controller-tls/{ca.pem,server.pem,server-key.pem} \
+     "$STRIX_ROOT"/driver-tls/ca.pem "$STRIX_ROOT"/catalog.json
    ```
 
-4. Start the API and the split pods as above. Confirm the controller health check and sign in to verify that the saved library and profiles appear before reactivating inference. Only the controller mounts the database. To revert, stop the split pods and restore the pre-migration backup before starting the old deployment.
+4. Start the rootless API and app pods. Sign in and verify the existing library and profiles before reactivating inference. To revert, stop inference through the new controller, bring down its pods, and restore the pre-migration backup before starting the old deployment.
 
 ## Repeat the split acceptance check
 
-Run `python3 scripts/check-podman-split.py /absolute/path/to/manager.oci.tar` to test the checked-in manifests using a temporary rootless Podman service, synthetic model and provider, and the cached Rust builder and nginx images. Add `--bifrost` on a host with the ai-box Bifrost helper installed to stream through Bifrost. The check verifies real mounts, device nodes and socket access, imports and activates a model, restarts the console during a stream, checks drain and switch, then stops the provider. The synthetic runtime exercises the wiring without running GPU inference.
+Export the two locally built images and run the disposable test on the rootless Podman account.
 
-The physical Radeon 8060S check uses the approved SmolLM2 and Qwen GGUFs and a temporary Bifrost instance. The [Halo run record](evidence/podman-halo-split-2026-12-08.md) has the build, exact model pins and repeatable command.
+```sh
+podman save --format oci-archive -o /tmp/strix-manager.oci.tar localhost/strix-manager:test
+podman save --format oci-archive -o /tmp/strix-driver.oci.tar localhost/strix-podman-driver:test
+python3 scripts/check-podman-split.py /tmp/strix-manager.oci.tar /tmp/strix-driver.oci.tar
+```
+
+Add `--bifrost` on a host with the ai-box Bifrost helper installed. The fixture imports and activates a synthetic GGUF provider, streams across a console restart, drains before a switch, and restarts the controller after creation and before start. It checks the recovered workload identity, a missing driver, and removal through Stop. It also inspects the running socket, mounts and devices. The synthetic provider does not run GPU inference.
+
+## Earlier direct-backend runs
+
+The physical Radeon 8060S check used the approved SmolLM2 and Qwen GGUFs and a temporary Bifrost instance. The [Halo run record](evidence/podman-halo-split-2026-12-08.md) has the build, exact model pins and repeatable command.
 
 On 2026-12-07, a locally built image started the console and gateway with temporary configuration, accepted an operator login, imported and verified the pinned model, and saved the approved profile. Subsequent console checks confirmed that preview distinguishes a changed, unapproved profile and accepts and saves both generated profiles. These checks used a temporary API socket and did not start inference or exercise a TLS proxy. Podman warned that its OCI image build omitted the Containerfile health check; use `/healthz` to check the running console.
 

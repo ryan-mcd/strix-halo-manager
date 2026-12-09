@@ -2,6 +2,7 @@ use crate::{
     domain::{self, Action, Adapter, Model, Profile, Runtime},
     host::{Client, Command},
     now,
+    orchestration::ApprovedPlan,
     store::{self, Job, Store},
     telemetry::{self, Benchmark, BenchmarkReading, Sample},
 };
@@ -17,6 +18,7 @@ use tokio::sync::{Notify, watch};
 
 mod switch_recovery;
 pub use switch_recovery::{SwitchProfiles, SwitchRecovery, SwitchWorkload};
+pub const DRIVER_UNAVAILABLE: &str = "driver_unavailable";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +32,16 @@ struct Plan {
     profile: Profile,
     model: Model,
     runtime: Runtime,
+}
+
+impl Plan {
+    fn approval(&self) -> ApprovedPlan {
+        ApprovedPlan {
+            profile: self.profile.clone(),
+            model: self.model.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -77,21 +89,47 @@ pub trait Orchestrator: Send + Sync {
     ) -> Option<bool> {
         None
     }
+    fn preview_approval(&self, plan: ApprovedPlan) -> BackendFuture<'_, Option<bool>> {
+        Box::pin(async move { self.profile_approved(&plan.model, &plan.runtime, &plan.profile) })
+    }
     fn observe(&self) -> BackendFuture<'_, Sample>;
     fn import<'a>(
         &'a self,
         model: Model,
         cancelled: BackendFuture<'a, ()>,
     ) -> BackendFuture<'a, Result<(), &'static str>>;
+    fn import_for_job<'a>(
+        &'a self,
+        _job: i64,
+        model: Model,
+        cancelled: BackendFuture<'a, ()>,
+    ) -> BackendFuture<'a, Result<(), &'static str>> {
+        self.import(model, cancelled)
+    }
     fn call(
         &self,
         command: Command,
         timeout: Duration,
     ) -> BackendFuture<'_, Result<(), &'static str>>;
+    fn call_for_job(
+        &self,
+        _job: i64,
+        _step: &'static str,
+        command: Command,
+        timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        self.call(command, timeout)
+    }
     fn benchmark(
         &self,
         profile: String,
     ) -> BackendFuture<'_, Result<BenchmarkReading, &'static str>>;
+    fn benchmark_for_plan(
+        &self,
+        plan: ApprovedPlan,
+    ) -> BackendFuture<'_, Result<BenchmarkReading, &'static str>> {
+        self.benchmark(plan.profile.id)
+    }
 }
 
 struct HostBackend(Client);
@@ -379,13 +417,8 @@ impl Engine {
         }
     }
 
-    pub fn profile_approved(
-        &self,
-        model: &Model,
-        runtime: &Runtime,
-        profile: &Profile,
-    ) -> Option<bool> {
-        self.backend.profile_approved(model, runtime, profile)
+    pub async fn preview_approval(&self, plan: ApprovedPlan) -> Option<bool> {
+        self.backend.preview_approval(plan).await
     }
 
     fn plan(&self, id: &str) -> Result<Plan, &'static str> {
@@ -555,17 +588,27 @@ impl Engine {
                 }
             }
         };
-        self.backend.import(model, Box::pin(cancelled)).await
-    }
-
-    async fn call(&self, command: Command, seconds: u64) -> Result<(), &'static str> {
         self.backend
-            .call(command, Duration::from_secs(seconds))
+            .import_for_job(job, model, Box::pin(cancelled))
             .await
     }
 
-    async fn preflight(&self, plan: &Plan) -> Result<(), &'static str> {
+    async fn call(
+        &self,
+        job: i64,
+        step: &'static str,
+        command: Command,
+        seconds: u64,
+    ) -> Result<(), &'static str> {
+        self.backend
+            .call_for_job(job, step, command, Duration::from_secs(seconds))
+            .await
+    }
+
+    async fn preflight(&self, job: i64, plan: &Plan) -> Result<(), &'static str> {
         self.call(
+            job,
+            "preflight",
             Command::Preflight {
                 profile: plan.profile.clone(),
                 model: Box::new(plan.model.clone()),
@@ -579,6 +622,8 @@ impl Engine {
     async fn load(&self, job: i64, plan: &Plan) -> Result<(), &'static str> {
         self.phase(job, "loading")?;
         self.call(
+            job,
+            "load",
             Command::Load {
                 profile: plan.profile.clone(),
                 model: Box::new(plan.model.clone()),
@@ -630,7 +675,7 @@ impl Engine {
             None if before.backend_status == "inactive" => None,
             None => return Err("externally_managed_or_unhealthy"),
         };
-        self.preflight(&target).await?;
+        self.preflight(job, &target).await?;
         self.store()
             .and_then(|mut store| store.desire(Some(&target.profile.id)))
             .map_err(|_| "database_error")?;
@@ -638,6 +683,8 @@ impl Engine {
             self.phase(job, "draining")?;
             if let Err(code) = self
                 .call(
+                    job,
+                    "stop-previous",
                     Command::Unload {
                         profile: plan.profile.id.clone(),
                     },
@@ -676,6 +723,8 @@ impl Engine {
                     if observed.backend_status != "inactive" {
                         let _ = self
                             .call(
+                                job,
+                                "stop-failed-target",
                                 Command::Unload {
                                     profile: target.profile.id.clone(),
                                 },
@@ -732,7 +781,10 @@ impl Engine {
                     .and_then(|mut store| store.mark_imported(model))
                     .map_err(|_| "database_error")
             }
-            Action::Stage { profile } => self.preflight(&self.plan(profile)?).await,
+            Action::Stage { profile } => {
+                let _switch = self.switch.lock().await;
+                self.preflight(job.id, &self.plan(profile)?).await
+            }
             Action::Activate { profile } => self.activate(job.id, self.plan(profile)?).await,
             Action::Rollback => {
                 let deployment = self
@@ -749,13 +801,18 @@ impl Engine {
                     .await
             }
             Action::Stop => {
-                let sample = self.snapshot().await;
+                let _switch = self.switch.lock().await;
+                let sample = self.observe().await;
                 if !sample.observed {
+                    if sample.backend_status == DRIVER_UNAVAILABLE {
+                        return Err(DRIVER_UNAVAILABLE);
+                    }
                     return Err("host_unavailable");
                 }
                 if let Some(profile) = sample.active_profile {
                     self.phase(job.id, "draining")?;
-                    self.call(Command::Unload { profile }, 75).await?;
+                    self.call(job.id, "stop", Command::Unload { profile }, 75)
+                        .await?;
                 } else if sample.backend_status != "inactive" {
                     return Err("externally_managed_or_unhealthy");
                 }
@@ -767,11 +824,12 @@ impl Engine {
                     .map_err(|_| "database_error")
             }
             Action::Benchmark => {
-                let observed = self.snapshot().await;
+                let _switch = self.switch.lock().await;
+                let observed = self.observe().await;
                 let plan =
                     self.plan(&observed.active_profile.ok_or("serving_profile_required")?)?;
                 let simulated = self.demo();
-                let reading = self.backend.benchmark(plan.profile.id.clone()).await?;
+                let reading = self.backend.benchmark_for_plan(plan.approval()).await?;
                 let seconds = reading.elapsed_ms / 1000.0;
                 let energy = telemetry::integrate(
                     &reading.power_samples,

@@ -1,0 +1,284 @@
+package podman
+
+import (
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	installationLabel = "io.strix-manager.installation"
+	operationLabel    = "io.strix-manager.operation"
+	networkLabel      = "io.strix-manager.network-id"
+	providerKey       = "/run/secrets/ai-box-api-key"
+)
+
+// These reviewed launchers mirror the existing Rust direct Podman backend.
+//
+//go:embed vllm.py
+var vllmLauncher string
+
+//go:embed strata.py
+var strataLauncher string
+
+func (p *plan) command() (string, []string, error) {
+	context := p.Profile.Settings["context"]
+	if context < 512 || context > 131072 || !slices.Contains(p.Runtime.Formats, p.Model.Format) {
+		return "", nil, errors.New("unsupported approved runtime settings")
+	}
+	ctx, alias := strconv.FormatInt(context, 10), p.Profile.Alias
+	switch p.Runtime.Adapter {
+	case "ai_box_gguf_v1", "llama_cpp_local_v1":
+		return p.ggufCommand(ctx, alias)
+	case "vllm_rocm_v1":
+		if p.Model.Format != "hf_snapshot" || !p.snapshotLayout() {
+			return "", nil, errors.New("unsupported snapshot layout")
+		}
+		parallel, gpu := p.Profile.Settings["parallel"], p.Profile.Settings["gpu_memory_percent"]
+		if parallel < 1 || parallel > 16 || gpu < 5 || gpu > 95 {
+			return "", nil, errors.New("unsupported vLLM settings")
+		}
+		return "/opt/venv/bin/python", []string{"-c", vllmLauncher, "vllm_rocm_v1",
+			"--model", "/models", "--tokenizer", "/models", "--served-model-name", alias,
+			"--host", "0.0.0.0", "--port", "8080", "--max-model-len", ctx,
+			"--max-num-seqs", strconv.FormatInt(parallel, 10), "--tensor-parallel-size", "1",
+			"--gpu-memory-utilization", fmt.Sprintf("0.%02d", gpu), "--load-format", "safetensors"}, nil
+	case "strata_hip_v1":
+		return p.strataCommand(ctx, alias)
+	default:
+		return "", nil, errors.New("unsupported Podman runtime adapter")
+	}
+}
+
+func (p *plan) ggufCommand(ctx, alias string) (string, []string, error) {
+	if p.Model.Format != "gguf" {
+		return "", nil, errors.New("expected a GGUF plan")
+	}
+	var weights []string
+	sidecars := map[string]string{}
+	for _, f := range p.Model.Files {
+		if !strings.HasSuffix(f.Path, ".gguf") {
+			return "", nil, errors.New("unexpected GGUF artifact")
+		}
+		switch f.Role {
+		case "weights":
+			weights = append(weights, f.Path)
+		case "draft", "vision":
+			if p.Model.Source.Kind != "offline" || sidecars[f.Role] != "" {
+				return "", nil, errors.New("unsupported GGUF sidecar")
+			}
+			sidecars[f.Role] = "/models/" + f.Path
+		default:
+			return "", nil, errors.New("unsupported GGUF artifact role")
+		}
+	}
+	if len(weights) == 0 {
+		return "", nil, errors.New("missing GGUF weights")
+	}
+	if len(weights) > 1 {
+		first := fmt.Sprintf("-00001-of-%05d.gguf", len(weights))
+		stem, ok := strings.CutSuffix(weights[0], first)
+		for index, name := range weights {
+			if !ok || name != fmt.Sprintf("%s-%05d-of-%05d.gguf", stem, index+1, len(weights)) {
+				return "", nil, errors.New("incomplete or unordered GGUF shards")
+			}
+		}
+	}
+	entry := "/usr/bin/llama-server"
+	if p.Runtime.Adapter == "llama_cpp_local_v1" {
+		entry = "/usr/local/bin/llama-server"
+	}
+	args := []string{"--model", "/models/" + weights[0], "--alias", alias, "--metrics",
+		"--host", "0.0.0.0", "--port", "8080", "--ctx-size", ctx, "--parallel", "1",
+		"--n-gpu-layers", "999", "--flash-attn", "on", "--load-mode", "none",
+		"--api-key-file", providerKey, "--no-webui", "--no-slots"}
+	if draft := sidecars["draft"]; draft != "" {
+		args = append(args, "--spec-type", "draft-simple", "--model-draft", draft)
+	}
+	if vision := sidecars["vision"]; vision != "" {
+		args = append(args, "--mmproj", vision)
+	}
+	return entry, args, nil
+}
+
+func (p *plan) snapshotLayout() bool {
+	names := map[string]bool{}
+	weights := 0
+	for _, f := range p.Model.Files {
+		if strings.Contains(f.Path, "/") {
+			return false
+		}
+		switch f.Role {
+		case "weights":
+			if path.Ext(f.Path) != ".safetensors" {
+				return false
+			}
+			weights++
+		case "config", "tokenizer", "vision":
+			if !slices.Contains([]string{".json", ".txt", ".model", ".tiktoken"}, path.Ext(f.Path)) {
+				return false
+			}
+		default:
+			return false
+		}
+		names[f.Path] = true
+	}
+	return weights > 0 && (weights == 1 || names["model.safetensors.index.json"]) &&
+		names["config.json"] && names["tokenizer_config.json"] &&
+		(names["tokenizer.json"] || names["tokenizer.model"] || (names["vocab.json"] && names["merges.txt"]))
+}
+
+func (p *plan) strataCommand(ctx, alias string) (string, []string, error) {
+	parallel := p.Profile.Settings["parallel"]
+	if p.Model.Format != "strata_pack" || parallel < 1 || parallel > 8 {
+		return "", nil, errors.New("unsupported Strata settings")
+	}
+	required := []string{"dense.gguf", "ple.gguf", "pack/dense.bin", "pack/index.txt",
+		"pack/experts.bin", "pack/native_experts.txt", "pack/tokenizer/vocab.json",
+		"pack/tokenizer/merges.txt", "pack/tokenizer/token_type.json", "pack/tokenizer/tokenizer.json"}
+	names := map[string]bool{}
+	draft := false
+	for _, f := range p.Model.Files {
+		regular := (slices.Contains(required, f.Path) || slices.Contains([]string{
+			"embd.gguf", "pack/tokenizer/chat_template.jinja", "pack/hadamard.txt",
+		}, f.Path)) && slices.Contains([]string{"weights", "config", "tokenizer"}, f.Role)
+		isDraft := f.Role == "draft" && strings.HasPrefix(f.Path, "draft/") &&
+			slices.Contains([]string{".bin", ".txt", ".json"}, path.Ext(f.Path))
+		if !regular && !isDraft {
+			return "", nil, errors.New("unsupported Strata artifact")
+		}
+		draft = draft || isDraft
+		names[f.Path] = true
+	}
+	for _, name := range required {
+		if !names[name] {
+			return "", nil, errors.New("incomplete Strata layout")
+		}
+	}
+	args := []string{"--pack", "/models/pack", "--native", "/models/dense.gguf",
+		"--native-dense-gguf", "/models/dense.gguf", "--ple-gguf", "/models/ple.gguf",
+		"--max-context", ctx, "--prefill", "auto"}
+	if names["embd.gguf"] {
+		args = append(args, "--embd-gguf", "/models/embd.gguf")
+	}
+	drafting := "off"
+	if draft {
+		if !names["draft/index.txt"] || !names["draft/experts.bin"] {
+			return "", nil, errors.New("incomplete Strata draft layout")
+		}
+		drafting = "mtp"
+		args = append(args, "--mtp", "/models/draft", "--spec", "4")
+	}
+	binDir := "/opt/strata/components/engine/0.1.72-linux-x86_64-hip-halo"
+	value, err := json.Marshal(map[string]any{"exe": binDir + "/strata", "args": args,
+		"cwd": "/tmp", "tokenizer": "/models/pack/tokenizer", "model_name": alias,
+		"lib_dirs": []string{binDir}, "family": "qwen", "backend": "hip", "drafting": drafting,
+		"api_monitor": false, "parallel": parallel, "max_queue": 16, "queue_timeout": 30})
+	return "/opt/strata/terminal/python/bin/python3", []string{"-c", strataLauncher, string(value)}, err
+}
+
+type mount struct {
+	Type        string   `json:"type"`
+	Source      string   `json:"source"`
+	Destination string   `json:"destination"`
+	Options     []string `json:"options"`
+}
+
+type portMapping struct {
+	HostIP        string `json:"host_ip"`
+	HostPort      uint16 `json:"host_port"`
+	ContainerPort int    `json:"container_port"`
+	Range         int    `json:"range"`
+	Protocol      string `json:"protocol"`
+}
+
+type device struct {
+	Path     string `json:"path"`
+	Type     string `json:"type"`
+	Major    uint32 `json:"major"`
+	Minor    uint32 `json:"minor"`
+	FileMode uint32 `json:"fileMode"`
+}
+
+type spec struct {
+	Name            string                 `json:"name"`
+	Image           string                 `json:"image"`
+	Entrypoint      []string               `json:"entrypoint"`
+	Command         []string               `json:"command"`
+	Labels          map[string]string      `json:"labels"`
+	NoNewPrivileges bool                   `json:"no_new_privileges"`
+	CapDrop         []string               `json:"cap_drop"`
+	ReadOnly        bool                   `json:"read_only_filesystem"`
+	WritableTmpfs   bool                   `json:"read_write_tmpfs"`
+	NetNS           map[string]string      `json:"netns"`
+	Ports           []portMapping          `json:"portmappings,omitempty"`
+	Networks        map[string]networkSpec `json:"networks,omitempty"`
+	Env             map[string]string      `json:"env"`
+	ShmSize         int64                  `json:"shm_size"`
+	Mounts          []mount                `json:"mounts"`
+	Devices         []device               `json:"devices,omitempty"`
+	GPUs            []string               `json:"gpus,omitempty"`
+}
+
+type networkSpec struct {
+	IPs []netip.Addr `json:"static_ips"`
+	MAC string       `json:"static_mac"`
+}
+
+func (n privateNetwork) mac() string {
+	ip := n.IP.As4()
+	return fmt.Sprintf("02:53:%02x:%02x:%02x:%02x", ip[0], ip[1], ip[2], ip[3])
+}
+
+func (c config) launchSpec(p *plan, nonce string) (spec, error) {
+	entrypoint, args, err := p.command()
+	if err != nil {
+		return spec{}, err
+	}
+	s := spec{
+		Name: "strix-" + c.Installation, Image: p.Runtime.Image, Entrypoint: []string{entrypoint}, Command: args,
+		Labels:          map[string]string{installationLabel: c.Installation, operationLabel: nonce},
+		NoNewPrivileges: true, CapDrop: []string{"ALL"}, ReadOnly: true, WritableTmpfs: true,
+		NetNS: map[string]string{"nsmode": c.Network}, ShmSize: gib,
+		Env: map[string]string{"HOME": "/tmp", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+			"PYTHONNOUSERSITE": "1"},
+		Mounts: []mount{
+			{Type: "bind", Source: c.modelDir(p), Destination: "/models", Options: []string{"rbind", "ro", "nosuid", "nodev"}},
+			{Type: "bind", Source: c.ServingCredential, Destination: providerKey, Options: []string{"bind", "ro", "nosuid", "nodev"}},
+		},
+	}
+	if c.Relabel {
+		for i := range s.Mounts {
+			s.Mounts[i].Options = append(s.Mounts[i].Options, "z")
+		}
+	}
+	if n := c.PrivateNetwork; n != nil {
+		s.Labels[networkLabel] = n.ID
+		s.Networks = map[string]networkSpec{n.Name: {IPs: []netip.Addr{n.IP}, MAC: n.mac()}}
+	} else {
+		s.Ports = []portMapping{{HostIP: "127.0.0.1", HostPort: c.Provider.Port(), ContainerPort: 8080, Range: 1, Protocol: "tcp"}}
+	}
+	if c.GPU.Kind == "cdi" {
+		s.GPUs = []string{c.GPU.Name}
+		return s, nil
+	}
+	for _, path := range []string{"/dev/kfd", c.GPU.Render} {
+		var stat unix.Stat_t
+		if unix.Lstat(path, &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFCHR {
+			return spec{}, errors.New("podman_gpu_unavailable")
+		}
+		s.Devices = append(s.Devices, device{Path: path, Type: "c", Major: unix.Major(uint64(stat.Rdev)), Minor: unix.Minor(uint64(stat.Rdev)), FileMode: stat.Mode & 0o777})
+	}
+	return s, nil
+}
+
+func hostMemInfo() ([]byte, error) { return os.ReadFile("/proc/meminfo") }

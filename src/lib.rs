@@ -2,6 +2,7 @@
 
 pub mod artifacts;
 pub mod domain;
+pub mod driver;
 pub mod engine;
 pub mod gateway;
 pub mod host;

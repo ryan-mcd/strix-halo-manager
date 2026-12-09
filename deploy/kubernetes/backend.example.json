@@ -3,11 +3,12 @@
   "api_port": 443,
   "ca_path": "/var/run/strix-ca/ca.crt",
   "token_path": "/var/run/strix-kube/token",
-  "journal": "/state/journal",
+  "journal": "/driver-data/journal",
   "workload": {
     "namespace": "strix",
     "installation": "node-1",
     "storage": {"mode": "existing", "claim": "models"},
+    "node_placement": "node-1",
     "gpu_resource": "amd.com/gpu",
     "credential_secret": "runtime-key",
     "run_as_uid": 65532,
@@ -22,8 +23,6 @@
   },
   "existing_claim_uid": "REPLACE_WITH_EXISTING_CLAIM_UID",
   "service_uid": "REPLACE_WITH_INFERENCE_SERVICE_UID",
-  "gateway_control": "127.0.0.1:9091",
-  "gateway_credential": "/gateway-secret/token",
   "provider_credential": "/provider-secret/api-key",
   "plans": []
 }

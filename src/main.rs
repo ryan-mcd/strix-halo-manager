@@ -2,7 +2,9 @@
 
 mod controller;
 mod controller_api;
+mod controller_driver;
 mod controller_transport;
+mod podman_artifact_worker;
 
 use axum::{
     Json, Router,
@@ -423,6 +425,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     if arguments
         .get(1)
+        .is_some_and(|arg| arg == "podman-artifact-worker")
+    {
+        return podman_artifact_worker::run(&arguments[2..]).await;
+    }
+    if arguments
+        .get(1)
         .is_some_and(|arg| arg == "import-worker" || arg == "verify-worker")
     {
         use tokio::io::AsyncReadExt;
@@ -521,7 +529,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if mode == Mode::Combined
         && matches!(
             std::env::var("STRIX_BACKEND").as_deref(),
-            Ok("podman-experimental" | "kubernetes-experimental")
+            Ok("podman-experimental" | "kubernetes-experimental" | "driver-fixture")
         )
     {
         return Err("portable backends require separate controller and console commands".into());
@@ -552,7 +560,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let local = match mode {
-        Mode::Combined => Some(controller::start(demo)?),
+        Mode::Combined => Some(controller::start(demo, None)?),
         _ => None,
     };
     let controller = match &local {
@@ -586,7 +594,7 @@ async fn run_controller_mode(demo: bool) -> strix_manager::store::Result<()> {
     }
     let credential = controller_transport::credential()?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    let controller = controller::start(demo)?;
+    let controller = controller::start(demo, Some(&credential))?;
     let address = listener.local_addr()?;
     let router = controller_api::authenticated(
         controller_api::operations(controller.engine.clone()),

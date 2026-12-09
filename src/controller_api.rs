@@ -16,6 +16,7 @@ use strix_manager::{
     domain::{self, Action, Model, Profile, Runtime},
     engine::Engine,
     now,
+    orchestration::ApprovedPlan,
     store::{self, Deployment, Enqueue, Job},
     telemetry::{Benchmark, Sample},
 };
@@ -215,7 +216,7 @@ async fn register_runtime(
     Ok(StatusCode::CREATED)
 }
 
-fn preview_profile(engine: &Engine, profile: &Profile) -> ApiResult<Value> {
+fn profile_inputs(engine: &Engine, profile: Profile) -> ApiResult<ApprovedPlan> {
     let store = engine.store().map_err(db_error)?;
     let model = store
         .model(&profile.model)
@@ -225,31 +226,45 @@ fn preview_profile(engine: &Engine, profile: &Profile) -> ApiResult<Value> {
         .runtime(&profile.runtime)
         .map_err(db_error)?
         .ok_or(rejected("runtime_missing"))?;
-    let preview = domain::preview(&model, &runtime, profile, engine.demo()).map_err(rejected)?;
-    Ok(
-        json!({"estimate":preview,"approved":engine.approved(&runtime),
-        "profile_approved":engine.profile_approved(&model, &runtime, profile),
-        "imported":store.imported(&model.reference).map_err(db_error)?,
-        "active_profile":store.deployment().map_err(db_error)?.active}),
-    )
+    Ok(ApprovedPlan {
+        model,
+        runtime,
+        profile,
+    })
 }
 
 async fn preview(
     State(engine): State<Engine>,
     Json(profile): Json<Profile>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(preview_profile(&engine, &profile)?))
+    let plan = profile_inputs(&engine, profile)?;
+    let preview = domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo())
+        .map_err(rejected)?;
+    let (approved, imported, active) = {
+        let store = engine.store().map_err(db_error)?;
+        (
+            engine.approved(&plan.runtime),
+            store.imported(&plan.model.reference).map_err(db_error)?,
+            store.deployment().map_err(db_error)?.active,
+        )
+    };
+    let profile_approved = engine.preview_approval(plan).await;
+    Ok(Json(
+        json!({"estimate":preview, "approved":approved, "profile_approved":profile_approved,
+                   "imported":imported, "active_profile":active}),
+    ))
 }
 
 async fn save_profile(
     State(engine): State<Engine>,
     Json(profile): Json<Profile>,
 ) -> ApiResult<StatusCode> {
-    preview_profile(&engine, &profile)?;
+    let plan = profile_inputs(&engine, profile)?;
+    domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
     if !engine
         .store()
         .map_err(db_error)?
-        .save_profile(&profile)
+        .save_profile(&plan.profile)
         .map_err(db_error)?
     {
         return Err(ApiError(StatusCode::CONFLICT, "profile_already_exists"));

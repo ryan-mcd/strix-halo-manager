@@ -264,7 +264,9 @@ pub(crate) fn matches_object(
     let Some(top) = actual.as_object() else {
         return false;
     };
+    let kind = expected["kind"].as_str().unwrap_or("");
     if top.iter().any(|(key, value)| {
+        let pending_claim = kind == "PersistentVolumeClaim" && value == &json!({"phase":"Pending"});
         ![
             "apiVersion",
             "kind",
@@ -279,7 +281,8 @@ pub(crate) fn matches_object(
             || (key == "status"
                 && !old_object
                 && !value.is_null()
-                && !value.as_object().is_some_and(|m| m.is_empty()))
+                && !value.as_object().is_some_and(|m| m.is_empty())
+                && !pending_claim)
     }) {
         return false;
     }
@@ -316,9 +319,18 @@ pub(crate) fn matches_object(
             .iter()
             .any(|key| {
                 metadata.get(*key).is_some_and(|value| {
-                    !value.is_null()
-                        && !value.as_object().is_some_and(|m| m.is_empty())
-                        && !value.as_array().is_some_and(|a| a.is_empty())
+                    let first_deployment_revision = *key == "annotations"
+                        && kind == "Deployment"
+                        && old_object
+                        && value == &json!({"deployment.kubernetes.io/revision":"1"});
+                    let claim_protection = *key == "finalizers"
+                        && kind == "PersistentVolumeClaim"
+                        && value == &json!(["kubernetes.io/pvc-protection"]);
+                    !(value.is_null()
+                        || value.as_object().is_some_and(|m| m.is_empty())
+                        || value.as_array().is_some_and(|a| a.is_empty())
+                        || first_deployment_revision
+                        || claim_protection)
                 })
             })
         || metadata
@@ -327,7 +339,6 @@ pub(crate) fn matches_object(
     {
         return false;
     }
-    let kind = expected["kind"].as_str().unwrap_or("");
     match kind {
         "ConfigMap" => {
             actual.get("data") == expected.get("data")
@@ -504,6 +515,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: 8080,
+            node_placement: None,
             service_cluster_ip: Some("10.0.0.20".parse().unwrap()),
         };
         let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
@@ -546,6 +558,25 @@ mod tests {
 
     fn allowed(guard: &AdmissionGuard, request: &Value) -> bool {
         guard.review(request).unwrap()["response"]["allowed"] == true
+    }
+
+    #[test]
+    fn claim_admission_accepts_only_the_standard_create_defaults() {
+        let (guard, mut objects, _, _) = setup();
+        let mut claim = objects.pop().unwrap();
+        claim["metadata"]["finalizers"] = json!(["kubernetes.io/pvc-protection"]);
+        claim["spec"]["volumeMode"] = json!("Filesystem");
+        claim["status"] = json!({"phase":"Pending"});
+        assert!(allowed(&guard, &review(claim.clone(), "CREATE")));
+        for (path, value) in [
+            ("/metadata/finalizers", json!(["custom.example/finalizer"])),
+            ("/spec/storageClassName", json!("unapproved")),
+            ("/status/phase", json!("Bound")),
+        ] {
+            let mut changed = claim.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(!allowed(&guard, &review(changed, "CREATE")));
+        }
     }
 
     #[test]
@@ -764,9 +795,14 @@ mod tests {
         assert!(!allowed(&guard, &review(objects[0].clone(), "UPDATE")));
         let mut deployment = objects[0].clone();
         deployment["metadata"]["uid"] = json!("deployment-1");
+        deployment["metadata"]["annotations"] = json!({"deployment.kubernetes.io/revision":"1"});
         deployment["status"] = json!({"replicas":1,"readyReplicas":1});
         let mut deletion = review(deployment, "DELETE");
         assert!(allowed(&guard, &deletion));
+        let mut other_revision = deletion.clone();
+        other_revision["request"]["oldObject"]["metadata"]["annotations"]["deployment.kubernetes.io/revision"] =
+            json!("2");
+        assert!(!allowed(&guard, &other_revision));
         deletion["request"]["options"]["preconditions"]["uid"] = json!("replacement");
         assert!(!allowed(&guard, &deletion));
         assert!(!allowed(&guard, &review(objects[1].clone(), "DELETE")));

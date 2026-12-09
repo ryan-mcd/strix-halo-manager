@@ -161,6 +161,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: 8080,
+            node_placement: Some("node-1".into()),
             service_cluster_ip: Some("10.0.0.20".parse().unwrap()),
         };
         let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();

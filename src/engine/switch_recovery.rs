@@ -1,6 +1,7 @@
-use super::{BackendFuture, Engine, Plan};
+use super::{BackendFuture, DRIVER_UNAVAILABLE, Engine, Plan};
 use crate::{
     host::Command,
+    orchestration::ApprovedPlan,
     store::{self, SwitchIntent},
 };
 use std::time::Duration;
@@ -36,12 +37,17 @@ pub enum SwitchWorkload {
     Starting(String),
     Unready(String),
     Deleting,
+    DeletingOwned(String),
 }
 
 /// A portable backend can inspect its ownership journal without admitting
 /// traffic. It can open admission only after verifying the requested profile.
 pub trait SwitchRecovery: Send + Sync {
     fn switch_identity(&self) -> String;
+
+    fn can_retry_steps(&self) -> bool {
+        false
+    }
 
     fn suspend_admission(&self) -> BackendFuture<'_, Result<(), &'static str>>;
 
@@ -57,6 +63,28 @@ pub trait SwitchRecovery: Send + Sync {
         command: Command,
         timeout: Duration,
     ) -> BackendFuture<'_, Result<(), &'static str>>;
+
+    fn load_switch_step(
+        &self,
+        _job: i64,
+        _step: &'static str,
+        command: Command,
+        timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        self.load_for_switch(command, timeout)
+    }
+
+    fn admit_plan<'a>(
+        &'a self,
+        profiles: Option<SwitchProfiles<'a>>,
+        plan: &'a ApprovedPlan,
+        locally_approved: Option<bool>,
+    ) -> BackendFuture<'a, Result<SwitchWorkload, &'static str>> {
+        if locally_approved != Some(true) {
+            return Box::pin(async { Err("unapproved_plan") });
+        }
+        self.inspect_switch(profiles, Some(&plan.profile.id))
+    }
 }
 
 enum Resolution {
@@ -103,11 +131,13 @@ impl Engine {
                 Some(active)
             }
             SwitchWorkload::Inactive => None,
-            SwitchWorkload::Starting(_) | SwitchWorkload::Deleting => {
+            SwitchWorkload::Starting(_)
+            | SwitchWorkload::Deleting
+            | SwitchWorkload::DeletingOwned(_) => {
                 return Err("externally_managed_or_unhealthy");
             }
         };
-        self.preflight(&target).await?;
+        self.preflight(job, &target).await?;
         let mut intent = SwitchIntent {
             job,
             backend: backend.switch_identity(),
@@ -123,7 +153,7 @@ impl Engine {
         let result = async {
             if let Some(previous) = &intent.previous {
                 self.phase(job, "draining")?;
-                self.unload(previous).await?;
+                self.unload(&intent, previous).await?;
             }
             self.load_closed(backend, &intent, &target).await?;
             Ok(Resolution::TargetReady)
@@ -136,6 +166,14 @@ impl Engine {
                     .await
             }
         };
+        if result
+            .as_ref()
+            .is_err_and(|code| *code == DRIVER_UNAVAILABLE)
+        {
+            // Keep the SQLite intent. The driver may be restarting after it
+            // performed the requested step but before it returned its reply.
+            return Err(DRIVER_UNAVAILABLE);
+        }
         self.record_resolution(Some(backend), &intent, result)
             .await
             .map_err(database_error)
@@ -143,7 +181,6 @@ impl Engine {
 
     pub(super) async fn resume_switch(&self, mut intent: SwitchIntent) -> store::Result<()> {
         let _switch = self.switch.lock().await;
-        self.record_job_event(intent.job, "reconciling_switch");
         let backend = self.backend.switch_recovery();
         let result = match backend {
             Some(backend) if backend.switch_identity() == intent.backend => {
@@ -152,6 +189,15 @@ impl Engine {
             Some(_) => Err("switch_recovery_backend_changed"),
             None => Err("switch_recovery_backend_unavailable"),
         };
+        if result
+            .as_ref()
+            .is_err_and(|code| *code == DRIVER_UNAVAILABLE)
+        {
+            drop(_switch);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return Ok(());
+        }
+        self.record_job_event(intent.job, "reconciling_switch");
         self.record_resolution(backend, &intent, result).await
     }
 
@@ -161,16 +207,50 @@ impl Engine {
         intent: &mut SwitchIntent,
     ) -> Reconciliation {
         backend.suspend_admission().await?;
-        let state = wait_for_workload(backend, intent).await?;
+        let mut state = if backend.can_retry_steps() {
+            backend
+                .inspect_switch(Some(intent.profiles()), None)
+                .await?
+        } else {
+            wait_for_workload(backend, intent).await?
+        };
+        if let SwitchWorkload::DeletingOwned(profile) = state {
+            self.unload(intent, &profile).await?;
+            state = wait_for_workload(backend, intent).await?;
+        }
+        if backend.can_retry_steps()
+            && let (Some(failure), SwitchWorkload::Starting(profile)) = (&intent.failure, &state)
+            && intent.previous.as_ref() == Some(profile)
+        {
+            let previous = self.plan(profile)?;
+            match self.load_closed(backend, intent, &previous).await {
+                Ok(()) => {
+                    self.record_job_event(intent.job, "previous_profile_restored");
+                    return Ok(Resolution::PreviousReady(failure.clone()));
+                }
+                Err(DRIVER_UNAVAILABLE) => return Err(DRIVER_UNAVAILABLE),
+                Err(error) => {
+                    self.record_job_event(intent.job, error);
+                    state = wait_for_workload(backend, intent).await?;
+                }
+            }
+        }
         if intent.failure.is_none() {
             match state {
                 SwitchWorkload::Ready(ref profile) if profile == &intent.target => {
                     return self.confirm_target(backend, intent).await;
                 }
-                SwitchWorkload::Inactive => {
+                SwitchWorkload::Inactive | SwitchWorkload::Starting(_) => {
+                    if let SwitchWorkload::Starting(ref profile) = state
+                        && (!backend.can_retry_steps() || profile != &intent.target)
+                    {
+                        return self
+                            .restore_previous(backend, intent, state, INTERRUPTED.into())
+                            .await;
+                    }
                     let attempt = async {
                         let target = self.plan(&intent.target)?;
-                        self.preflight(&target).await?;
+                        self.preflight(intent.job, &target).await?;
                         self.load_closed(backend, intent, &target).await
                     }
                     .await;
@@ -193,6 +273,9 @@ impl Engine {
         error: &'static str,
     ) -> Reconciliation {
         backend.suspend_admission().await?;
+        if error == DRIVER_UNAVAILABLE {
+            return Err(error);
+        }
         let state = wait_for_workload(backend, intent).await?;
         if state == SwitchWorkload::Ready(intent.target.clone()) {
             self.record_job_event(intent.job, error);
@@ -225,10 +308,12 @@ impl Engine {
         }
         match state {
             SwitchWorkload::Inactive => {}
-            SwitchWorkload::Ready(profile) | SwitchWorkload::Unready(profile)
+            SwitchWorkload::Ready(profile)
+            | SwitchWorkload::Unready(profile)
+            | SwitchWorkload::Starting(profile)
                 if intent.profiles().includes(&profile) =>
             {
-                let unloaded = self.unload(&profile).await;
+                let unloaded = self.unload(intent, &profile).await;
                 if wait_for_workload(backend, intent).await? != SwitchWorkload::Inactive {
                     unloaded?;
                     return Err("switch_workload_still_present");
@@ -274,8 +359,15 @@ impl Engine {
         plan: &Plan,
     ) -> Result<(), &'static str> {
         self.phase(intent.job, "loading")?;
+        let step = if plan.profile.id == intent.target {
+            "activate-target"
+        } else {
+            "activate-previous"
+        };
         backend
-            .load_for_switch(
+            .load_switch_step(
+                intent.job,
+                step,
                 Command::Load {
                     profile: plan.profile.clone(),
                     model: Box::new(plan.model.clone()),
@@ -297,14 +389,12 @@ impl Engine {
         expected: &str,
     ) -> Result<(), &'static str> {
         let plan = self.plan(expected)?;
-        if self
-            .backend
-            .profile_approved(&plan.model, &plan.runtime, &plan.profile)
-            != Some(true)
-        {
-            return Err("unapproved_plan");
-        }
-        if backend.inspect_switch(profiles, Some(expected)).await?
+        let locally_approved =
+            self.backend
+                .profile_approved(&plan.model, &plan.runtime, &plan.profile);
+        if backend
+            .admit_plan(profiles, &plan.approval(), locally_approved)
+            .await?
             != SwitchWorkload::Ready(expected.into())
         {
             return Err("switch_identity_not_verified");
@@ -312,8 +402,16 @@ impl Engine {
         Ok(())
     }
 
-    async fn unload(&self, profile: &str) -> Result<(), &'static str> {
+    async fn unload(&self, intent: &SwitchIntent, profile: &str) -> Result<(), &'static str> {
+        // A previous Stop may already be journaled when a reply is lost.
+        let step = if intent.previous.as_deref() == Some(profile) {
+            "stop-previous"
+        } else {
+            "stop-failed-target"
+        };
         self.call(
+            intent.job,
+            step,
             Command::Unload {
                 profile: profile.into(),
             },
@@ -378,8 +476,12 @@ async fn wait_for_workload(
             SwitchWorkload::Starting(profile) if expired => {
                 return Ok(SwitchWorkload::Unready(profile));
             }
-            SwitchWorkload::Deleting if expired => return Err("switch_recovery_deletion_pending"),
-            SwitchWorkload::Starting(_) | SwitchWorkload::Deleting => {
+            SwitchWorkload::Deleting | SwitchWorkload::DeletingOwned(_) if expired => {
+                return Err("switch_recovery_deletion_pending");
+            }
+            SwitchWorkload::Starting(_)
+            | SwitchWorkload::Deleting
+            | SwitchWorkload::DeletingOwned(_) => {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             state => return Ok(state),

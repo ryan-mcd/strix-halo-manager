@@ -4,7 +4,21 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: strix-manager
+  name: strix-console
+  namespace: strix
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strix-controller
+  namespace: strix
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strix-kubernetes-driver
   namespace: strix
 automountServiceAccountToken: false
 ---
@@ -18,7 +32,7 @@ automountServiceAccountToken: false
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: strix-manager
+  name: strix-kubernetes-driver
   namespace: strix
 rules:
   - apiGroups: [batch]
@@ -63,13 +77,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: strix-manager
+  name: strix-kubernetes-driver
   namespace: strix
 subjects:
   - kind: ServiceAccount
-    name: strix-manager
+    name: strix-kubernetes-driver
     namespace: strix
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: strix-manager
+  name: strix-kubernetes-driver

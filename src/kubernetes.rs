@@ -3198,7 +3198,18 @@ pub struct WorkloadConfig {
     pub run_as_gid: u32,
     pub service_port: u16,
     #[serde(default)]
+    pub node_placement: Option<String>,
+    #[serde(default)]
     pub service_cluster_ip: Option<IpAddr>,
+}
+
+impl WorkloadConfig {
+    pub(crate) fn apply_node_placement(&self, pod: &mut Value) {
+        if let Some(node) = &self.node_placement {
+            pod["nodeSelector"] =
+                json!({"strix-halo.node-restriction.kubernetes.io/installation": node});
+        }
+    }
 }
 
 pub struct WorkloadObjects {
@@ -3254,6 +3265,10 @@ pub fn workload(
         || config.run_as_uid == 0
         || config.run_as_gid == 0
         || config.service_port == 0
+        || config
+            .node_placement
+            .as_deref()
+            .is_some_and(|node| !label(node))
         || config
             .service_cluster_ip
             .is_some_and(|ip| ip.is_unspecified() || ip.is_loopback() || ip.is_multicast())
@@ -3313,8 +3328,9 @@ pub fn workload(
         "ports":[{"name":"inference","containerPort":8080,"protocol":"TCP"}],"resources":resources,"volumeMounts":mounts,
         "env":[{"name":"HOME","value":"/tmp"},{"name":"HF_HUB_OFFLINE","value":"1"},{"name":"TRANSFORMERS_OFFLINE","value":"1"},{"name":"PYTHONNOUSERSITE","value":"1"}],
         "securityContext":{"runAsNonRoot":true,"runAsUser":config.run_as_uid,"runAsGroup":config.run_as_gid,"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}});
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":name,"namespace":config.namespace,"labels":labels},
+    let mut deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":name,"namespace":config.namespace,"labels":labels},
         "spec":{"replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"automountServiceAccountToken":false,"enableServiceLinks":false,"serviceAccountName":"strix-inference","securityContext":{"fsGroup":config.run_as_gid,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[container],"volumes":volumes}}}});
+    config.apply_node_placement(&mut deployment["spec"]["template"]["spec"]);
     let mut service = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name,"namespace":config.namespace,"labels":labels},"spec":{"type":"ClusterIP","selector":labels,"ports":[{"name":"inference","port":config.service_port,"targetPort":"inference","protocol":"TCP"}]}});
     if let Some(ip) = config.service_cluster_ip {
         service["spec"]["clusterIP"] = json!(ip.to_string());
@@ -3701,6 +3717,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: 8080,
+            node_placement: None,
             service_cluster_ip: Some("10.0.0.20".parse().unwrap()),
         };
         assert!(matches!(
@@ -4042,6 +4059,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: 8080,
+            node_placement: None,
             service_cluster_ip: Some("10.0.0.20".parse().unwrap()),
         };
         assert!(matches!(
@@ -4446,6 +4464,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: 8080,
+            node_placement: None,
             service_cluster_ip: Some("10.0.0.20".parse().unwrap()),
         };
         let import = crate::kube_import::ImportJobConfig {
@@ -5003,6 +5022,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: provider_address.port(),
+            node_placement: None,
             service_cluster_ip: None,
         };
         let mut changed = plan.clone();
@@ -5184,6 +5204,7 @@ mod tests {
             run_as_uid: 1000,
             run_as_gid: 1000,
             service_port: 8080,
+            node_placement: None,
             service_cluster_ip: None,
         };
         let objects = workload(&policy, &plan, &config).unwrap();

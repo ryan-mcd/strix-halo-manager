@@ -35,11 +35,13 @@ def main():
     parser.add_argument('--provider-port', type=int, default=8080)
     parser.add_argument('--gateway-control-port', type=int, default=9091)
     parser.add_argument('--controller-port', type=int, default=8091)
+    parser.add_argument('--driver-port', type=int, default=8092)
     parser.add_argument('--origin', help='external HTTP or HTTPS origin; stored in the setup environment file')
     parser.add_argument('--proxy-port', type=int, help='nginx listener port (default: explicit origin port, otherwise 8443)')
     parser.add_argument('--tls-cert', type=Path, help='PEM certificate chain for the separate nginx pod')
     parser.add_argument('--tls-key', type=Path, help='PEM private key for the separate nginx pod')
     parser.add_argument('--image', default='ghcr.io/ryan-mcd/strix-halo-manager:test', help='console, controller and gateway image')
+    parser.add_argument('--driver-image', default='localhost/strix-podman-driver:test')
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key) or ((args.tls_cert or args.tls_key) and not args.origin):
         parser.error('--tls-cert and --tls-key must be provided together with --origin')
@@ -61,11 +63,11 @@ def main():
             parser.error('proxy port must be between 1 and 65535')
     elif args.proxy_port is not None:
         parser.error('--proxy-port requires --origin')
-    service_ports = (args.provider_port, args.gateway_control_port, args.controller_port)
+    service_ports = (args.provider_port, args.gateway_control_port, args.controller_port, args.driver_port)
     if not all(1 <= port <= 65535 for port in service_ports):
         parser.error('ports must be between 1 and 65535')
     if len(set(service_ports)) != len(service_ports):
-        parser.error('provider, gateway control and controller ports must differ')
+        parser.error('provider, gateway control, controller and driver ports must differ')
     if os.geteuid() == 0:
         parser.error('this setup is for a non-root Podman account')
     if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', args.installation):
@@ -135,9 +137,10 @@ def main():
             if digest.hexdigest() != MODEL_SHA or (source / 'model.gguf').stat().st_size != MODEL_SIZE:
                 raise ValueError('model content does not match the test manifest')
         shutil.copyfile(ca_bundle, root / 'hub-ca.pem')
-        for name in ('operator', 'viewer', 'gateway', 'provider', 'controller'):
+        for name in ('operator', 'viewer', 'gateway', 'provider', 'controller', 'driver'):
             (root / 'secrets' / name).write_text(secrets.token_hex(32))
-        write_controller_tls(root)
+        for role in ('controller', 'driver'):
+            write_private_tls(root, role)
         config = {
             'socket': str(args.socket), 'installation_id': args.installation,
             'artifact_store': str(root / 'models'), 'offline_source': str(root / 'offline'),
@@ -167,15 +170,15 @@ def main():
     print(f'For switching and rollback, also save {root / "profile-alternate.json"}.')
 
 
-def write_controller_tls(root):
-    """Issue a certificate for the private loopback controller."""
-    tls = root / 'controller-tls'
+def write_private_tls(root, role):
+    """Issue a role-specific certificate for its private loopback listener."""
+    tls = root / f'{role}-tls'
     tls.mkdir(mode=0o700)
 
     def openssl(*args):
         result = subprocess.run(['openssl', *args], capture_output=True, text=True, timeout=30)
         if result.returncode:
-            raise ValueError(f'could not prepare controller TLS: {result.stderr.strip()}')
+            raise ValueError(f'could not prepare {role} TLS: {result.stderr.strip()}')
 
     with tempfile.TemporaryDirectory(dir=tls) as directory:
         scratch = Path(directory)
@@ -193,10 +196,10 @@ def write_controller_tls(root):
         )
         new_key = ('-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-noenc')
         openssl('req', '-new', '-x509', *new_key, '-sha256', '-days', '365',
-                '-subj', '/CN=Strix controller CA',
+                '-subj', f'/CN=Strix {role} CA',
                 '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
                 '-addext', 'keyUsage=critical,keyCertSign', '-keyout', signing_key, '-out', ca)
-        openssl('req', '-new', *new_key, '-subj', '/CN=Strix controller',
+        openssl('req', '-new', *new_key, '-subj', f'/CN=Strix {role}',
                 '-keyout', tls / 'server-key.pem', '-out', csr)
         openssl('x509', '-req', '-in', csr, '-CA', ca, '-CAkey', signing_key,
                 '-CAcreateserial', '-sha256', '-days', '365', '-extfile', extensions,
@@ -215,7 +218,9 @@ def write_environment(root, args):
     if Path('/sys/fs/selinux/enforce').exists():
         # kube play leaves existing hostPath files with their host labels.
         shared = ('secrets/operator', 'secrets/viewer', 'secrets/controller',
-                  'secrets/gateway', 'secrets/provider', 'controller-tls/ca.pem')
+                  'secrets/gateway', 'secrets/provider', 'secrets/driver', 'controller-tls/ca.pem',
+                  'controller-tls/server.pem', 'controller-tls/server-key.pem', 'driver-tls/ca.pem',
+                  'catalog.json', 'state')
         result = subprocess.run(['chcon', '-t', 'container_file_t', '-l', 's0',
                                  *(root / name for name in shared)],
                                 capture_output=True, text=True, timeout=10)
@@ -228,7 +233,11 @@ def write_environment(root, args):
         'STRIX_PROVIDER_PORT': str(args.provider_port),
         'STRIX_GATEWAY_CONTROL_PORT': str(args.gateway_control_port),
         'STRIX_CONTROLLER_PORT': str(args.controller_port),
+        'STRIX_DRIVER_PORT': str(args.driver_port),
+        'STRIX_DRIVER_INSTALLATION': args.installation,
+        'STRIX_DRIVER_HUB_DISCOVERY': '1',
         'STRIX_IMAGE': args.image,
+        'STRIX_DRIVER_IMAGE': args.driver_image,
         'STRIX_ALLOW_HTTP': '1' if args.origin.startswith('http://') else '0',
         'STRIX_TLS': '1' if args.tls_cert else '0',
     }

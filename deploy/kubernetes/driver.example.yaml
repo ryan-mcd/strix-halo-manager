@@ -1,0 +1,88 @@
+# Install a private driver certificate for strix-kubernetes-driver.strix.svc.
+# The journal claim must contain /journal owned by UID 65532 with mode 0700.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: strix-kubernetes-driver
+  namespace: strix
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: strix-kubernetes-driver}
+  template:
+    metadata:
+      labels: {app: strix-kubernetes-driver}
+    spec:
+      serviceAccountName: strix-kubernetes-driver
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: driver
+          image: ghcr.io/REPLACE/strix-kubernetes-driver@sha256:REPLACE_WITH_64_HEX_DIGEST
+          args:
+            - "-listen=[$(STRIX_POD_IP)]:8092"
+            - "-allow-private-listener"
+            - "-config=/backend.json"
+            - "-tls-cert=/driver-tls/tls.crt"
+            - "-tls-key=/driver-tls/tls.key"
+            - "-token-file=/driver-auth/token"
+          env:
+            - name: STRIX_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          ports:
+            - {name: driver, containerPort: 8092, protocol: TCP}
+          readinessProbe:
+            tcpSocket: {port: driver}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          volumeMounts:
+            - {name: journal, mountPath: /driver-data}
+            - {name: config, mountPath: /backend.json, subPath: backend.json, readOnly: true}
+            - {name: kube-token, mountPath: /var/run/strix-kube, readOnly: true}
+            - {name: kube-ca, mountPath: /var/run/strix-ca, readOnly: true}
+            - {name: driver-tls, mountPath: /driver-tls, readOnly: true}
+            - {name: driver-auth, mountPath: /driver-auth, readOnly: true}
+            - {name: provider-secret, mountPath: /provider-secret, readOnly: true}
+      volumes:
+        - name: journal
+          persistentVolumeClaim: {claimName: REPLACE_WITH_DRIVER_JOURNAL_CLAIM}
+        - name: config
+          configMap: {name: strix-kubernetes-driver-config}
+        - name: kube-token
+          projected:
+            defaultMode: 288
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+        - name: kube-ca
+          configMap: {name: kube-root-ca.crt}
+        - name: driver-tls
+          secret: {secretName: strix-driver-tls, defaultMode: 288}
+        - name: driver-auth
+          secret: {secretName: strix-driver-auth, defaultMode: 288}
+        - name: provider-secret
+          secret: {secretName: runtime-key, defaultMode: 288}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: strix-kubernetes-driver
+  namespace: strix
+spec:
+  type: ClusterIP
+  selector: {app: strix-kubernetes-driver}
+  ports:
+    - {name: driver, port: 8092, targetPort: driver, protocol: TCP}

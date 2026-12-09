@@ -4,7 +4,7 @@ A self-hosted Rust console for a single Strix Halo inference machine. The browse
 
 **Status:** Local candidate. The [candidate evidence](docs/candidate-evidence.md) and [qualification matrix](docs/qualification.md) record the software tests, physical GPU results and remaining release checks.
 
-For a direct Podman proof of concept without the legacy broker, follow the [short setup and start guide](docs/podman-poc.md). Kubernetes is a future, unvalidated deployment path; its design and examples are in [orchestration](docs/orchestration.md#kubernetes-target). The existing kube-play manifest and [legacy operator guide](docs/operator.md) still use the broker. NixOS has not been verified.
+For a direct Podman proof of concept without the legacy broker, follow the [short setup and start guide](docs/podman-poc.md). The experimental Kubernetes split and its synthetic cluster check are documented in [Platform drivers](docs/platform-drivers.md#kubernetes-deployment-and-acceptance). The [physical Halo qualification](docs/evidence/kubernetes-halo-2026-12-09.md) covers llama.cpp Vulkan and a fresh node-local claim on a disposable single-node cluster. The existing kube-play manifest and [legacy operator guide](docs/operator.md) still use the broker. NixOS has not been verified.
 
 ## Run the simulation
 
@@ -32,28 +32,32 @@ The manager image supports `controller` and `console` as separate commands. Give
 
 Use `--demo` on both commands for a split simulation. The controller also accepts loopback HTTP in standalone demo mode to exercise `GET /internal/v1/status` with a bearer credential. The combined `strix-manager --demo` workflow above and the legacy uCore command are still available. The API smoke test below runs both the combined and split demos.
 
-## Download a test image
+## Download the test images
 
-The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. It first scans the checked-out files and Git history for secrets with Gitleaks. It then builds an OCI archive, verifies that it contains the console, gateway and admission executables, and runs a simulated API acceptance test. Successful pushes to `main` also publish the tested image to GitHub Container Registry:
+The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. After the Gitleaks check, it builds the Linux AMD64 manager, Podman driver and Kubernetes driver OCI archives from the same commit. It verifies the packaged executables and runs the console API smoke test. Successful pushes to `main` publish all three test images to GitHub Container Registry.
 
 ```sh
 podman pull ghcr.io/ryan-mcd/strix-halo-manager:test
+podman pull ghcr.io/ryan-mcd/strix-halo-manager-podman-driver:test
+podman pull ghcr.io/ryan-mcd/strix-halo-manager-kubernetes-driver:test
 podman tag ghcr.io/ryan-mcd/strix-halo-manager:test localhost/strix-manager:test
 ```
 
-The package may require authentication until its GitHub package visibility is set to public. Pull requests and manual runs do not publish. The `test` tag moves with successful main-branch builds; use the manifest digest from the workflow summary to pin a particular image.
+The packages may require authentication. The `test` tags follow successful main-branch publications. For a matched set, use the manifest digests from the same workflow run.
 
-Alternatively, download the `strix-test-image-<commit>` artifact from a completed run and extract it. It contains the Linux AMD64 OCI archive, the matching host helper, a verified manifest, the source commit and checksums. In the extracted directory:
+For any successful build, download and extract the `strix-test-image-<commit>` artifact. It contains `strix-manager.oci.tar`, `strix-podman-driver.oci.tar`, `strix-kubernetes-driver.oci.tar`, a manifest for each image, the matching host helper, the source commit and checksums. The Validate workflow also builds these archives in its candidate artifact. GitHub builds the selected committed revision.
 
-GitHub builds the selected committed revision; local uncommitted changes are not included. For the current worktree, build a local image using the [POC guide](docs/podman-poc.md) until the changes are committed and the workflow has run.
+In the extracted directory, verify the files and load the manager and selected driver.
 
 ```sh
 sha256sum -c SHA256SUMS
 image=$(podman pull --quiet "oci-archive:$PWD/strix-manager.oci.tar")
 podman tag "$image" localhost/strix-manager:test
+podman load -i strix-podman-driver.oci.tar       # Rootless Podman
+podman load -i strix-kubernetes-driver.oci.tar   # Local Kubernetes image staging
 ```
 
-This imports the archive and gives the image the local tag `localhost/strix-manager:test`. The image is an unsigned test build; use the [direct Podman instructions](docs/orchestration.md#standalone-target) for a controlled standalone test and complete the release qualification process before production use.
+These are unsigned test builds. For deployment configuration, follow the [rootless Podman setup](docs/podman-poc.md) or the [Kubernetes split setup](docs/platform-drivers.md#kubernetes-deployment-and-acceptance).
 
 To try the downloaded image in simulation mode with rootless Podman, run:
 

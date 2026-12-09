@@ -54,11 +54,19 @@ fn parse<T: DeserializeOwned>(data: String) -> rusqlite::Result<T> {
 
 impl Store {
     pub fn open(path: &Path, recover: bool) -> Result<Self> {
+        Self::open_with_recovery(path, recover, false)
+    }
+
+    pub fn open_for_platform_driver(path: &Path) -> Result<Self> {
+        Self::open_with_recovery(path, true, true)
+    }
+
+    fn open_with_recovery(path: &Path, recover: bool, retry_imports: bool) -> Result<Self> {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA journal_size_limit = 4194304; PRAGMA wal_autocheckpoint = 64; PRAGMA foreign_keys = ON;")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 2 {
+        if version > 3 {
             return Err(io::Error::other("database schema is newer than this binary").into());
         }
         if version == 0 {
@@ -71,10 +79,28 @@ impl Store {
             tx.execute_batch(include_str!("migration-v2.sql"))?;
             tx.commit()?;
         }
+        if version < 3 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("migration-v3.sql"))?;
+            tx.commit()?;
+        }
         db.execute_batch("PRAGMA max_page_count = 24576;")?;
         if recover {
             let tx = db.transaction()?;
             let timestamp = now();
+            if retry_imports {
+                tx.execute(
+                    "INSERT INTO audit(timestamp,role,event,job)
+                      SELECT ?1,'system','resuming_driver_import',id FROM jobs
+                      WHERE phase='fetching' AND json_extract(action,'$.action')='import'",
+                    [timestamp],
+                )?;
+                tx.execute(
+                    "UPDATE jobs SET phase='queued', updated=?1
+                     WHERE phase='fetching' AND json_extract(action,'$.action')='import'",
+                    [timestamp],
+                )?;
+            }
             tx.execute(
                 "UPDATE deployment SET active=NULL WHERE singleton=1 AND EXISTS (SELECT 1 FROM switch_intent)",
                 [],
@@ -102,6 +128,18 @@ impl Store {
             tx.commit()?;
         }
         Ok(Self(db))
+    }
+
+    pub fn driver_operation_namespace(&self) -> Result<String> {
+        let id: String = self.0.query_row(
+            "SELECT id FROM driver_operation_namespace WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if !crate::domain::hex_len(&id, 64) {
+            return Err(io::Error::other("invalid driver operation namespace").into());
+        }
+        Ok(id)
     }
 
     fn save<T: Serialize>(&mut self, kind: &str, key: &str, data: &T) -> Result<bool> {

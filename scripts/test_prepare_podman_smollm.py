@@ -48,15 +48,17 @@ with tempfile.TemporaryDirectory() as directory:
     assert alternate['settings'] == {'context': 1024}
     assert (root / 'offline' / profile['model']['id'] / profile['model']['revision'] / 'model.gguf').read_bytes() == data
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
-    secret_paths = [root / 'secrets' / name for name in ('operator', 'viewer', 'gateway', 'provider', 'controller')]
+    secret_paths = [root / 'secrets' / name for name in ('operator', 'viewer', 'gateway', 'provider', 'controller', 'driver')]
     tokens = [path.read_text() for path in secret_paths]
-    assert len(set(tokens)) == 5 and all(len(token) == 64 for token in tokens)
+    assert len(set(tokens)) == 6 and all(len(token) == 64 for token in tokens)
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in secret_paths)
-    tls = root / 'controller-tls'
-    assert {path.name for path in tls.iterdir()} == {'ca.pem', 'server.pem', 'server-key.pem'}
-    assert stat.S_IMODE((tls / 'server-key.pem').stat().st_mode) == 0o600
-    subprocess.run(['openssl', 'verify', '-x509_strict', '-purpose', 'sslserver', '-verify_ip',
-                    '127.0.0.1', '-CAfile', tls / 'ca.pem', tls / 'server.pem'], check=True)
+    for role in ('controller', 'driver'):
+        tls = root / f'{role}-tls'
+        assert {path.name for path in tls.iterdir()} == {'ca.pem', 'server.pem', 'server-key.pem'}
+        assert stat.S_IMODE((tls / 'server-key.pem').stat().st_mode) == 0o600
+        subprocess.run(['openssl', 'verify', '-x509_strict', '-purpose', 'sslserver', '-verify_ip',
+                        '127.0.0.1', '-CAfile', tls / 'ca.pem', tls / 'server.pem'], check=True)
+    assert (root / 'controller-tls/ca.pem').read_bytes() != (root / 'driver-tls/ca.pem').read_bytes()
     sentinel = root / 'sentinel'
     sentinel.write_text('unchanged')
     try:
@@ -100,6 +102,7 @@ with tempfile.TemporaryDirectory() as directory:
     environment = (http / '.env').read_text()
     assert 'STRIX_ALLOW_HTTP=1' in environment and 'STRIX_PROXY_PORT=8080' in environment
     assert 'STRIX_CONTROLLER_PORT=8091' in environment
+    assert 'STRIX_DRIVER_PORT=8092' in environment
     assert json.loads((http / 'backend.json').read_text())['provider'] == '127.0.0.1:18080'
     assert not (http / 'tls').exists()
     assert not list(http.glob('*.kube.yaml'))

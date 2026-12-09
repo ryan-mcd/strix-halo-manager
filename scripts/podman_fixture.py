@@ -37,9 +37,9 @@ def wait_for(check, description, timeout=30):
     raise RuntimeError(f'timed out waiting for {description}')
 
 
-def reserve_ports():
+def reserve_ports(count=7):
     with ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(7)]
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
         for listener in sockets:
             listener.bind(('127.0.0.1', 0))
         return [listener.getsockname()[1] for listener in sockets]
@@ -99,17 +99,24 @@ def inference(port, key, path='/v1/models', payload=None, *, timeout=20):
 
 
 def render_manifests(root, ports, manager_image, *, app_name='strix-direct',
-                     proxy_name='strix-proxy', proxy_image=NGINX):
+                     proxy_name='strix-proxy', proxy_image=NGINX,
+                     driver_image='localhost/strix-podman-driver:test', driver_port=8092):
     console, controller, gateway, control, provider, proxy, _ = ports
     origin = f'http://127.0.0.1:{proxy}'
     deployment = ROOT / 'deploy/podman'
+    config = json.loads((root / 'backend.json').read_text())
     for filename, replacements in (
         ('app.kube.yaml', {
             'name: strix-direct': f'name: {app_name}',
             'ghcr.io/ryan-mcd/strix-halo-manager:test': manager_image,
+            'localhost/strix-podman-driver:test': driver_image,
+            'YOUR-INSTALLATION': config['installation_id'],
+            "STRIX_DRIVER_HUB_DISCOVERY, value: '1'":
+                f"STRIX_DRIVER_HUB_DISCOVERY, value: '{int(config.get('operator_hub_gguf', False))}'",
             'http://YOUR-HOST:8080': origin,
             **{f'127.0.0.1:{old}': f'127.0.0.1:{new}' for old, new in
-               [(8090, console), (8091, controller), (18081, gateway), (19091, control), (18080, provider)]},
+               [(8090, console), (8091, controller), (8092, driver_port),
+                (18081, gateway), (19091, control), (18080, provider)]},
         }),
         ('proxy-http.kube.yaml', {NGINX: proxy_image, 'name: strix-proxy': f'name: {proxy_name}'}),
     ):

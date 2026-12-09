@@ -113,13 +113,14 @@ class SamplingRelay(socketserver.StreamRequestHandler):
                 self.wfile.write(packet)
 
 
-def configure(work, ports, install, image, small, large):
+def configure(work, ports, driver_port, install, image, driver_image, small, large):
     root = work / 'app'
     _, controller, _, control, provider, proxy, _ = ports
     origin = f'http://127.0.0.1:{proxy}'
     subprocess.run([sys.executable, ROOT / 'scripts/prepare-podman-smollm.py',
                     '--root', root, '--model', small, '--socket', root / 'api/podman.sock',
                     '--installation', install, '--origin', origin, '--controller-port', str(controller),
+                    '--driver-port', str(driver_port), '--driver-image', driver_image,
                     '--gateway-control-port', str(control), '--provider-port', str(provider), '--image', image],
                    check=True, timeout=90)
     catalog = json.loads((root / 'catalog.json').read_text())
@@ -152,7 +153,8 @@ def configure(work, ports, install, image, small, large):
     config['plans'] = plans
     (root / 'catalog.json').write_text(json.dumps(catalog))
     (root / 'backend.json').write_text(json.dumps(config))
-    fixture.render_manifests(root, ports, image, app_name=f'{install}-app', proxy_name=f'{install}-proxy')
+    fixture.render_manifests(root, ports, image, app_name=f'{install}-app', proxy_name=f'{install}-proxy',
+                             driver_image=driver_image, driver_port=driver_port)
     return root, origin, plans
 
 
@@ -257,6 +259,7 @@ def do_lifecycle(work, root, origin, plans, ports, install, stack):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image')
+    parser.add_argument('--driver-image', default='localhost/strix-podman-driver:test')
     parser.add_argument('work', type=Path, help='private empty work directory for manifests and logs')
     parser.add_argument('smollm', type=Path)
     parser.add_argument('representative', type=Path, nargs='*', help='approved 3B and 27B GGUFs, in that order')
@@ -271,11 +274,12 @@ def main():
         parser.error('work must be an empty directory accessible only to the rootless account')
     os.umask(0o077)
     install = 'halo-' + secrets.token_hex(4)
-    ports = fixture.reserve_ports()
-    for image in (args.image, ENGINE, fixture.NGINX):
+    *ports, driver_port = fixture.reserve_ports(8)
+    for image in (args.image, args.driver_image, ENGINE, fixture.NGINX):
         trace('image', reference=image, ids=fixture.output('podman', 'image', 'inspect',
               '--format', '{{.Id}} {{.Digest}}', image))
-    root, origin, plans = configure(work, ports, install, args.image, args.smollm, args.representative)
+    root, origin, plans = configure(work, ports, driver_port, install, args.image, args.driver_image,
+                                    args.smollm, args.representative)
     with ExitStack() as stack:
         service_log = stack.enter_context((work / 'podman.log').open('wb'))
         upstream = root / 'api/engine.sock'

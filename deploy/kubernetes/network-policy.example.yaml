@@ -1,8 +1,58 @@
-# EXAMPLE ONLY: the cluster administrator must verify CNI enforcement, all
-# other applicable policies, namespace access, and node/host-network bypasses.
-# The manager service account must not be able to modify this policy or the
-# identity labels used below. Adjust namespace and installation together with
-# the console and inference Service examples.
+# The CNI must enforce these policies. Protect the labels below from untrusted
+# workload authors. Supply an ingress Pod and Bifrost Pod in strix-edge, or
+# replace both namespace and Pod selectors to match administrator-owned peers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strix-console
+  namespace: strix
+spec:
+  podSelector: {matchLabels: {app: strix-console}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: strix-edge}}
+          podSelector: {matchLabels: {app: strix-console-ingress}}
+      ports: [{protocol: TCP, port: 8090}]
+  egress:
+    - to:
+        - podSelector: {matchLabels: {app: strix-controller}}
+      ports: [{protocol: TCP, port: 8091}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strix-controller-and-gateway
+  namespace: strix
+spec:
+  podSelector: {matchLabels: {app: strix-controller}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: strix-console}}
+      ports: [{protocol: TCP, port: 8091}]
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: strix-edge}}
+          podSelector: {matchLabels: {app: bifrost}}
+      ports: [{protocol: TCP, port: 8081}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strix-kubernetes-driver
+  namespace: strix
+spec:
+  podSelector: {matchLabels: {app: strix-kubernetes-driver}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: strix-controller}}
+      ports: [{protocol: TCP, port: 8092}]
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -16,7 +66,6 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        - podSelector:
-            matchLabels: {app: strix-manager}
-      ports:
-        - {protocol: TCP, port: 8080}
+        - podSelector: {matchLabels: {app: strix-controller}}
+        - podSelector: {matchLabels: {app: strix-kubernetes-driver}}
+      ports: [{protocol: TCP, port: 8080}]

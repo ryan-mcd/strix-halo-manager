@@ -1,23 +1,20 @@
-# EXAMPLE ONLY: replace every placeholder and complete the independent
-# admission, network, storage, credentials and GPU reviews before installing.
-# The state PVC must already contain an owner-only /journal directory owned by
-# UID 65532. Use one console replica and a storage class with safe locking.
+# Replace the image and origin placeholders before installation.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: strix-manager
+  name: strix-console
   namespace: strix
 spec:
   replicas: 1
-  strategy: {type: Recreate}
   selector:
-    matchLabels: {app: strix-manager}
+    matchLabels: {app: strix-console}
   template:
     metadata:
-      labels: {app: strix-manager}
+      labels: {app: strix-console}
     spec:
-      serviceAccountName: strix-manager
+      serviceAccountName: strix-console
       automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -27,15 +24,15 @@ spec:
       containers:
         - name: console
           image: ghcr.io/REPLACE/strix-manager@sha256:REPLACE_WITH_64_HEX_DIGEST
+          args: [console]
           env:
-            - {name: STRIX_BACKEND, value: kubernetes-experimental}
-            - {name: STRIX_KUBERNETES_CONFIG, value: /config/backend.json}
-            - {name: STRIX_CATALOG_FILE, value: /config/catalog.json}
-            - {name: STRIX_STATE, value: /state}
             - {name: STRIX_LISTEN, value: "0.0.0.0:8090"}
             - {name: STRIX_ORIGIN, value: "https://REPLACE_WITH_CONSOLE_ORIGIN"}
             - {name: STRIX_OPERATOR_FILE, value: /auth/operator}
             - {name: STRIX_VIEWER_FILE, value: /auth/viewer}
+            - {name: STRIX_CONTROLLER_URL, value: "https://strix-controller.strix.svc:8091"}
+            - {name: STRIX_CONTROLLER_CA_FILE, value: /controller-ca/ca.crt}
+            - {name: STRIX_CONTROLLER_TOKEN_FILE, value: /controller-auth/token}
           ports:
             - {name: console, containerPort: 8090, protocol: TCP}
           startupProbe:
@@ -59,76 +56,24 @@ spec:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {cpu: "1", memory: 512Mi}
           volumeMounts:
-            - {name: state, mountPath: /state}
-            - {name: config, mountPath: /config, readOnly: true}
             - {name: auth, mountPath: /auth, readOnly: true}
-            - {name: gateway-secret, mountPath: /gateway-secret, readOnly: true}
-            - {name: provider-secret, mountPath: /provider-secret, readOnly: true}
-            - {name: kube-token, mountPath: /var/run/strix-kube, readOnly: true}
-            - {name: kube-ca, mountPath: /var/run/strix-ca, readOnly: true}
-        - name: gateway
-          image: ghcr.io/REPLACE/strix-manager@sha256:REPLACE_WITH_64_HEX_DIGEST
-          command: ["/strix-gateway"]
-          env:
-            - {name: STRIX_GATEWAY_LISTEN, value: "0.0.0.0:8081"}
-            - {name: STRIX_GATEWAY_CONTROL, value: "127.0.0.1:9091"}
-            - {name: STRIX_GATEWAY_TARGET, value: "10.0.0.20:8080"}
-            - {name: STRIX_GATEWAY_TRUST_CLUSTER_NETWORK, value: "1"}
-            - {name: STRIX_GATEWAY_TOKEN_FILE, value: /gateway-secret/token}
-            - {name: STRIX_GATEWAY_SERVING_CREDENTIAL, value: /provider-secret/api-key}
-          ports:
-            - {name: inference, containerPort: 8081, protocol: TCP}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          resources:
-            requests: {cpu: 10m, memory: 32Mi}
-            limits: {cpu: "1", memory: 256Mi}
-          volumeMounts:
-            - {name: gateway-secret, mountPath: /gateway-secret, readOnly: true}
-            - {name: provider-secret, mountPath: /provider-secret, readOnly: true}
+            - {name: controller-ca, mountPath: /controller-ca, readOnly: true}
+            - {name: controller-auth, mountPath: /controller-auth, readOnly: true}
       volumes:
-        - name: state
-          persistentVolumeClaim: {claimName: REPLACE_WITH_STATE_CLAIM}
-        - name: config
-          configMap: {name: strix-console-config}
         - name: auth
           secret: {secretName: strix-console-auth, defaultMode: 288}
-        - name: gateway-secret
-          secret: {secretName: strix-gateway-credential, defaultMode: 288}
-        - name: provider-secret
-          secret: {secretName: runtime-key, defaultMode: 288}
-        - name: kube-token
-          projected:
-            sources:
-              - serviceAccountToken: {path: token, expirationSeconds: 3600}
-        - name: kube-ca
-          configMap: {name: kube-root-ca.crt}
+        - name: controller-ca
+          configMap: {name: strix-controller-ca}
+        - name: controller-auth
+          secret: {secretName: strix-controller-auth, defaultMode: 288}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: strix-manager
+  name: strix-console
   namespace: strix
 spec:
   type: ClusterIP
-  selector: {app: strix-manager}
+  selector: {app: strix-console}
   ports:
     - {name: console, port: 8090, targetPort: console, protocol: TCP}
-    - {name: inference, port: 8081, targetPort: inference, protocol: TCP}
----
-# Provision this Service as an administrator. Put its assigned UID in
-# backend.json; the manager can read it but has no Service write permission.
-apiVersion: v1
-kind: Service
-metadata:
-  name: strix-node-1
-  namespace: strix
-  labels: {app.kubernetes.io/name: strix-inference, app.kubernetes.io/instance: node-1}
-spec:
-  type: ClusterIP
-  clusterIP: 10.0.0.20
-  selector: {app.kubernetes.io/name: strix-inference, app.kubernetes.io/instance: node-1}
-  ports:
-    - {name: inference, port: 8080, targetPort: inference, protocol: TCP}

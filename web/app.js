@@ -17,6 +17,7 @@ const errors = {
   runtime_unapproved: "The administrator has not approved this runtime revision.",
   unapproved_plan: "The administrator must approve this exact model, runtime, and profile before activation.",
   unapproved_model: "The administrator must approve this exact model before import.",
+  driver_unavailable: "The Podman driver is unavailable.",
   hub_discovery_unavailable: "Hugging Face model discovery is not enabled for this deployment.",
   hub_metadata_failed: "Could not retrieve public model information from Hugging Face.",
   invalid_hub_repository: "Enter a repository as owner/name.",
@@ -215,7 +216,8 @@ function updateStatus() {
   const model = profile && catalog?.models.find((entry) => ref(entry.reference) === ref(profile.model));
   byId("active").textContent = profile ? profile.id : "No confirmed active profile";
   byId("identity").textContent = profile ? (model?.name || profile.model.id) + " · " + (runtime?.name || profile.runtime.id) + (runtime ? " " + runtime.version : "") : "";
-  const readiness = (profile ? runtimeSample : current)?.backend_status || (current ? "awaiting runtime sample" : last ? "stale" : "awaiting sample");
+  const readiness = (current?.backend_status === "driver_unavailable" ? current : profile ? runtimeSample : current)?.backend_status
+    || (current ? "awaiting runtime sample" : last ? "stale" : "awaiting sample");
   byId("ready").textContent = explain(readiness);
   byId("ready").className = "badge" + (readiness === "ready" ? " ok" : readiness === "inactive" ? "" : " warn");
   byId("deployment-info").replaceChildren(
