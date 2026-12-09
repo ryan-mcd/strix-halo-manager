@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the real demo HTTP API over loopback with an isolated state directory."""
+import base64
 import concurrent.futures
 import copy
 import http.cookiejar
@@ -7,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,7 +21,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def request(base, client, path, data=None, key=None, origin=True):
+def request(base, client, path, data=None, key=None, origin=True, token=None):
     headers = {}
     if data is not None:
         headers['Content-Type'] = 'application/json'
@@ -27,6 +30,8 @@ def request(base, client, path, data=None, key=None, origin=True):
         data = json.dumps(data).encode()
     if key is not None:
         headers['Idempotency-Key'] = key
+    if token is not None:
+        headers['Authorization'] = 'Bearer ' + token
     action = urllib.request.Request(base + path, data=data, headers=headers)
     try:
         reply = client.open(action, timeout=5)
@@ -48,23 +53,96 @@ def expect_error(reply, status, code):
     assert body(reply, status)['error'] == code, reply[:2]
 
 
-def new_client():
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                       urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+def new_client(ca_file=None):
+    handlers = [urllib.request.ProxyHandler({}),
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
+    if ca_file is not None:
+        # The loopback TLS fixture has an IP SAN but no authority key identifier.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=ca_file)
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(*handlers)
 
 
-def acceptance(binary, root):
+def write_token(path):
+    path.write_text(secrets.token_hex(32))
+    path.chmod(0o600)
+    return path
+
+
+def loopback_address():
     with socket.socket() as local:
         local.bind(('127.0.0.1', 0))
         port = local.getsockname()[1]
-    base = f'http://127.0.0.1:{port}'
+    return f'127.0.0.1:{port}'
+
+
+def start_server(binary, arguments, environment, ready):
+    process = subprocess.Popen([binary, *arguments], env=environment)
+    last_error = None
+    try:
+        for _ in range(150):
+            if process.poll() is not None:
+                raise RuntimeError('fixture server exited')
+            try:
+                if ready():
+                    return process
+            except urllib.error.URLError as error:
+                last_error = error
+            time.sleep(0.04)
+        raise RuntimeError('fixture server did not answer') from last_error
+    except BaseException:
+        stop_server(process)
+        raise
+
+
+def stop_server(process):
+    process.terminate()
+    process.wait(5)
+
+
+def controller_acceptance(binary, root, state_dir, console_env, expected_profile):
+    address = loopback_address()
+    base = f'http://{address}'
+    path = '/internal/v1/status'
+    credential = write_token(root / 'controller-token')
+    token = credential.read_text()
+    environment = dict(os.environ, STRIX_CONTROLLER_LISTEN=address, STRIX_STATE=str(state_dir),
+                       STRIX_CONTROLLER_TOKEN_FILE=str(credential))
+    for name in ('STRIX_ORIGIN', 'STRIX_OPERATOR_FILE', 'STRIX_VIEWER_FILE',
+                 'STRIX_CONTROLLER_TLS_CERT', 'STRIX_CONTROLLER_TLS_KEY'):
+        environment.pop(name, None)
+    client = new_client()
+    process = start_server(binary, ['controller', '--demo'], environment,
+                           lambda: request(base, client, path)[0] == 401)
+    try:
+        body(request(base, client, path), 401)
+        body(request(base, client, path, token=(root / 'viewer').read_text()), 401)
+        response = request(base, client, path, token=token)
+        status = body(response, 200)
+        assert response[2]['Cache-Control'] == 'no-store'
+        assert status['simulated'] and status['deployment']['last_good'] == expected_profile
+        assert status['active_profile'] is None and status['benchmarks'][0]['simulated']
+        assert 'role' not in status
+        body(request(base, client, path, data={}, token=token), 405)
+        body(request(base, client, '/api/v1/status', token=token), 404)
+
+        duplicate_env = dict(console_env, STRIX_LISTEN='127.0.0.1:0',
+                             STRIX_ORIGIN='http://127.0.0.1:0')
+        duplicate = subprocess.run([binary, '--demo'], env=duplicate_env,
+                                   capture_output=True, text=True, timeout=5)
+        assert duplicate.returncode != 0 and 'state directory lock' in duplicate.stderr
+    finally:
+        stop_server(process)
+
+
+def acceptance(binary, root):
+    address = loopback_address()
+    base = f'http://{address}'
     state_dir = root / 'state'
-    environment = dict(os.environ, STRIX_LISTEN=f'127.0.0.1:{port}', STRIX_ORIGIN=base, STRIX_STATE=str(state_dir))
+    environment = dict(os.environ, STRIX_LISTEN=address, STRIX_ORIGIN=base, STRIX_STATE=str(state_dir))
     for role in ('operator', 'viewer'):
-        path = root / role
-        path.write_text(secrets.token_hex(32))
-        path.chmod(0o600)
-        environment['STRIX_' + role.upper() + '_FILE'] = str(path)
+        environment['STRIX_' + role.upper() + '_FILE'] = str(write_token(root / role))
 
     operator, viewer = new_client(), new_client()
 
@@ -80,25 +158,8 @@ def acceptance(binary, root):
         assert all(field in response[2]['Set-Cookie'] for field in ('HttpOnly', 'SameSite=Strict', 'Max-Age='))
 
     def start():
-        process = subprocess.Popen([binary, '--demo'], env=environment)
-        try:
-            for _ in range(150):
-                if process.poll() is not None:
-                    raise RuntimeError('fixture server exited')
-                try:
-                    if request(base, operator, '/healthz')[0] == 204:
-                        return process
-                except urllib.error.URLError:
-                    pass
-                time.sleep(0.04)
-            raise RuntimeError('fixture server did not answer')
-        except BaseException:
-            stop(process)
-            raise
-
-    def stop(process):
-        process.terminate()
-        process.wait(5)
+        return start_server(binary, ['--demo'], environment,
+                            lambda: request(base, operator, '/healthz')[0] == 204)
 
     def job(action, key=None, **args):
         return body(api('jobs', {'action': action, **args}, key or secrets.token_hex(16)), 202)['job_id']
@@ -124,6 +185,7 @@ def acceptance(binary, root):
         expect_error(api('status'), 401, 'sign_in_required')
         login('viewer', viewer)
         login('operator', operator)
+        assert body(request(base, viewer, '/api/v1/status'), 200)['role'] == 'viewer'
         expect_error(request(base, viewer, '/api/v1/jobs', {'action': 'stop'}, 'viewer-test'), 403, 'operator_required')
         expect_error(api('jobs', {'action': 'stop'}, 'csrf-test', origin=False), 403, 'origin_mismatch')
         data = body(api('catalog'), 200)
@@ -228,7 +290,7 @@ def acceptance(binary, root):
         assert status()['deployment']['active'] is None
         subprocess.run([binary, 'backup', str(state_dir / 'console.sqlite'), str(root / 'backup.sqlite')], check=True)
     finally:
-        stop(process)
+        stop_server(process)
 
     process = start()
     try:
@@ -237,11 +299,140 @@ def acceptance(binary, root):
         assert status()['benchmarks'][0]['simulated']
         assert not status()['deployment']['active']
     finally:
-        stop(process)
+        stop_server(process)
+
+    controller_acceptance(binary, root, state_dir, environment, expected)
+
+
+def changed(stream):
+    event = stream.readline().strip()
+    data = stream.readline().strip()
+    assert event == b'event: changed' and data.startswith(b'data:'), (event, data)
+    assert stream.readline().strip() == b''
+    return int(data.removeprefix(b'data:'))
+
+
+def split_acceptance(binary, root, database):
+    root.mkdir()
+    state_dir = root / 'controller-state'
+    state_dir.mkdir()
+    shutil.copyfile(database, state_dir / 'console.sqlite')
+    controller_address, console_address = loopback_address(), loopback_address()
+    while console_address == controller_address:
+        console_address = loopback_address()
+    controller_url = f'https://{controller_address}'
+    base = f'http://{console_address}'
+    tls = ROOT / 'fixtures/kubernetes-tls'
+    key = root / 'server-key.pem'
+    key.write_bytes(b'-----BEGIN PRIVATE KEY-----\n'
+                    + base64.encodebytes((tls / 'server-key.der').read_bytes())
+                    + b'-----END PRIVATE KEY-----\n')
+    key.chmod(0o600)
+    credential = write_token(root / 'controller-token')
+    controller_env = dict(os.environ, STRIX_STATE=str(state_dir),
+                          STRIX_CONTROLLER_LISTEN=controller_address,
+                          STRIX_CONTROLLER_TOKEN_FILE=str(credential),
+                          STRIX_CONTROLLER_TLS_CERT=str(tls / 'server.pem'),
+                          STRIX_CONTROLLER_TLS_KEY=str(key))
+    console_env = dict(os.environ, STRIX_LISTEN=console_address, STRIX_ORIGIN=base,
+                       # Attempting to create a state directory here would fail.
+                       STRIX_STATE=str(credential), STRIX_BACKEND='podman-experimental',
+                       STRIX_CONTROLLER_URL=controller_url,
+                       STRIX_CONTROLLER_CA_FILE=str(tls / 'ca.pem'),
+                       STRIX_CONTROLLER_TOKEN_FILE=str(credential))
+    for role in ('operator', 'viewer'):
+        console_env['STRIX_' + role.upper() + '_FILE'] = str(write_token(root / role))
+
+    def api(client, path, data=None, key=None):
+        return request(base, client, '/api/v1/' + path, data, key)
+
+    def login(role):
+        client = new_client()
+        assert body(api(client, 'login', {'token': (root / role).read_text()}), 200)['role'] == role
+        return client
+
+    def start_console(environment=console_env):
+        return start_server(binary, ['console', '--demo'], environment,
+                            lambda: request(base, new_client(), '/healthz')[0] == 204)
+
+    def succeeded(client, job_id):
+        for _ in range(150):
+            log = body(api(client, f'jobs/{job_id}/log'), 200)
+            if log['job']['phase'] in ('succeeded', 'failed', 'cancelled'):
+                assert log['job']['phase'] == 'succeeded', log
+                assert log['events'][0]['event'] == 'queued', log
+                assert log['events'][-1]['event'] == 'succeeded', log
+                return
+            time.sleep(0.04)
+        raise AssertionError(f'job {job_id} timed out')
+
+    internal = new_client(tls / 'ca.pem')
+    path = '/internal/v1/status'
+    controller = start_server(binary, ['controller', '--demo'], controller_env,
+                              lambda: request(controller_url, internal, path)[0] == 401)
+    try:
+        subprocess.run([binary, 'healthcheck', 'controller'], env=controller_env, check=True)
+        unauthorized = request(controller_url, internal, '/internal/v1/jobs', {'action': 'stop'})
+        body(unauthorized, 401)
+        token = credential.read_text()
+        expect_error(request(controller_url, internal, '/internal/v1/jobs',
+                             {'action': 'activate', 'profile': '../invalid'}, 'invalid', token=token),
+                     422, 'invalid_profile_id')
+
+        untrusted = start_console(dict(console_env, STRIX_CONTROLLER_CA_FILE=str(tls / 'untrusted-ca.pem')))
+        try:
+            expect_error(api(login('viewer'), 'status'), 502, 'controller_unavailable')
+        finally:
+            stop_server(untrusted)
+
+        console = start_console()
+        action = {'action': 'activate', 'profile': 'first'}
+        key = 'split-activation'
+        try:
+            viewer, operator = login('viewer'), login('operator')
+            status = body(api(viewer, 'status'), 200)
+            assert status['role'] == 'viewer' and status['benchmarks'][0]['simulated']
+            catalog = body(api(viewer, 'catalog'), 200)
+            profile = next(profile for profile in catalog['profiles'] if profile['id'] == 'first')
+            assert body(api(operator, 'preview', profile), 200)['imported']
+            expect_error(api(operator, 'hub/search', {'repo': 'fixture/unused'}), 422, 'hub_discovery_unavailable')
+            expect_error(api(viewer, 'jobs', action, key), 403, 'operator_required')
+            with viewer.open(base + '/api/v1/events', timeout=5) as events:
+                before = changed(events)
+                job_id = body(api(operator, 'jobs', action, key), 202)['job_id']
+                assert changed(events) > before
+            succeeded(operator, job_id)
+            assert body(api(operator, 'jobs', action, key), 202)['job_id'] == job_id
+            expect_error(api(operator, 'jobs', {'action': 'stop'}, key), 409, 'idempotency_conflict')
+            expect_error(api(operator, 'jobs/0/cancel', {}), 409, 'job_not_cancellable')
+            metrics = body(request(base, new_client(), '/metrics',
+                                   token=(root / 'viewer').read_text()), 200)
+            assert b'strix_console_sample_age_seconds' in metrics
+        finally:
+            stop_server(console)
+
+        assert controller.poll() is None
+        console = start_console()
+        try:
+            viewer, operator = login('viewer'), login('operator')
+            status = body(api(viewer, 'status'), 200)
+            assert status['deployment']['active'] == 'first' and status['active_profile'] == profile
+            succeeded(viewer, job_id)
+            assert body(api(operator, 'jobs', action, key), 202)['job_id'] == job_id
+            bench = body(api(operator, 'jobs', {'action': 'benchmark'}, 'split-benchmark'), 202)['job_id']
+            succeeded(viewer, bench)
+        finally:
+            stop_server(console)
+    finally:
+        stop_server(controller)
 
 
 if __name__ == '__main__':
     executable = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/strix-manager').resolve())
     with tempfile.TemporaryDirectory(prefix='strix-acceptance-') as directory:
-        acceptance(executable, Path(directory))
+        root = Path(directory)
+        acceptance(executable, root)
+        split_acceptance(executable, root / 'split', root / 'backup.sqlite')
     print('PASS: authenticated HTTP, verified import, queued and active cancellation, manifest extension, switch serialization, rollback logs, benchmark, backup and restart')
+    print('PASS: standalone controller status, credential enforcement and shared state lock')
+    print('PASS: split TLS, saved SQLite state, console roles, SSE, idempotency, conflict and console restart')

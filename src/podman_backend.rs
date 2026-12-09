@@ -3,7 +3,7 @@
 use crate::{
     artifacts,
     domain::{Model, Source},
-    engine::{BackendFuture, Orchestrator},
+    engine::{BackendFuture, Orchestrator, SwitchProfiles, SwitchRecovery, SwitchWorkload},
     gateway::ControlClient,
     host::Command,
     now,
@@ -65,9 +65,11 @@ struct Owned {
 }
 
 fn memory_available(contents: &str) -> Option<u64> {
-    let mut values = contents
-        .lines()
-        .filter_map(|line| line.strip_prefix("MemAvailable:"));
+    meminfo_bytes(contents, "MemAvailable:")
+}
+
+fn meminfo_bytes(contents: &str, field: &str) -> Option<u64> {
+    let mut values = contents.lines().filter_map(|line| line.strip_prefix(field));
     let mut fields = values.next()?.split_whitespace();
     if values.next().is_some() {
         return None;
@@ -217,6 +219,8 @@ pub struct PodmanBackend {
     probe: ProviderProbe,
     operation: Arc<Mutex<()>>,
     current: Mutex<Option<Owned>>,
+    #[cfg(test)]
+    meminfo_fixture: Option<PathBuf>,
     _journal_lock: nix::fcntl::Flock<std::fs::File>,
 }
 
@@ -376,6 +380,8 @@ impl PodmanBackend {
             probe,
             operation: Arc::new(Mutex::new(())),
             current: Mutex::new(None),
+            #[cfg(test)]
+            meminfo_fixture: None,
             _journal_lock: lock,
         })
     }
@@ -442,15 +448,38 @@ impl PodmanBackend {
         }
     }
 
-    fn memory_preflight(&self, plan: &ApprovedPlan) -> Result<(), &'static str> {
+    fn required_memory(&self, plan: &ApprovedPlan) -> Result<u64, &'static str> {
         let preview = crate::domain::preview(&plan.model, &plan.runtime, &plan.profile, true)?;
-        let estimated = estimated_workload_memory(&preview, plan)?;
-        let required = estimated
+        estimated_workload_memory(&preview, plan)?
             .checked_add(self.config.runtime_overhead_bytes)
             .and_then(|bytes| bytes.checked_add(self.config.memory_reserve_bytes))
-            .ok_or("memory_estimate_unavailable")?;
-        let contents =
-            std::fs::read_to_string("/proc/meminfo").map_err(|_| "memory_info_unavailable")?;
+            .ok_or("memory_estimate_unavailable")
+    }
+
+    fn read_meminfo(&self) -> Result<String, &'static str> {
+        #[cfg(test)]
+        if let Some(path) = &self.meminfo_fixture {
+            return std::fs::read_to_string(path).map_err(|_| "memory_info_unavailable");
+        }
+        std::fs::read_to_string("/proc/meminfo").map_err(|_| "memory_info_unavailable")
+    }
+
+    fn check_memory_capacity(&self, plan: &ApprovedPlan) -> Result<(), &'static str> {
+        let required = self.required_memory(plan)?;
+        // Halo's CPU and GPU draw from one pool. MemTotal is the kernel's
+        // usable RAM ceiling and does not change as the active model allocates it.
+        let total = meminfo_bytes(&self.read_meminfo()?, "MemTotal:")
+            .filter(|total| *total > 0)
+            .ok_or("memory_info_unavailable")?;
+        if total < required {
+            return Err("insufficient_memory_capacity");
+        }
+        Ok(())
+    }
+
+    fn check_memory_headroom(&self, plan: &ApprovedPlan) -> Result<(), &'static str> {
+        let required = self.required_memory(plan)?;
+        let contents = self.read_meminfo()?;
         let available = memory_available(&contents).ok_or("memory_info_unavailable")?;
         if available < required {
             return Err("insufficient_memory_headroom");
@@ -526,7 +555,16 @@ impl PodmanBackend {
         })
     }
 
+    #[cfg(test)]
     async fn execute(&self, command: Command) -> Result<(), &'static str> {
+        self.execute_command(command, true).await
+    }
+
+    async fn execute_command(
+        &self,
+        command: Command,
+        admit_on_load: bool,
+    ) -> Result<(), &'static str> {
         let _operation = self.operation.lock().await;
         let mut current = self.current.lock().await;
         self.discover(&mut current).await?;
@@ -541,8 +579,11 @@ impl PodmanBackend {
                     model: *model,
                     runtime: *runtime,
                 };
+                let policy = self.policy_snapshot()?;
+                policy.authorize(&plan)?;
+                self.check_memory_capacity(&plan)?;
                 self.client
-                    .preflight(&self.policy_snapshot()?, &plan, &self.launch(&plan))
+                    .preflight(&policy, &plan, &self.launch(&plan))
                     .await
             }
             Command::Load {
@@ -560,7 +601,7 @@ impl PodmanBackend {
                     return Err("podman_workload_exists");
                 }
                 self.gateway.drain().await?;
-                self.memory_preflight(&plan)?;
+                self.check_memory_headroom(&plan)?;
                 let container = self
                     .client
                     .create_recorded(
@@ -587,7 +628,11 @@ impl PodmanBackend {
                         .await
                         .is_ok()
                     {
-                        return self.gateway.resume().await;
+                        return if admit_on_load {
+                            self.gateway.resume().await
+                        } else {
+                            Ok(())
+                        };
                     }
                     return Err(error);
                 }
@@ -608,7 +653,11 @@ impl PodmanBackend {
                         eprintln!("hardware fixture readiness: {error}");
                     }
                     if readiness.is_ok() {
-                        return self.gateway.resume().await;
+                        return if admit_on_load {
+                            self.gateway.resume().await
+                        } else {
+                            Ok(())
+                        };
                     }
                     if matches!(readiness, Err("podman_not_running"))
                         && self.client.state_created(&owned.container).await?
@@ -644,9 +693,86 @@ impl PodmanBackend {
     }
 }
 
+impl SwitchRecovery for PodmanBackend {
+    fn switch_identity(&self) -> String {
+        format!(
+            "podman:{:?}:{:?}:{}",
+            self.config.socket, self.config.journal, self.config.installation_id
+        )
+    }
+
+    fn suspend_admission(&self) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(self.gateway.suspend())
+    }
+
+    fn inspect_switch<'a>(
+        &'a self,
+        profiles: Option<SwitchProfiles<'a>>,
+        admit: Option<&'a str>,
+    ) -> BackendFuture<'a, Result<SwitchWorkload, &'static str>> {
+        Box::pin(async move {
+            let mut current = self.current.lock().await;
+            self.discover(&mut current).await?;
+            let Some(owned) = current.as_ref() else {
+                return if admit.is_none() {
+                    Ok(SwitchWorkload::Inactive)
+                } else {
+                    Err("switch_identity_not_verified")
+                };
+            };
+            let profile = &owned.plan.profile.id;
+            if profiles.is_some_and(|allowed| !allowed.includes(profile)) {
+                return Err("switch_unexpected_owned_profile");
+            }
+            let state = self.client.state_created(&owned.container).await?;
+            let workload = if state != CreatedState::Running {
+                SwitchWorkload::Unready(profile.clone())
+            } else {
+                match self
+                    .client
+                    .verify_running_identity(
+                        &owned.container,
+                        &self.policy_snapshot()?,
+                        &owned.plan,
+                        &self.probe,
+                    )
+                    .await
+                {
+                    Ok(()) => SwitchWorkload::Ready(profile.clone()),
+                    Err("provider_identity_mismatch") => SwitchWorkload::Unready(profile.clone()),
+                    Err(_) => SwitchWorkload::Starting(profile.clone()),
+                }
+            };
+            if let Some(expected) = admit {
+                if !matches!(&workload, SwitchWorkload::Ready(active) if active == expected) {
+                    return Err("switch_identity_not_verified");
+                }
+                self.gateway.resume().await?;
+            }
+            Ok(workload)
+        })
+    }
+
+    fn load_for_switch(
+        &self,
+        command: Command,
+        timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            tokio::time::timeout(timeout, self.execute_command(command, false))
+                .await
+                .map_err(|_| "podman_operation_deadline")?
+        })
+    }
+}
+
 impl Orchestrator for PodmanBackend {
     fn simulated(&self) -> bool {
         false
+    }
+
+    fn switch_recovery(&self) -> Option<&dyn SwitchRecovery> {
+        Some(self)
     }
 
     fn hub_discovery_enabled(&self) -> bool {
@@ -793,7 +919,8 @@ impl Orchestrator for PodmanBackend {
                     }
                 }
             };
-            sample.host_available_bytes = std::fs::read_to_string("/proc/meminfo")
+            sample.host_available_bytes = self
+                .read_meminfo()
                 .ok()
                 .and_then(|text| memory_available(&text));
             sample.host_memory_pressure_percent = std::fs::read_to_string("/proc/pressure/memory")
@@ -878,7 +1005,7 @@ impl Orchestrator for PodmanBackend {
         timeout: Duration,
     ) -> BackendFuture<'_, Result<(), &'static str>> {
         Box::pin(async move {
-            tokio::time::timeout(timeout, self.execute(command))
+            tokio::time::timeout(timeout, self.execute_command(command, true))
                 .await
                 .map_err(|_| "podman_operation_deadline")?
         })
@@ -997,6 +1124,17 @@ mod tests {
             memory_available("MemAvailable: 1 kB\nMemAvailable: 2 kB\n"),
             None
         );
+        assert_eq!(
+            meminfo_bytes("MemTotal: 16 kB\nMemAvailable: 1 kB\n", "MemTotal:"),
+            Some(16 * 1024)
+        );
+        for invalid in [
+            "MemAvailable: 16 kB\n",
+            "MemTotal: 16 kB\nMemTotal: 17 kB\n",
+            "MemTotal: 18446744073709551615 kB\n",
+        ] {
+            assert_eq!(meminfo_bytes(invalid, "MemTotal:"), None);
+        }
         assert_eq!(
             memory_pressure("some avg10=1.25 avg60=0.00 avg300=0.00 total=1\n"),
             Some(1.25)
@@ -1326,11 +1464,15 @@ mod tests {
         spec: Option<serde_json::Value>,
         running: bool,
         stopped: bool,
-        fail_start: bool,
+        fail_starts: usize,
         lose_start_response: bool,
+        hold_start_reply: Option<tokio::sync::oneshot::Sender<()>>,
+        hold_remove_reply: Option<tokio::sync::oneshot::Sender<()>>,
         exit_after_start: bool,
+        creates: usize,
         starts: usize,
         stops: usize,
+        meminfo_on_remove: Option<(PathBuf, u64)>,
         network_changed: bool,
         endpoint_changed: bool,
     }
@@ -1344,6 +1486,7 @@ mod tests {
         let body = to_bytes(request.into_body(), 1_048_576).await.unwrap();
         let mut state = state.lock().await;
         let id = "a".repeat(64);
+        let mut held_reply = None;
         let (status, body) = if method == "GET" && path == "/_ping" {
             (StatusCode::OK, "OK".to_string())
         } else if method == "GET"
@@ -1356,6 +1499,7 @@ mod tests {
         } else if method == "POST" && path == "/v4.0.0/libpod/containers/create" {
             assert!(state.spec.is_none());
             state.spec = Some(serde_json::from_slice(&body).unwrap());
+            state.creates += 1;
             state.running = false;
             state.stopped = false;
             (
@@ -1379,14 +1523,15 @@ mod tests {
             };
             (StatusCode::OK, serde_json::json!({"Id":id, "ImageDigest":digest, "State":{"Status":if state.running {"running"} else if state.stopped {"exited"} else {"created"}, "Running":state.running}, "Config":{"Entrypoint":spec["entrypoint"], "Cmd":spec["command"], "Labels":spec["labels"]}, "Mounts":mounts, "HostConfig":{"Privileged":false, "ReadonlyRootfs":true, "NetworkMode":if private {"bridge"} else {"pasta"}, "SecurityOpt":["no-new-privileges"], "CapAdd":[], "PortBindings":bindings},"NetworkSettings":{"Networks":networks}}).to_string())
         } else if method == "POST" && path == format!("/v4.0.0/libpod/containers/{id}/start") {
-            if state.fail_start {
-                state.fail_start = false;
+            if state.fail_starts > 0 {
+                state.fail_starts -= 1;
                 (StatusCode::INTERNAL_SERVER_ERROR, String::new())
             } else {
                 state.running = !state.exit_after_start;
                 state.stopped = state.exit_after_start;
                 state.exit_after_start = false;
                 state.starts += 1;
+                held_reply = state.hold_start_reply.take();
                 if state.lose_start_response {
                     state.lose_start_response = false;
                     (StatusCode::INTERNAL_SERVER_ERROR, String::new())
@@ -1403,10 +1548,20 @@ mod tests {
         } else if method == "DELETE" && path == format!("/v4.0.0/libpod/containers/{id}") {
             assert!(!state.running);
             state.spec = None;
+            if let Some((path, available_gib)) = state.meminfo_on_remove.take() {
+                write_fixture_meminfo(&path, available_gib);
+            }
+            held_reply = state.hold_remove_reply.take();
             (StatusCode::OK, serde_json::json!([{"Id":id}]).to_string())
         } else {
             panic!("unexpected fixture request: {method} {path}")
         };
+        drop(state);
+        if let Some(held_reply) = held_reply {
+            held_reply.send(()).unwrap();
+            // The API accepted the operation. The controller never saw its reply.
+            std::future::pending::<()>().await;
+        }
         Response::builder()
             .status(status)
             .body(Body::from(body))
@@ -1415,15 +1570,165 @@ mod tests {
 
     #[tokio::test]
     async fn offline_lifecycle_recovers_after_restart_and_failed_start() {
-        lifecycle_fixture(false).await;
+        lifecycle_fixture(FixtureCase::Loopback).await;
     }
 
     #[tokio::test]
     async fn private_network_lifecycle_recovers_and_fails_closed() {
-        lifecycle_fixture(true).await;
+        lifecycle_fixture(FixtureCase::PrivateNetwork).await;
     }
 
-    async fn lifecycle_fixture(private: bool) {
+    #[tokio::test]
+    async fn memory_switch_checks_capacity_before_drain_and_headroom_after_unload() {
+        lifecycle_fixture(FixtureCase::Memory).await;
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum FixtureCase {
+        Loopback,
+        PrivateNetwork,
+        Memory,
+    }
+
+    async fn proxy_status(address: SocketAddr) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    async fn finished(engine: &crate::engine::Engine, id: i64) -> crate::store::Job {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let job = engine.store().unwrap().job_log(id).unwrap().unwrap().0;
+                if ["succeeded", "failed", "cancelled"].contains(&job.phase.as_str()) {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("job timed out")
+    }
+
+    fn write_fixture_meminfo(path: &std::path::Path, available_gib: u64) {
+        const KIB_PER_GIB: u64 = 1024 * 1024;
+        std::fs::write(
+            path,
+            format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                16 * KIB_PER_GIB,
+                available_gib * KIB_PER_GIB,
+            ),
+        )
+        .unwrap();
+    }
+
+    async fn assert_memory_switch_contract(
+        engine: &crate::engine::Engine,
+        api: &Mutex<PodmanFixture>,
+        drains: &std::sync::atomic::AtomicUsize,
+        proxy: SocketAddr,
+        meminfo: &std::path::Path,
+    ) {
+        let activate = |key: &str, id: &str| {
+            let action = crate::domain::Action::Activate { profile: id.into() };
+            let crate::store::Enqueue::Accepted(job) =
+                engine.store().unwrap().enqueue(key, &action).unwrap()
+            else {
+                panic!("activation was not accepted");
+            };
+            engine.notice.notify_one();
+            job
+        };
+        let mutating_calls = |state: &PodmanFixture| (state.creates, state.starts, state.stops);
+        // With overhead and reserve, A needs 8 GiB, B needs 13 GiB,
+        // and the oversized profile needs 17 GiB on this 16 GiB host.
+        let a = activate("memory-start-a", "fixture");
+        assert_eq!(finished(engine, a).await.phase, "succeeded");
+        write_fixture_meminfo(meminfo, 6);
+
+        let before = mutating_calls(&*api.lock().await);
+        let drains_before = drains.load(Ordering::Relaxed);
+        let impossible = activate("memory-impossible", "too-large");
+        let rejected = finished(engine, impossible).await;
+        assert_eq!(rejected.phase, "failed");
+        assert_eq!(
+            rejected.error.as_deref(),
+            Some("insufficient_memory_capacity")
+        );
+        assert_eq!(drains.load(Ordering::Relaxed), drains_before);
+        assert_eq!(mutating_calls(&*api.lock().await), before);
+        {
+            let store = engine.store().unwrap();
+            assert!(store.pending_switch().unwrap().is_none());
+            let deployment = store.deployment().unwrap();
+            assert_eq!(deployment.active.as_deref(), Some("fixture"));
+            assert_eq!(deployment.desired.as_deref(), Some("fixture"));
+        }
+        let serving_a = proxy_status(proxy).await;
+        assert!(serving_a.starts_with("HTTP/1.1 200") && serving_a.contains(r#""id":"fixture""#));
+
+        // The gateway starts with only 6 GiB available. The backend publishes
+        // 14 GiB to the same meminfo file when the old container is removed.
+        api.lock().await.meminfo_on_remove = Some((meminfo.into(), 14));
+        let fits = activate("memory-fits-after-unload", "replacement");
+        assert_eq!(finished(engine, fits).await.phase, "succeeded");
+        assert!(drains.load(Ordering::Relaxed) > drains_before);
+        assert_eq!(
+            mutating_calls(&*api.lock().await),
+            (before.0 + 1, before.1 + 1, before.2 + 1)
+        );
+        let serving_b = proxy_status(proxy).await;
+        assert!(
+            serving_b.starts_with("HTTP/1.1 200") && serving_b.contains(r#""id":"switch-target""#)
+        );
+
+        let a = activate("memory-reset-a", "fixture");
+        assert_eq!(finished(engine, a).await.phase, "succeeded");
+        write_fixture_meminfo(meminfo, 6);
+        api.lock().await.meminfo_on_remove = Some((meminfo.into(), 9));
+        let before = mutating_calls(&*api.lock().await);
+        let pressured = activate("memory-competing-use", "replacement");
+        let failed = finished(engine, pressured).await;
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("insufficient_memory_headroom")
+        );
+        // The only create is the rollback. B was refused before creation.
+        assert_eq!(
+            mutating_calls(&*api.lock().await),
+            (before.0 + 1, before.1 + 1, before.2 + 1)
+        );
+        {
+            let store = engine.store().unwrap();
+            let deployment = store.deployment().unwrap();
+            assert_eq!(deployment.active.as_deref(), Some("fixture"));
+            assert_eq!(deployment.last_failure.as_deref(), failed.error.as_deref());
+            let (_, events) = store.job_log(pressured).unwrap().unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.event == "insufficient_memory_headroom")
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.event == "previous_profile_restored")
+            );
+        }
+        let restored_a = proxy_status(proxy).await;
+        assert!(restored_a.starts_with("HTTP/1.1 200") && restored_a.contains(r#""id":"fixture""#));
+    }
+
+    async fn lifecycle_fixture(case: FixtureCase) {
+        let private = case == FixtureCase::PrivateNetwork;
         let root =
             std::env::temp_dir().join(format!("strix-lifecycle-{}", crate::random().unwrap()));
         std::fs::create_dir(&root).unwrap();
@@ -1442,6 +1747,17 @@ mod tests {
         model.files[0].path = "model.gguf".into();
         runtime.adapter = Adapter::AiBoxGgufV1;
         runtime.formats = vec![Format::Gguf];
+        if case == FixtureCase::Memory {
+            runtime.parameters.insert(
+                "memory_gib".into(),
+                crate::domain::Parameter {
+                    label: "Memory estimate".into(),
+                    min: 1,
+                    max: 16,
+                    default: 5,
+                },
+            );
+        }
         let profile = Profile {
             schema: 1,
             id: "fixture".into(),
@@ -1471,8 +1787,25 @@ mod tests {
         let provider = provider_listener.local_addr().unwrap();
         let valid_identity = Arc::new(AtomicBool::new(true));
         let identity = valid_identity.clone();
+        let api_state = Arc::new(Mutex::new(PodmanFixture::default()));
+        let serving = api_state.clone();
         let provider_app = Router::new().route("/health", axum::routing::get(|| async { Json(serde_json::json!({"status":"ok"})) }))
-            .route("/v1/models", axum::routing::get(move || { let identity = identity.clone(); async move { Json(serde_json::json!({"data":[{"id":if identity.load(Ordering::Acquire) {"fixture"} else {"wrong"}}]})) } }))
+            .route("/v1/models", axum::routing::get(move || {
+                let (identity, serving) = (identity.clone(), serving.clone());
+                async move {
+                    let state = serving.lock().await;
+                    let alias = if identity.load(Ordering::Acquire) {
+                        state.spec.as_ref()
+                            .and_then(|spec| spec["command"].as_array())
+                            .and_then(|args| args.windows(2).find(|pair| pair[0] == "--alias"))
+                            .and_then(|pair| pair[1].as_str())
+                            .unwrap_or("fixture")
+                    } else {
+                        "wrong"
+                    };
+                    Json(serde_json::json!({"data":[{"id":alias}]}))
+                }
+            }))
             .route("/metrics", axum::routing::get(|| async { "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n" }))
             .route("/v1/chat/completions", axum::routing::post(|| async { ([("content-type", "text/event-stream")], "data: {\"model\":\"fixture\",\"choices\":[{\"delta\":{\"content\":\"discarded\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n") }));
         let provider_task =
@@ -1482,13 +1815,26 @@ mod tests {
         let control_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let control = control_listener.local_addr().unwrap();
         let gate = Arc::new(crate::gateway::AdmissionGate::initially_closed());
+        let drains = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_drains = drains.clone();
         let control_app = crate::gateway::control_router_with_benchmark(
             gate.clone(),
             "a".repeat(64),
             provider,
             serving_key.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .layer(axum::middleware::from_fn(
+            move |request: Request<Body>, next: axum::middleware::Next| {
+                let observed_drains = observed_drains.clone();
+                async move {
+                    if request.uri().path() == "/v1/drain" {
+                        observed_drains.fetch_add(1, Ordering::Relaxed);
+                    }
+                    next.run(request).await
+                }
+            },
+        ));
         let control_task =
             tokio::spawn(async move { axum::serve(control_listener, control_app).await.unwrap() });
         let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1496,22 +1842,8 @@ mod tests {
         let proxy = crate::gateway::router(gate, provider).unwrap();
         let proxy_task =
             tokio::spawn(async move { axum::serve(proxy_listener, proxy).await.unwrap() });
-        async fn proxy_status(address: SocketAddr) -> String {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            stream
-                .write_all(
-                    b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-            let mut response = Vec::new();
-            stream.read_to_end(&mut response).await.unwrap();
-            String::from_utf8(response).unwrap()
-        }
         let socket = root.join("api.sock");
         let api_listener = UnixListener::bind(&socket).unwrap();
-        let api_state = Arc::new(Mutex::new(PodmanFixture::default()));
         let api_app = Router::new()
             .fallback(any(podman_api))
             .with_state(api_state.clone());
@@ -1519,7 +1851,12 @@ mod tests {
             tokio::spawn(async move { axum::serve(api_listener, api_app).await.unwrap() });
         let mut broken = profile.clone();
         broken.id = "broken".into();
-        let config = Config {
+        broken.alias = "switch-target".into();
+        if case == FixtureCase::Memory {
+            broken.id = "replacement".into();
+            broken.settings.insert("memory_gib".into(), 10);
+        }
+        let mut config = Config {
             socket,
             installation_id: "fixture".into(),
             artifact_store: store,
@@ -1570,6 +1907,52 @@ mod tests {
                 },
             ],
         };
+        let cleanup = || {
+            api_task.abort();
+            provider_task.abort();
+            control_task.abort();
+            proxy_task.abort();
+            std::fs::remove_dir_all(&root).unwrap();
+        };
+        if case == FixtureCase::Memory {
+            let mut oversized = config.plans[1].clone();
+            oversized.profile.id = "too-large".into();
+            oversized.profile.alias = "too-large".into();
+            oversized.profile.settings.insert("memory_gib".into(), 14);
+            config.plans.push(oversized);
+            config.runtime_overhead_bytes = 1024 * 1024 * 1024;
+            let path = root.join("meminfo");
+            write_fixture_meminfo(&path, 14);
+            let mut backend = PodmanBackend::new(config.clone()).unwrap();
+            backend.meminfo_fixture = Some(path.clone());
+            backend
+                .import(model.clone(), Box::pin(std::future::pending()))
+                .await
+                .unwrap();
+            let engine = crate::engine::Engine::with_backend(
+                crate::store::Store::open(&root.join("state.sqlite"), true).unwrap(),
+                Arc::new(backend),
+                Catalog {
+                    models: vec![model.clone()],
+                    runtimes: vec![runtime.clone()],
+                },
+            )
+            .unwrap();
+            {
+                let mut db = engine.store().unwrap();
+                for plan in &config.plans {
+                    assert!(db.save_profile(&plan.profile).unwrap());
+                }
+                db.mark_imported(&model.reference).unwrap();
+            }
+            let worker = tokio::spawn(engine.clone().work());
+            assert_memory_switch_contract(&engine, &api_state, &drains, proxy_address, &path).await;
+            worker.abort();
+            let _ = worker.await;
+            drop(engine);
+            cleanup();
+            return;
+        }
         let command = |load: bool| {
             if load {
                 Command::Load {
@@ -1610,7 +1993,7 @@ mod tests {
         assert_eq!(observed.active_profile.as_deref(), Some("fixture"));
         assert!(journal.join("podman-ownership.json").is_file());
         drop(backend);
-        let mut restarted = PodmanBackend::new(config).unwrap();
+        let mut restarted = PodmanBackend::new(config.clone()).unwrap();
         if private {
             restarted.probe.route_fixture(provider);
         }
@@ -1688,7 +2071,7 @@ mod tests {
             .unwrap();
         assert_eq!(restarted.sample().await.unwrap().backend_status, "inactive");
         assert!(!journal.join("podman-ownership.json").exists());
-        api_state.lock().await.fail_start = true;
+        api_state.lock().await.fail_starts = 1;
         assert!(restarted.execute(command(true)).await.is_err());
         assert_eq!(restarted.sample().await.unwrap().backend_status, "loading");
         restarted
@@ -1722,19 +2105,6 @@ mod tests {
                 _ => panic!("job rejected"),
             }
         };
-        async fn finished(engine: &crate::engine::Engine, id: i64) -> crate::store::Job {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let job = engine.store().unwrap().job_log(id).unwrap().unwrap().0;
-                    if ["succeeded", "failed", "cancelled"].contains(&job.phase.as_str()) {
-                        return job;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("job timed out")
-        }
         let first = enqueue(
             "fixture-first",
             crate::domain::Action::Activate {
@@ -1748,7 +2118,7 @@ mod tests {
         assert_eq!(benchmarks.len(), 1);
         assert_eq!(benchmarks[0].output_tokens, Some(7));
         assert!(benchmarks[0].energy.is_none());
-        api_state.lock().await.fail_start = true;
+        api_state.lock().await.fail_starts = 1;
         crate::engine::lifecycle_contract::failed_switch_restores(
             &engine,
             "fixture",
@@ -1831,11 +2201,215 @@ mod tests {
         worker.abort();
         let _ = worker.await;
         drop(engine);
-        api_task.abort();
-        provider_task.abort();
-        control_task.abort();
-        proxy_task.abort();
-        std::fs::remove_dir_all(root).unwrap();
+
+        let restart_controller = || {
+            let mut backend = PodmanBackend::new(config.clone()).unwrap();
+            if private {
+                backend.probe.route_fixture(provider);
+            }
+            let engine = crate::engine::Engine::with_backend(
+                crate::store::Store::open(&root.join("state.sqlite"), true).unwrap(),
+                Arc::new(backend),
+                Catalog {
+                    models: vec![model.clone()],
+                    runtimes: vec![runtime.clone()],
+                },
+            )
+            .unwrap();
+            let worker = tokio::spawn(engine.clone().work());
+            (engine, worker)
+        };
+        let activate = |engine: &crate::engine::Engine, key: &str, profile: &str| {
+            let action = crate::domain::Action::Activate {
+                profile: profile.into(),
+            };
+            let crate::store::Enqueue::Accepted(id) =
+                engine.store().unwrap().enqueue(key, &action).unwrap()
+            else {
+                panic!("activation was not accepted")
+            };
+            engine.notice.notify_one();
+            id
+        };
+
+        let (engine, worker) = restart_controller();
+        let job = activate(&engine, "recovery-initial", "fixture");
+        assert_eq!(finished(&engine, job).await.phase, "succeeded");
+        let (held, removed) = tokio::sync::oneshot::channel();
+        api_state.lock().await.hold_remove_reply = Some(held);
+        let job = activate(&engine, "removed-before-reply", "broken");
+        tokio::time::timeout(Duration::from_secs(10), removed)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let intent = engine.store().unwrap().pending_switch().unwrap().unwrap();
+            assert_eq!(intent.job, job);
+            assert_eq!(intent.target, "broken");
+            assert_eq!(intent.previous.as_deref(), Some("fixture"));
+        }
+        assert!(journal.join("podman-ownership.json").exists());
+        assert!(api_state.lock().await.spec.is_none());
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        drop(engine);
+
+        // On the private-network run, make B fail so recovery verifies A instead.
+        api_state.lock().await.fail_starts = usize::from(private);
+        let starts = api_state.lock().await.starts;
+        let (engine, worker) = restart_controller();
+        assert_eq!(activate(&engine, "removed-before-reply", "broken"), job);
+        let recovered = finished(&engine, job).await;
+        let (active, alias) = if private {
+            assert_eq!(recovered.phase, "failed");
+            assert_eq!(recovered.error.as_deref(), Some("podman_unavailable"));
+            ("fixture", "fixture")
+        } else {
+            assert_eq!(recovered.phase, "succeeded");
+            ("broken", "switch-target")
+        };
+        assert_eq!(api_state.lock().await.starts, starts + 1);
+        let deployment = engine.store().unwrap().deployment().unwrap();
+        assert_eq!(deployment.active.as_deref(), Some(active));
+        let response = proxy_status(proxy_address).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains(alias));
+        let (held, started) = tokio::sync::oneshot::channel();
+        api_state.lock().await.hold_start_reply = Some(held);
+        let target = if active == "fixture" {
+            "broken"
+        } else {
+            "fixture"
+        };
+        let job = activate(&engine, "started-before-reply", target);
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(api_state.lock().await.running);
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        drop(engine);
+
+        let (starts, stops) = {
+            let state = api_state.lock().await;
+            (state.starts, state.stops)
+        };
+        let (engine, worker) = restart_controller();
+        assert_eq!(activate(&engine, "started-before-reply", target), job);
+        assert_eq!(finished(&engine, job).await.phase, "succeeded");
+        assert_eq!(
+            engine
+                .store()
+                .unwrap()
+                .deployment()
+                .unwrap()
+                .active
+                .as_deref(),
+            Some(target)
+        );
+        {
+            let state = api_state.lock().await;
+            assert_eq!((state.starts, state.stops), (starts, stops));
+        }
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        let (held, started) = tokio::sync::oneshot::channel();
+        api_state.lock().await.hold_start_reply = Some(held);
+        let job = activate(&engine, "uncertain-ownership", active);
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .unwrap()
+            .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        drop(engine);
+
+        let original_label = {
+            let mut state = api_state.lock().await;
+            let label = &mut state.spec.as_mut().unwrap()["labels"]["io.strix-manager.operation"];
+            std::mem::replace(label, serde_json::json!("f".repeat(32)))
+        };
+        let (engine, worker) = restart_controller();
+        assert_eq!(activate(&engine, "uncertain-ownership", active), job);
+        let failed = finished(&engine, job).await;
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("switch_recovery_inspect_backend")
+        );
+        assert!(
+            engine
+                .store()
+                .unwrap()
+                .deployment()
+                .unwrap()
+                .active
+                .is_none()
+        );
+        assert!(api_state.lock().await.running);
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        worker.abort();
+        let _ = worker.await;
+        drop(engine);
+
+        api_state.lock().await.spec.as_mut().unwrap()["labels"]["io.strix-manager.operation"] =
+            original_label;
+        let (engine, worker) = restart_controller();
+        assert_eq!(engine.snapshot().await.backend_status, "unavailable");
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        // A fresh explicit activation can clear the fence after ownership is repaired.
+        let repaired = activate(&engine, "explicit-repair", active);
+        assert_ne!(job, repaired);
+        assert_eq!(finished(&engine, repaired).await.phase, "succeeded");
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        api_state.lock().await.fail_starts = 2;
+        let job = activate(&engine, "both-starts-failed", target);
+        let failed = finished(&engine, job).await;
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("switch_recovery_inspect_backend")
+        );
+        {
+            let state = api_state.lock().await;
+            assert_eq!(state.fail_starts, 0);
+            assert!(!state.running);
+        }
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        worker.abort();
+        let _ = worker.await;
+        drop(engine);
+        cleanup();
     }
 
     #[tokio::test]

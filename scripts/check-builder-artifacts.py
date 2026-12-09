@@ -21,6 +21,9 @@ def image_hashes(path):
         [descriptor] = [item for item in index['manifests']
                         if item['mediaType'] == 'application/vnd.oci.image.manifest.v1+json']
         manifest = json.load(archive.extractfile('blobs/sha256/' + descriptor['digest'][7:]))
+        config = json.load(archive.extractfile('blobs/sha256/' + manifest['config']['digest'][7:]))['config']
+        if config.get('Entrypoint') != ['/strix-manager'] or config.get('Cmd'):
+            raise ValueError('manager image must accept console and controller arguments at its entry point')
         results = {name: None for name in names}
         for layer in manifest['layers']:
             replacements = {}
@@ -53,7 +56,7 @@ def file_hash(path):
 
 if len(sys.argv) == 3 and sys.argv[1] == '--image-only':
     image_hashes(sys.argv[2])
-    print('PASS: image contains all required console, gateway and admission executables')
+    print('PASS: image contains the manager, gateway and admission executables and accepts role arguments')
 else:
     console, builder_console, builder_gateway, builder_admission, helper, builder_helper = sys.argv[1:]
     hashes = image_hashes(console)

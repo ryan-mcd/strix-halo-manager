@@ -38,6 +38,14 @@ pub struct Deployment {
 
 pub struct Store(Connection);
 
+pub(crate) struct SwitchIntent {
+    pub job: i64,
+    pub backend: String,
+    pub target: String,
+    pub previous: Option<String>,
+    pub failure: Option<String>,
+}
+
 fn parse<T: DeserializeOwned>(data: String) -> rusqlite::Result<T> {
     serde_json::from_str(&data).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
@@ -50,7 +58,7 @@ impl Store {
         db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA journal_size_limit = 4194304; PRAGMA wal_autocheckpoint = 64; PRAGMA foreign_keys = ON;")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 1 {
+        if version > 2 {
             return Err(io::Error::other("database schema is newer than this binary").into());
         }
         if version == 0 {
@@ -58,14 +66,24 @@ impl Store {
             tx.execute_batch(include_str!("migration-v1.sql"))?;
             tx.commit()?;
         }
+        if version < 2 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!("migration-v2.sql"))?;
+            tx.commit()?;
+        }
         db.execute_batch("PRAGMA max_page_count = 24576;")?;
         if recover {
             let tx = db.transaction()?;
             let timestamp = now();
+            tx.execute(
+                "UPDATE deployment SET active=NULL WHERE singleton=1 AND EXISTS (SELECT 1 FROM switch_intent)",
+                [],
+            )?;
             if tx.execute(
                 "INSERT INTO audit(timestamp,role,event,job)
                  SELECT ?1,'system','interrupted_reconcile_host',id FROM jobs
-                 WHERE phase NOT IN ('queued','succeeded','failed','cancelled')",
+                 WHERE phase NOT IN ('queued','succeeded','failed','cancelled')
+                   AND id NOT IN (SELECT job FROM switch_intent)",
                 [timestamp],
             )? > 0
             {
@@ -73,11 +91,12 @@ impl Store {
                     "UPDATE deployment SET active=NULL, last_failure='interrupted_reconcile_host'
                      WHERE singleton=1 AND EXISTS (
                          SELECT 1 FROM jobs WHERE phase NOT IN ('queued','succeeded','failed','cancelled')
+                         AND id NOT IN (SELECT job FROM switch_intent)
                          AND json_extract(action,'$.action') IN ('activate','stop','rollback')
                      )",
                     [],
                 )?;
-                tx.execute("UPDATE jobs SET phase='failed', error='interrupted_reconcile_host', updated=?1 WHERE phase NOT IN ('queued','succeeded','failed','cancelled')", [timestamp])?;
+                tx.execute("UPDATE jobs SET phase='failed', error='interrupted_reconcile_host', updated=?1 WHERE phase NOT IN ('queued','succeeded','failed','cancelled') AND id NOT IN (SELECT job FROM switch_intent)", [timestamp])?;
                 audit(&tx, "system", "recovered", None)?;
             }
             tx.commit()?;
@@ -299,13 +318,18 @@ impl Store {
 
     pub fn phase(&mut self, id: i64, phase: &str, error: Option<&str>) -> Result<()> {
         let tx = self.0.transaction()?;
-        tx.execute(
-            "UPDATE jobs SET phase=?2, error=?3, updated=?4 WHERE id=?1",
-            params![id, phase, error, now()],
+        let terminal = matches!(phase, "succeeded" | "failed" | "cancelled");
+        let modified = tx.execute(
+            "UPDATE jobs SET phase=?2, error=?3, updated=?4 WHERE id=?1
+                AND phase NOT IN ('succeeded','failed','cancelled')
+                AND (NOT ?5 OR id NOT IN (SELECT job FROM switch_intent))",
+            params![id, phase, error, now(), terminal],
         )?;
-        audit(&tx, "system", phase, Some(id))?;
-        if matches!(phase, "succeeded" | "failed" | "cancelled") {
-            tx.execute("DELETE FROM jobs WHERE id < (SELECT COALESCE(MAX(id),0)-4096 FROM jobs) AND phase IN ('succeeded','failed','cancelled') AND updated < ?1", [now()-86_400])?;
+        if modified != 0 {
+            audit(&tx, "system", phase, Some(id))?;
+            if terminal {
+                prune_jobs(&tx)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -334,8 +358,7 @@ impl Store {
     }
 
     pub fn ready(&mut self, profile: &str) -> Result<()> {
-        self.0.execute("UPDATE deployment SET active=?1, desired=?1, previous_good=CASE WHEN last_good IS NOT ?1 THEN last_good ELSE previous_good END, last_good=?1, last_failure=NULL WHERE singleton=1", [profile])?;
-        Ok(())
+        mark_ready(&self.0, profile)
     }
 
     pub fn failed_switch(&mut self, restored: Option<&str>, code: &'static str) -> Result<()> {
@@ -343,6 +366,89 @@ impl Store {
             "UPDATE deployment SET desired=?1, active=?1, last_failure=?2 WHERE singleton=1",
             params![restored, code],
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_switch(&mut self, intent: &SwitchIntent) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "INSERT INTO switch_intent(singleton,job,backend,target,previous) VALUES (1,?1,?2,?3,?4)",
+            params![intent.job, intent.backend, intent.target, intent.previous],
+        )?;
+        tx.execute(
+            "UPDATE deployment SET desired=?1 WHERE singleton=1",
+            [&intent.target],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_switch(&self) -> Result<Option<SwitchIntent>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT job,backend,target,previous,failure FROM switch_intent WHERE singleton=1",
+                [],
+                |row| {
+                    Ok(SwitchIntent {
+                        job: row.get(0)?,
+                        backend: row.get(1)?,
+                        target: row.get(2)?,
+                        previous: row.get(3)?,
+                        failure: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn switch_admission_held(&self) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT switch_fenced OR EXISTS (SELECT 1 FROM switch_intent) FROM deployment WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn record_switch_failure(&mut self, job: i64, error: &str) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "UPDATE switch_intent SET failure=?2 WHERE job=?1",
+            params![job, error],
+        )?;
+        audit(&tx, "system", error, Some(job))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn complete_switch(
+        &mut self,
+        intent: &SwitchIntent,
+        ready: Option<&str>,
+        failure: Option<&str>,
+        fenced: bool,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let phase = if let Some(failure) = failure {
+            tx.execute(
+                "UPDATE deployment SET active=?1, desired=?1, last_failure=?2, switch_fenced=?3 WHERE singleton=1",
+                params![ready, failure, fenced],
+            )?;
+            "failed"
+        } else {
+            mark_ready(&tx, &intent.target)?;
+            "succeeded"
+        };
+        if tx.execute("DELETE FROM switch_intent WHERE job=?1", [intent.job])? != 1 {
+            return Err(io::Error::other("switch intent is missing").into());
+        }
+        tx.execute(
+            "UPDATE jobs SET phase=?2, error=?3, updated=?4 WHERE id=?1",
+            params![intent.job, phase, failure, now()],
+        )?;
+        audit(&tx, "system", phase, Some(intent.job))?;
+        prune_jobs(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -440,6 +546,25 @@ fn read_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         updated: row.get(5)?,
         cancel: row.get(6)?,
     })
+}
+
+fn mark_ready(db: &Connection, profile: &str) -> Result<()> {
+    db.execute(
+        "UPDATE deployment SET active=?1, desired=?1,
+            previous_good=CASE WHEN last_good IS NOT ?1 THEN last_good ELSE previous_good END,
+            last_good=?1, last_failure=NULL, switch_fenced=0 WHERE singleton=1",
+        [profile],
+    )?;
+    Ok(())
+}
+
+fn prune_jobs(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "DELETE FROM jobs WHERE id < (SELECT COALESCE(MAX(id),0)-4096 FROM jobs)
+        AND phase IN ('succeeded','failed','cancelled') AND updated < ?1",
+        [now() - 86_400],
+    )?;
+    Ok(())
 }
 
 fn audit(tx: &Transaction<'_>, role: &str, event: &str, job: Option<i64>) -> rusqlite::Result<()> {

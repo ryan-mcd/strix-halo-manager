@@ -806,8 +806,19 @@ impl PodmanClient {
             self.recover_pending(directory, policy, &plan, &config)
                 .await?
         } else {
-            self.recover_ownership(directory, policy, &plan, &config)
-                .await?
+            let recorded = self.recorded_container(directory, policy, &plan, &config)?;
+            let inventory = self.inventory().await?;
+            match managed_candidate(&inventory, installation_id)? {
+                Some(candidate) if candidate.id == recorded.id => {}
+                None if !inventory.iter().any(|entry| entry.id == recorded.id) => {
+                    // The remove may have completed before its reply was lost.
+                    self.retire_ownership(&recorded, directory).await?;
+                    return Ok(ReconciledContainer::Inactive);
+                }
+                _ => return Err("podman_journal_mismatch"),
+            }
+            verify_artifacts(policy, &plan, &config).await?;
+            recorded
         };
         let inventory = self.inventory().await?;
         let candidate = managed_candidate(&inventory, installation_id)?
@@ -925,6 +936,19 @@ impl PodmanClient {
         plan: &crate::orchestration::ApprovedPlan,
         config: &PodmanLaunchConfig,
     ) -> Result<CreatedContainer, &'static str> {
+        let container = self.recorded_container(directory, policy, plan, config)?;
+        verify_artifacts(policy, plan, config).await?;
+        self.state_created(&container).await?;
+        Ok(container)
+    }
+
+    fn recorded_container(
+        &self,
+        directory: &Path,
+        policy: &crate::orchestration::ApprovalPolicy,
+        plan: &crate::orchestration::ApprovedPlan,
+        config: &PodmanLaunchConfig,
+    ) -> Result<CreatedContainer, &'static str> {
         let mut spec = request_spec(policy, plan, config)?;
         let record = read_ownership(directory)?;
         if let Some(operation) = &record.operation {
@@ -942,16 +966,7 @@ impl PodmanClient {
         {
             return Err("podman_journal_mismatch");
         }
-        let policy = policy.clone();
-        let model = plan.model.clone();
-        let root = config.model_directory.clone();
-        let uid = config.artifact_owner_uid;
-        tokio::task::spawn_blocking(move || {
-            crate::artifacts::verify_approved_files(&policy, &model, &root, uid)
-        })
-        .await
-        .map_err(|_| "artifact_verification_failed")??;
-        let container = CreatedContainer {
+        Ok(CreatedContainer {
             id: record.id,
             socket: self.socket.clone(),
             installation_id: config.installation_id.clone(),
@@ -959,9 +974,7 @@ impl PodmanClient {
             private_network: config.private_network.clone().map(Box::new),
             plan_digest: digest,
             requested_spec: spec,
-        };
-        self.state_created(&container).await?;
-        Ok(container)
+        })
     }
 
     /// Retire a matching ownership record only after Podman reports the exact
@@ -2214,10 +2227,17 @@ mod tests {
                 let operation = spec["labels"]["io.strix-manager.operation"]
                     .as_str()
                     .unwrap();
-                let body = if request_number == 1 {
-                    "[]".into()
-                } else if request_number == 2 || request_number == 6 {
-                    serde_json::json!([{"Id":"a".repeat(64),"Names":["strix-fixture"],"Image":"fixture","State":"created","Labels":{"io.strix-manager.installation":"fixture","io.strix-manager.operation":operation}}]).to_string()
+                let body = if matches!(request_number, 1 | 2 | 5 | 6) {
+                    assert!(
+                        header.starts_with(
+                            "GET /v4.0.0/libpod/containers/json?all=true HTTP/1.1\r\n"
+                        )
+                    );
+                    if request_number == 1 {
+                        "[]".into()
+                    } else {
+                        serde_json::json!([{"Id":"a".repeat(64),"Names":["strix-fixture"],"Image":"fixture","State":"created","Labels":{"io.strix-manager.installation":"fixture","io.strix-manager.operation":operation}}]).to_string()
+                    }
                 } else {
                     assert!(header.starts_with(&format!(
                         "GET /v4.0.0/libpod/containers/{}/json HTTP/1.1\r\n",

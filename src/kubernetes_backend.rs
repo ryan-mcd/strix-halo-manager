@@ -3,7 +3,7 @@
 //! storage, credentials, the gateway path and a private journal volume.
 use crate::{
     domain::Model,
-    engine::{BackendFuture, Orchestrator},
+    engine::{BackendFuture, Orchestrator, SwitchProfiles, SwitchRecovery, SwitchWorkload},
     gateway::ControlClient,
     host::Command,
     kube_import::{ImportJobConfig, WorkerAction},
@@ -518,7 +518,7 @@ impl KubernetesBackend {
         Ok(())
     }
 
-    async fn execute(&self, command: Command) -> Result<(), &'static str> {
+    async fn execute(&self, command: Command, admit_on_load: bool) -> Result<(), &'static str> {
         let _guard = self.serial.lock().await;
         match command {
             Command::Preflight {
@@ -586,7 +586,11 @@ impl KubernetesBackend {
                         .await
                         .is_ok()
                     {
-                        return self.gateway.resume().await;
+                        return if admit_on_load {
+                            self.gateway.resume().await
+                        } else {
+                            Ok(())
+                        };
                     }
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
@@ -629,9 +633,107 @@ impl KubernetesBackend {
     }
 }
 
+impl SwitchRecovery for KubernetesBackend {
+    fn switch_identity(&self) -> String {
+        format!(
+            "kubernetes:{}:{:?}:{}:{}",
+            SocketAddr::new(self.config.api_host, self.config.api_port),
+            self.config.journal,
+            self.config.workload.namespace,
+            self.config.workload.installation,
+        )
+    }
+
+    fn suspend_admission(&self) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(self.gateway.suspend())
+    }
+
+    fn inspect_switch<'a>(
+        &'a self,
+        profiles: Option<SwitchProfiles<'a>>,
+        admit: Option<&'a str>,
+    ) -> BackendFuture<'a, Result<SwitchWorkload, &'static str>> {
+        Box::pin(async move {
+            let _guard = self.serial.lock().await;
+            let deployment = self
+                .client
+                .reconcile_deployment_matching(
+                    &self.config.journal,
+                    &self.policy,
+                    &self.config.workload,
+                    |profile| profiles.is_none_or(|allowed| allowed.includes(profile)),
+                )
+                .await;
+            let workload = match deployment {
+                Err("kubernetes_deletion_pending") => {
+                    self.client
+                        .reconcile_runtime_config_deletion(
+                            &self.config.journal,
+                            &self.policy,
+                            &self.config.workload,
+                        )
+                        .await?;
+                    SwitchWorkload::Deleting
+                }
+                Err(error) => return Err(error),
+                Ok(ReconciledDeployment::Inactive) => {
+                    if !self.inference_dependents_absent().await? {
+                        return Err("kubernetes_workload_exists");
+                    }
+                    SwitchWorkload::Inactive
+                }
+                Ok(ReconciledDeployment::Deleting { .. }) => SwitchWorkload::Deleting,
+                Ok(ReconciledDeployment::Owned { plan, deployment }) => {
+                    let service = self.service(&plan).await?;
+                    match self
+                        .client
+                        .verify_available_identity(
+                            &deployment,
+                            &service,
+                            &self.policy,
+                            &plan,
+                            &self.probe,
+                        )
+                        .await
+                    {
+                        Ok(()) => SwitchWorkload::Ready(plan.profile.id.clone()),
+                        Err("provider_identity_mismatch") => {
+                            SwitchWorkload::Unready(plan.profile.id.clone())
+                        }
+                        Err(_) => SwitchWorkload::Starting(plan.profile.id.clone()),
+                    }
+                }
+            };
+            if let Some(expected) = admit {
+                if !matches!(&workload, SwitchWorkload::Ready(active) if active == expected) {
+                    return Err("switch_identity_not_verified");
+                }
+                self.gateway.resume().await?;
+            }
+            Ok(workload)
+        })
+    }
+
+    fn load_for_switch(
+        &self,
+        command: Command,
+        timeout: Duration,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            tokio::time::timeout(timeout, self.execute(command, false))
+                .await
+                .map_err(|_| "kubernetes_operation_deadline")?
+        })
+    }
+}
+
 impl Orchestrator for KubernetesBackend {
     fn simulated(&self) -> bool {
         false
+    }
+
+    fn switch_recovery(&self) -> Option<&dyn SwitchRecovery> {
+        Some(self)
     }
 
     fn profile_approved(
@@ -697,7 +799,7 @@ impl Orchestrator for KubernetesBackend {
         timeout: Duration,
     ) -> BackendFuture<'_, Result<(), &'static str>> {
         Box::pin(async move {
-            tokio::time::timeout(timeout, self.execute(command))
+            tokio::time::timeout(timeout, self.execute(command, true))
                 .await
                 .map_err(|_| "kubernetes_operation_deadline")?
         })
@@ -837,6 +939,9 @@ mod tests {
     struct FakeApi {
         job: Option<serde_json::Value>,
         deployment: Option<serde_json::Value>,
+        deployment_creates: usize,
+        hold_deployment_delete: Option<tokio::sync::oneshot::Sender<()>>,
+        hold_deployment_create: Option<tokio::sync::oneshot::Sender<()>>,
         service: Option<serde_json::Value>,
         actions: Vec<String>,
         fail_next: bool,
@@ -924,6 +1029,7 @@ mod tests {
                                 .await
                                 .unwrap();
                             let mut state = state.lock().await;
+                            let mut held_reply = None;
                             let (status, value) = if method == "GET"
                                 && path == "/apis/apps/v1/namespaces/strix/deployments/strix-node-1"
                             {
@@ -997,19 +1103,28 @@ mod tests {
                                 assert!(state.deployment.is_none());
                                 let mut object: serde_json::Value =
                                     serde_json::from_slice(&body).unwrap();
-                                object["metadata"]["uid"] = serde_json::json!("deployment-1");
+                                state.deployment_creates += 1;
+                                object["metadata"]["uid"] = serde_json::json!(format!(
+                                    "deployment-{}",
+                                    state.deployment_creates
+                                ));
                                 object["metadata"]["generation"] = serde_json::json!(1);
                                 object["status"] = serde_json::json!({"observedGeneration":1,"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1});
                                 state.deployment = Some(object.clone());
+                                held_reply = state.hold_deployment_create.take();
                                 (StatusCode::CREATED, object)
                             } else if method == "DELETE"
                                 && path == "/apis/apps/v1/namespaces/strix/deployments/strix-node-1"
                             {
                                 let options: serde_json::Value =
                                     serde_json::from_slice(&body).unwrap();
-                                assert_eq!(options["preconditions"]["uid"], "deployment-1");
+                                assert_eq!(
+                                    options["preconditions"]["uid"],
+                                    state.deployment.as_ref().unwrap()["metadata"]["uid"]
+                                );
                                 assert_eq!(options["propagationPolicy"], "Foreground");
                                 state.deployment = None;
+                                held_reply = state.hold_deployment_delete.take();
                                 (StatusCode::OK, serde_json::json!({}))
                             } else if method == "GET"
                                 && path
@@ -1063,6 +1178,11 @@ mod tests {
                             } else {
                                 panic!("unexpected Kubernetes fixture request: {method} {path}")
                             };
+                            drop(state);
+                            if let Some(held_reply) = held_reply {
+                                held_reply.send(()).unwrap();
+                                std::future::pending::<()>().await;
+                            }
                             Ok::<_, Infallible>(
                                 Response::builder()
                                     .status(status)
@@ -1082,6 +1202,7 @@ mod tests {
         config.api_port = port;
         let mut second_plan = config.plans[0].clone();
         second_plan.profile.id = "switch-target".into();
+        second_plan.profile.alias = "switch-target".into();
         config.plans.push(second_plan.clone());
         std::fs::write(&config.gateway_credential, "a".repeat(64)).unwrap();
         std::fs::write(&config.provider_credential, "b".repeat(64)).unwrap();
@@ -1089,9 +1210,26 @@ mod tests {
         let provider_address = provider_listener.local_addr().unwrap();
         let identity = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let provider_identity = identity.clone();
+        let serving = state.clone();
         let provider = axum::Router::new()
             .route("/health", axum::routing::get(|| async { axum::Json(serde_json::json!({"status":"ok"})) }))
-            .route("/v1/models", axum::routing::get(move || { let identity = provider_identity.clone(); async move { axum::Json(serde_json::json!({"data":[{"id":if identity.load(std::sync::atomic::Ordering::Acquire) {"fixture"} else {"wrong"}}]})) } }))
+            .route("/v1/models", axum::routing::get(move || {
+                let (identity, serving) = (provider_identity.clone(), serving.clone());
+                async move {
+                    let state = serving.lock().await;
+                    let alias = if identity.load(std::sync::atomic::Ordering::Acquire) {
+                        state.deployment.as_ref()
+                            .and_then(|object| object.pointer("/spec/template/spec/containers/0/args"))
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|args| args.windows(2).find(|pair| pair[0] == "--alias"))
+                            .and_then(|pair| pair[1].as_str())
+                            .unwrap_or("fixture")
+                    } else {
+                        "wrong"
+                    };
+                    axum::Json(serde_json::json!({"data":[{"id":alias}]}))
+                }
+            }))
             .route("/metrics", axum::routing::get(|| async { "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n" }))
             .route("/v1/chat/completions", axum::routing::post(|| async { ([ ("content-type", "text/event-stream") ], "data: {\"model\":\"fixture\",\"choices\":[{\"delta\":{\"content\":\"discarded\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n") }));
         let provider_task =
@@ -1391,6 +1529,89 @@ mod tests {
         let _ = worker.await;
         drop(engine);
         drop(backend);
+
+        let restart_controller = || {
+            let mut backend = KubernetesBackend::new(config.clone()).unwrap();
+            backend.probe.route_fixture(provider_address);
+            let engine = crate::engine::Engine::with_backend(
+                crate::store::Store::open(&root.join("state.sqlite"), true).unwrap(),
+                Arc::new(backend),
+                Catalog {
+                    models: vec![plan.model.clone()],
+                    runtimes: vec![plan.runtime.clone()],
+                },
+            )
+            .unwrap();
+            let worker = tokio::spawn(engine.clone().work());
+            (engine, worker)
+        };
+        let activate = |engine: &crate::engine::Engine, key: &str, profile: &str| {
+            let action = crate::domain::Action::Activate {
+                profile: profile.into(),
+            };
+            let crate::store::Enqueue::Accepted(id) =
+                engine.store().unwrap().enqueue(key, &action).unwrap()
+            else {
+                panic!("activation was not accepted")
+            };
+            engine.notice.notify_one();
+            id
+        };
+        let (engine, worker) = restart_controller();
+        let job = activate(&engine, "before-delete-restart", "fixture");
+        assert_eq!(finished(&engine, job).await.phase, "succeeded");
+        let (held, deleted) = tokio::sync::oneshot::channel();
+        state.lock().await.hold_deployment_delete = Some(held);
+        let job = activate(&engine, "delete-reply-lost", "switch-target");
+        tokio::time::timeout(Duration::from_secs(10), deleted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state.lock().await.deployment.is_none());
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        drop(engine);
+        let creates = state.lock().await.deployment_creates;
+
+        let (engine, worker) = restart_controller();
+        assert_eq!(activate(&engine, "delete-reply-lost", "switch-target"), job);
+        assert_eq!(finished(&engine, job).await.phase, "succeeded");
+        assert_eq!(state.lock().await.deployment_creates, creates + 1);
+        let response = proxy_status(proxy_address).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains("switch-target"));
+
+        let (held, started) = tokio::sync::oneshot::channel();
+        state.lock().await.hold_deployment_create = Some(held);
+        let job = activate(&engine, "create-reply-lost", "fixture");
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state.lock().await.deployment.is_some());
+        assert!(
+            proxy_status(proxy_address)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        drop(engine);
+        let creates = state.lock().await.deployment_creates;
+
+        let (engine, worker) = restart_controller();
+        assert_eq!(activate(&engine, "create-reply-lost", "fixture"), job);
+        assert_eq!(finished(&engine, job).await.phase, "succeeded");
+        assert_eq!(state.lock().await.deployment_creates, creates);
+        let response = proxy_status(proxy_address).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains("fixture"));
+        worker.abort();
+        let _ = worker.await;
+        drop(engine);
         server.abort();
         provider_task.abort();
         control_task.abort();

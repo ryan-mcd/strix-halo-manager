@@ -44,7 +44,9 @@ jobs:
           bash -n scripts/check-podman-backend.sh scripts/check-podman-private-kube.sh \
             scripts/check-podman-private-network.sh scripts/check-podman-gpu.sh \
             scripts/check-podman-gpu-console.sh scripts/check-podman-devices.sh
-          python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("scripts/check-podman-console-api.py").read_text())'
+          python3 -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(path).read_text()) for path in sys.argv[1:]]' \
+            scripts/check-podman-console-api.py scripts/check-podman-split.py \
+            scripts/check-podman-halo.py scripts/podman_fixture.py
       - name: Verify offline import recovery after real disk exhaustion
         run: |
           docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \

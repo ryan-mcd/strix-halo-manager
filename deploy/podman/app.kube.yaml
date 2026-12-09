@@ -1,6 +1,6 @@
-# Host networking is required for this POC's loopback-only runtime and gateway.
+# Host networking keeps the provider, gateway control, and controller on loopback.
 # Replace /var/home/YOU/strix-direct, UID/GID 1000, origin and ports using .env.
-# Use a dedicated API directory; kube play relabels hostPath volumes.
+# Use a dedicated API directory. Setup labels the console and gateway file mounts for SELinux.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -15,30 +15,64 @@ spec:
     runAsUser: 1000
     runAsGroup: 1000
     runAsNonRoot: true
-    seLinuxOptions: {type: spc_t}
   containers:
     - name: console
       image: ghcr.io/ryan-mcd/strix-halo-manager:test
+      args: [console]
       securityContext:
         readOnlyRootFilesystem: true
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
       env:
-        - {name: STRIX_BACKEND, value: podman-experimental}
-        - {name: STRIX_PODMAN_CONFIG, value: /var/home/YOU/strix-direct/backend.json}
-        - {name: STRIX_CATALOG_FILE, value: /var/home/YOU/strix-direct/catalog.json}
-        - {name: STRIX_STATE, value: /var/home/YOU/strix-direct/state}
-        - {name: STRIX_OPERATOR_FILE, value: /var/home/YOU/strix-direct/secrets/operator}
-        - {name: STRIX_VIEWER_FILE, value: /var/home/YOU/strix-direct/secrets/viewer}
+        - {name: STRIX_OPERATOR_FILE, value: /secrets/operator}
+        - {name: STRIX_VIEWER_FILE, value: /secrets/viewer}
+        - {name: STRIX_CONTROLLER_TOKEN_FILE, value: /secrets/controller}
+        - {name: STRIX_CONTROLLER_CA_FILE, value: /etc/strix/controller-ca.pem}
+        - {name: STRIX_CONTROLLER_URL, value: 'https://127.0.0.1:8091'}
         - {name: STRIX_LISTEN, value: '127.0.0.1:8090'}
         - {name: STRIX_ORIGIN, value: 'http://YOUR-HOST:8080'}
         - {name: STRIX_ALLOW_HTTP, value: '1'}
+      volumeMounts:
+        - {name: operator-key, mountPath: /secrets/operator, readOnly: true}
+        - {name: viewer-key, mountPath: /secrets/viewer, readOnly: true}
+        - {name: controller-key, mountPath: /secrets/controller, readOnly: true}
+        - {name: controller-ca, mountPath: /etc/strix/controller-ca.pem, readOnly: true}
+    - name: controller
+      image: ghcr.io/ryan-mcd/strix-halo-manager:test
+      args: [controller]
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+        seLinuxOptions: {type: spc_t}
+      env:
+        - {name: STRIX_BACKEND, value: podman-experimental}
+        - {name: STRIX_PODMAN_CONFIG, value: /etc/strix/backend.json}
+        - {name: STRIX_CATALOG_FILE, value: /etc/strix/catalog.json}
+        - {name: STRIX_STATE, value: /state}
+        - {name: STRIX_CONTROLLER_LISTEN, value: '127.0.0.1:8091'}
+        - {name: STRIX_CONTROLLER_TOKEN_FILE, value: /secrets/controller}
+        - {name: STRIX_CONTROLLER_TLS_CERT, value: /etc/strix/controller.pem}
+        - {name: STRIX_CONTROLLER_TLS_KEY, value: /secrets/controller-tls-key.pem}
+        - {name: STRIX_HEALTHCHECK_MODE, value: controller}
       resources:
         limits:
           'podman.io/device=/dev/kfd': 1
           'podman.io/device=/dev/dri/renderD128': 1
       volumeMounts:
-        - {name: app, mountPath: /var/home/YOU/strix-direct}
+        - {name: backend, mountPath: /etc/strix/backend.json, readOnly: true}
+        - {name: catalog, mountPath: /etc/strix/catalog.json, readOnly: true}
+        - {name: state, mountPath: /state}
+        - {name: api, mountPath: /var/home/YOU/strix-direct/api, readOnly: true}
+        - {name: journal, mountPath: /var/home/YOU/strix-direct/journal}
+        - {name: models, mountPath: /var/home/YOU/strix-direct/models}
+        - {name: offline, mountPath: /var/home/YOU/strix-direct/offline, readOnly: true}
+        - {name: hub-ca, mountPath: /var/home/YOU/strix-direct/hub-ca.pem, readOnly: true}
+        - {name: gateway-key, mountPath: /var/home/YOU/strix-direct/secrets/gateway, readOnly: true}
+        - {name: provider-key, mountPath: /var/home/YOU/strix-direct/secrets/provider, readOnly: true}
+        - {name: controller-key, mountPath: /secrets/controller, readOnly: true}
+        - {name: controller-cert, mountPath: /etc/strix/controller.pem, readOnly: true}
+        - {name: controller-tls-key, mountPath: /secrets/controller-tls-key.pem, readOnly: true}
     - name: gateway
       image: ghcr.io/ryan-mcd/strix-halo-manager:test
       command: [/strix-gateway]
@@ -56,8 +90,34 @@ spec:
         - {name: gateway-key, mountPath: /secrets/gateway, readOnly: true}
         - {name: provider-key, mountPath: /secrets/provider, readOnly: true}
   volumes:
-    - name: app
-      hostPath: {path: /var/home/YOU/strix-direct, type: Directory}
+    - name: operator-key
+      hostPath: {path: /var/home/YOU/strix-direct/secrets/operator, type: File}
+    - name: viewer-key
+      hostPath: {path: /var/home/YOU/strix-direct/secrets/viewer, type: File}
+    - name: controller-key
+      hostPath: {path: /var/home/YOU/strix-direct/secrets/controller, type: File}
+    - name: controller-ca
+      hostPath: {path: /var/home/YOU/strix-direct/controller-tls/ca.pem, type: File}
+    - name: controller-cert
+      hostPath: {path: /var/home/YOU/strix-direct/controller-tls/server.pem, type: File}
+    - name: controller-tls-key
+      hostPath: {path: /var/home/YOU/strix-direct/controller-tls/server-key.pem, type: File}
+    - name: backend
+      hostPath: {path: /var/home/YOU/strix-direct/backend.json, type: File}
+    - name: catalog
+      hostPath: {path: /var/home/YOU/strix-direct/catalog.json, type: File}
+    - name: state
+      hostPath: {path: /var/home/YOU/strix-direct/state, type: Directory}
+    - name: api
+      hostPath: {path: /var/home/YOU/strix-direct/api, type: Directory}
+    - name: journal
+      hostPath: {path: /var/home/YOU/strix-direct/journal, type: Directory}
+    - name: models
+      hostPath: {path: /var/home/YOU/strix-direct/models, type: Directory}
+    - name: offline
+      hostPath: {path: /var/home/YOU/strix-direct/offline, type: Directory}
+    - name: hub-ca
+      hostPath: {path: /var/home/YOU/strix-direct/hub-ca.pem, type: File}
     - name: gateway-key
       hostPath: {path: /var/home/YOU/strix-direct/secrets/gateway, type: File}
     - name: provider-key

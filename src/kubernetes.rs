@@ -1764,6 +1764,17 @@ impl ClusterClient {
         policy: &ApprovalPolicy,
         config: &WorkloadConfig,
     ) -> Result<ReconciledDeployment, &'static str> {
+        self.reconcile_deployment_matching(directory, policy, config, |_| true)
+            .await
+    }
+
+    pub(crate) async fn reconcile_deployment_matching(
+        &self,
+        directory: &Path,
+        policy: &ApprovalPolicy,
+        config: &WorkloadConfig,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> Result<ReconciledDeployment, &'static str> {
         let dir =
             crate::podman::journal_dir(directory).map_err(|_| "invalid_kubernetes_journal")?;
         let exists =
@@ -1822,6 +1833,9 @@ impl ClusterClient {
         let plan = matches.next().ok_or("kubernetes_journal_mismatch")?.clone();
         if matches.next().is_some() {
             return Err("kubernetes_journal_mismatch");
+        }
+        if !allowed(&plan.profile.id) {
+            return Err("switch_unexpected_owned_profile");
         }
         if deleting {
             return if self

@@ -27,10 +27,13 @@ with tempfile.TemporaryDirectory() as directory:
         archive_file(layer, 'strix-gateway', b'gateway executable')
         archive_file(layer, 'strix-admission', b'admission executable')
     layer = layer_buffer.getvalue()
-    config = json.dumps({'os':'linux', 'architecture':'amd64', 'config':{'User':'65532:65532'}}).encode()
     oci = root / 'image.tar'
 
-    def write_image(layers):
+    def write_image(layers, entrypoint=None, command=None):
+        config = json.dumps({'os':'linux', 'architecture':'amd64', 'config':{
+            'User':'65532:65532', 'Entrypoint':entrypoint if entrypoint is not None else ['/strix-manager'],
+            'Cmd':command,
+        }}).encode()
         manifest = json.dumps({
             'schemaVersion':2,
             'config':descriptor(config, 'application/vnd.oci.image.config.v1+json'),
@@ -65,6 +68,11 @@ with tempfile.TemporaryDirectory() as directory:
 
     check(True)
     check_image(True)
+    write_image([layer], entrypoint=['/strix-gateway'])
+    check_image(False)
+    write_image([layer], command=['console'])
+    check_image(False)
+    write_image([layer])
     console.write_bytes(b'altered executable')
     check(False)
     console.write_bytes(b'console executable')

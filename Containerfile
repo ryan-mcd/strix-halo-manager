@@ -45,5 +45,6 @@ COPY --from=builder /source/target/release/strix-manager /strix-manager
 COPY --from=builder /source/target/release/strix-gateway /strix-gateway
 COPY --from=builder /source/target/release/strix-admission /strix-admission
 USER 65532:65532
+# Set STRIX_HEALTHCHECK_MODE=controller when running /strix-manager controller.
 HEALTHCHECK --interval=30s --timeout=3s CMD ["/strix-manager", "healthcheck"]
 ENTRYPOINT ["/strix-manager"]

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -47,9 +48,15 @@ with tempfile.TemporaryDirectory() as directory:
     assert alternate['settings'] == {'context': 1024}
     assert (root / 'offline' / profile['model']['id'] / profile['model']['revision'] / 'model.gguf').read_bytes() == data
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
-    tokens = [(root / 'secrets' / name).read_text() for name in ('operator', 'viewer', 'gateway', 'provider')]
-    assert len(set(tokens)) == 4 and all(len(token) == 64 for token in tokens)
-    assert all(stat.S_IMODE((root / 'secrets' / name).stat().st_mode) == 0o600 for name in ('operator', 'viewer', 'gateway', 'provider'))
+    secret_paths = [root / 'secrets' / name for name in ('operator', 'viewer', 'gateway', 'provider', 'controller')]
+    tokens = [path.read_text() for path in secret_paths]
+    assert len(set(tokens)) == 5 and all(len(token) == 64 for token in tokens)
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in secret_paths)
+    tls = root / 'controller-tls'
+    assert {path.name for path in tls.iterdir()} == {'ca.pem', 'server.pem', 'server-key.pem'}
+    assert stat.S_IMODE((tls / 'server-key.pem').stat().st_mode) == 0o600
+    subprocess.run(['openssl', 'verify', '-x509_strict', '-purpose', 'sslserver', '-verify_ip',
+                    '127.0.0.1', '-CAfile', tls / 'ca.pem', tls / 'server.pem'], check=True)
     sentinel = root / 'sentinel'
     sentinel.write_text('unchanged')
     try:
@@ -92,12 +99,22 @@ with tempfile.TemporaryDirectory() as directory:
     run(http, None, http / 'api/podman.sock', '--origin', 'http://example.test:8080', '--provider-port', '18080')
     environment = (http / '.env').read_text()
     assert 'STRIX_ALLOW_HTTP=1' in environment and 'STRIX_PROXY_PORT=8080' in environment
+    assert 'STRIX_CONTROLLER_PORT=8091' in environment
     assert json.loads((http / 'backend.json').read_text())['provider'] == '127.0.0.1:18080'
     assert not (http / 'tls').exists()
     assert not list(http.glob('*.kube.yaml'))
     alternate = base / 'alternate'
-    run(alternate, None, alternate / 'api/podman.sock', '--origin', 'https://example.test:443', '--proxy-port', '18082')
+    run(alternate, None, alternate / 'api/podman.sock', '--origin', 'https://example.test:443',
+        '--proxy-port', '18082', '--controller-port', '18091')
     assert 'STRIX_PROXY_PORT=18082' in (alternate / '.env').read_text()
+    assert 'STRIX_CONTROLLER_PORT=18091' in (alternate / '.env').read_text()
     assert 'STRIX_ALLOW_HTTP=0' in (alternate / '.env').read_text()
+    collision = base / 'controller-conflict'
+    try:
+        run(collision, None, collision / 'api/podman.sock', '--origin', 'http://example.test:8091')
+    except SystemExit as error:
+        assert error.code == 2 and not collision.exists()
+    else:
+        raise AssertionError('controller and proxy port collision was accepted')
 
 print('PASS: private setup, approved plan, refusal to overwrite and failed-import cleanup')

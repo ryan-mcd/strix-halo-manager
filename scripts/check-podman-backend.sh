@@ -141,14 +141,13 @@ else
         "$test_binary" --ignored --exact podman_backend::tests::real_podman_backend_lifecycle --nocapture
 fi
 
-# Exercise the actual console and gateway containers against the same isolated
-# service. All model data and credentials below are disposable fixtures.
-mkdir -p "$work/console-image" "$work/console-app/config" "$work/console-app/journal" \
-    "$work/console-app/models" "$work/console-app/offline" "$work/console-app/state"
-chmod 700 "$work/console-app" "$work/console-app/config" "$work/console-app/journal" \
-    "$work/console-app/models" "$work/console-app/offline" "$work/console-app/state"
-cp "$work/code/target/debug/strix-manager" "$work/code/target/debug/strix-gateway" \
-    "$work/code/target/debug/strix-admission" "$work/console-image/"
+# Package the manager binaries with the runtime stage and exercise kube play.
+profile=debug
+if [[ "${STRIX_TEST_RELEASE_IMAGE:-0}" == 1 ]]; then
+    profile=release
+fi
+mkdir -p "$work/console-image"
+cp "$work/code/target/$profile/"{strix-manager,strix-gateway,strix-admission} "$work/console-image/"
 console_base=$(awk '$1 == "FROM" && $3 == "AS" && $4 == "console" {print $2}' Containerfile)
 [[ "$console_base" == *@sha256:* ]]
 base_id=$(podman image inspect "$console_base" --format '{{.Id}}')
@@ -170,61 +169,10 @@ stage = stage.replace(source, 'COPY ')
 Path(os.environ['STRIX_FIXTURE_CONTAINERFILE']).write_text('FROM ' + os.environ['STRIX_FIXTURE_BASE_ID'] + ' AS console\n' + stage)
 PY
 "${store[@]}" build --quiet --network none -t localhost/strix-console-fixture:test "$work/console-image" > /dev/null
-read -r console_port gateway_port control_port provider_port < <(python3 - <<'PY'
-import socket
-sockets = [socket.socket() for _ in range(4)]
-for sock in sockets: sock.bind(('127.0.0.1', 0))
-print(*(sock.getsockname()[1] for sock in sockets))
-PY
-)
-STRIX_FIXTURE_ROOT="$work/console-app" STRIX_FIXTURE_IMAGE="localhost/strix-backend-fixture@$digest" \
-STRIX_FIXTURE_SOCKET="$work/api.sock" STRIX_FIXTURE_CONTROL_PORT="$control_port" \
-STRIX_FIXTURE_PROVIDER_PORT="$provider_port" python3 - <<'PY'
-import json, os, pathlib, secrets
-root = pathlib.Path(os.environ['STRIX_FIXTURE_ROOT'])
-catalog = json.loads(pathlib.Path('fixtures/catalog.json').read_text())
-model, runtime = catalog['models'][0], catalog['runtimes'][0]
-model['format'] = 'gguf'
-model['files'][0]['path'] = 'model.gguf'
-runtime['adapter'] = 'ai_box_gguf_v1'
-runtime['formats'] = ['gguf']
-runtime['image'] = os.environ['STRIX_FIXTURE_IMAGE']
-profile = {'schema':1, 'id':'fixture', 'model':model['reference'], 'runtime':runtime['reference'], 'alias':'fixture', 'settings':{k:v['default'] for k,v in runtime['parameters'].items()}}
-catalog = {'models':[model], 'runtimes':[runtime]}
-source = root / 'offline' / model['reference']['id'] / model['reference']['revision']
-source.mkdir(parents=True)
-(source / 'model.gguf').write_bytes(pathlib.Path('fixtures/model.bin').read_bytes())
-for name in ('operator', 'viewer', 'gateway'):
-    (root / name).write_text(secrets.token_hex(32))
-(root / 'provider').write_text('x' * 32)
-config = {'socket':os.environ['STRIX_FIXTURE_SOCKET'], 'installation_id':'console-fixture', 'artifact_store':str(root / 'models'), 'offline_source':str(root / 'offline'), 'hub_ca_bundle':None, 'journal':str(root / 'journal'), 'serving_credential':str(root / 'provider'), 'gateway_credential':str(root / 'gateway'), 'gateway_control':'127.0.0.1:' + os.environ['STRIX_FIXTURE_CONTROL_PORT'], 'provider':'127.0.0.1:' + os.environ['STRIX_FIXTURE_PROVIDER_PORT'], 'artifact_owner_uid':os.getuid(), 'selinux_shared_relabel':True, 'memory_reserve_bytes':2147483648, 'runtime_overhead_bytes':0, 'gpu':{'kind':'direct','render_node':'/dev/dri/renderD128'}, 'api_mode':'rootless', 'network':'pasta', 'plans':[{'profile':profile,'model':model,'runtime':runtime}]}
-for name, value in [('catalog.json',catalog), ('profile.json',profile), ('config/backend.json',config)]:
-    (root / name).write_text(json.dumps(value))
-PY
-"${store[@]}" run -d --name strix-fixture-gateway --network host --userns keep-id \
-    --user "$(id -u):$(id -g)" --read-only --cap-drop all --security-opt no-new-privileges \
-    --security-opt label=disable --mount "type=bind,src=$work/console-app,dst=$work/console-app,ro" \
-    -e "STRIX_GATEWAY_LISTEN=127.0.0.1:$gateway_port" -e "STRIX_GATEWAY_CONTROL=127.0.0.1:$control_port" \
-    -e "STRIX_GATEWAY_TARGET=127.0.0.1:$provider_port" -e "STRIX_GATEWAY_TOKEN_FILE=$work/console-app/gateway" \
-    -e "STRIX_GATEWAY_SERVING_CREDENTIAL=$work/console-app/provider" --entrypoint /strix-gateway localhost/strix-console-fixture:test >/dev/null
-"${store[@]}" run -d --name strix-fixture-console --network host --userns keep-id \
-    --user "$(id -u):$(id -g)" --group-add keep-groups --read-only --cap-drop all \
-    --security-opt no-new-privileges --security-opt label=disable --device /dev/kfd --device /dev/dri/renderD128 \
-    --mount "type=bind,src=$work,dst=$work" --mount "type=bind,src=$work/console-app/config,dst=/config,ro" \
-    -e STRIX_BACKEND=podman-experimental -e STRIX_PODMAN_CONFIG=/config/backend.json \
-    -e "STRIX_CATALOG_FILE=$work/console-app/catalog.json" -e "STRIX_STATE=$work/console-app/state" \
-    -e "STRIX_OPERATOR_FILE=$work/console-app/operator" -e "STRIX_VIEWER_FILE=$work/console-app/viewer" \
-    -e "STRIX_LISTEN=127.0.0.1:$console_port" -e STRIX_ORIGIN=https://fixture.invalid \
-    localhost/strix-console-fixture:test >/dev/null
-if ! STRIX_FIXTURE_ROOT="$work/console-app" STRIX_FIXTURE_PODMAN_ROOT="$work/storage" \
-    STRIX_FIXTURE_PODMAN_RUNROOT="$work/runroot" STRIX_FIXTURE_CONSOLE_PORT="$console_port" \
-    STRIX_FIXTURE_GATEWAY_PORT="$gateway_port" python3 scripts/check-podman-console-api.py; then
-    "${store[@]}" logs strix-fixture-console >&2 || true
-    "${store[@]}" logs strix-fixture-gateway >&2 || true
-    exit 1
+archive="$work/console.oci.tar"
+"${store[@]}" save --format oci-archive -o "$archive" localhost/strix-console-fixture:test
+bifrost=()
+if [[ "${STRIX_FIXTURE_BIFROST:-0}" == 1 ]]; then
+    bifrost=(--bifrost)
 fi
-for container in strix-fixture-console strix-fixture-gateway; do
-    "${store[@]}" stop --time 4 "$container" > /dev/null
-    exit_code=$("${store[@]}" inspect --format '{{.State.ExitCode}}' "$container")
-    [[ "$exit_code" == 0 ]] || { printf 'fixture %s exited with %s\n' "$container" "$exit_code" >&2; exit 1; }
-done
+python3 scripts/check-podman-split.py "$archive" "${bifrost[@]}"

@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 
+mod switch_recovery;
+pub use switch_recovery::{SwitchProfiles, SwitchRecovery, SwitchWorkload};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
@@ -34,6 +37,7 @@ pub struct Engine {
     store: Arc<Mutex<Store>>,
     backend: Arc<dyn Orchestrator>,
     installed: Arc<Vec<Runtime>>,
+    switch: Arc<tokio::sync::Mutex<()>>,
     pub notice: Arc<Notify>,
     pub version: watch::Sender<u64>,
 }
@@ -44,6 +48,9 @@ pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// enforce their administrator-approved configuration and report actual state.
 pub trait Orchestrator: Send + Sync {
     fn simulated(&self) -> bool;
+    fn switch_recovery(&self) -> Option<&dyn SwitchRecovery> {
+        None
+    }
     fn hub_discovery_enabled(&self) -> bool {
         false
     }
@@ -332,6 +339,7 @@ impl Engine {
             store: Arc::new(Mutex::new(store)),
             backend,
             installed: Arc::new(catalog.runtimes),
+            switch: Arc::new(tokio::sync::Mutex::new(())),
             notice: Arc::new(Notify::new()),
             version,
         };
@@ -412,6 +420,27 @@ impl Engine {
     }
 
     pub async fn snapshot(&self) -> Sample {
+        let _switch = self.switch.lock().await;
+        self.observe().await
+    }
+
+    async fn observe(&self) -> Sample {
+        let held = self
+            .store()
+            .and_then(|store| store.switch_admission_held())
+            .unwrap_or(true);
+        if held {
+            if let Some(backend) = self.backend.switch_recovery()
+                && let Err(error) = backend.suspend_admission().await
+            {
+                eprintln!("switch admission suspension failed: {error}");
+            }
+            return Sample {
+                timestamp: now(),
+                backend_status: "unavailable".into(),
+                ..Sample::default()
+            };
+        }
         self.backend.observe().await
     }
 
@@ -421,7 +450,10 @@ impl Engine {
         let mut previous = Sample::default();
         loop {
             interval.tick().await;
-            let sample = self.snapshot().await.with_rates(&previous);
+            let Ok(_switch) = self.switch.try_lock() else {
+                continue;
+            };
+            let sample = self.observe().await.with_rates(&previous);
             if let Ok(mut store) = self.store() {
                 let active_phase = store.jobs().is_ok_and(|jobs| {
                     jobs.iter().any(|job| {
@@ -445,6 +477,22 @@ impl Engine {
 
     pub async fn work(self) {
         loop {
+            let interrupted = self.store().and_then(|store| store.pending_switch());
+            match interrupted {
+                Ok(Some(intent)) => {
+                    if let Err(error) = self.resume_switch(intent).await {
+                        eprintln!("switch recovery store error: {error}");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("switch recovery lookup error: {error}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            }
             let next = self.store().and_then(|mut store| store.claim());
             match next {
                 Ok(Some(job)) => {
@@ -559,6 +607,9 @@ impl Engine {
     }
 
     async fn activate(&self, job: i64, target: Plan) -> Result<(), &'static str> {
+        if let Some(backend) = self.backend.switch_recovery() {
+            return self.activate_recoverable(backend, job, target).await;
+        }
         let before = self.snapshot().await;
         if !before.observed {
             return Err("host_unavailable");
@@ -661,6 +712,14 @@ impl Engine {
     }
 
     async fn execute(&self, job: &Job) -> Result<(), &'static str> {
+        if !matches!(job.action, Action::Activate { .. })
+            && self
+                .store()
+                .and_then(|store| store.switch_admission_held())
+                .map_err(|_| "database_error")?
+        {
+            return Err(switch_recovery::INSPECT_BACKEND);
+        }
         match &job.action {
             Action::Import { model } => {
                 let entry = self

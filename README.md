@@ -23,6 +23,15 @@ Open http://127.0.0.1:8090 and use the token from the file corresponding to the 
 
 For a testing session, try the operator token first: explore the dashboard and model library, preview a deployment, run the simulated lifecycle and compare benchmarks. Then sign out and use the viewer token to check the read-only experience. Note anything unclear, unexpected or difficult to find. Stop the server with Ctrl+C; remove the temporary state directory when you no longer need the test data.
 
+### Run the split console
+
+The manager image supports `controller` and `console` as separate commands. Give both processes a file containing the same dedicated 32-byte hex credential through `STRIX_CONTROLLER_TOKEN_FILE`.
+
+- Run `strix-manager controller` with `STRIX_STATE`, the existing portable backend settings, and `STRIX_CONTROLLER_TLS_CERT` and `STRIX_CONTROLLER_TLS_KEY` pointing to the server's PEM files. The controller owns SQLite and the backend journal. It listens on `127.0.0.1:8091` by default. Set `STRIX_CONTROLLER_LISTEN` to use a different private address. Set `STRIX_HEALTHCHECK_MODE=controller` to make the image's liveness probe check the controller listener.
+- Run `strix-manager console` with the usual browser listen address, origin, and viewer and operator credential files. Set `STRIX_CONTROLLER_URL` to the controller's HTTPS origin and `STRIX_CONTROLLER_CA_FILE` to the controller's CA bundle. The certificate must cover the hostname or IP in the URL. Mount the state directory, backend configuration and runtime credentials on the controller only.
+
+Use `--demo` on both commands for a split simulation. The controller also accepts loopback HTTP in standalone demo mode to exercise `GET /internal/v1/status` with a bearer credential. The combined `strix-manager --demo` workflow above and the legacy uCore command are still available. The API smoke test below runs both the combined and split demos.
+
 ## Download a test image
 
 The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. It first scans the checked-out files and Git history for secrets with Gitleaks. It then builds an OCI archive, verifies that it contains the console, gateway and admission executables, and runs a simulated API acceptance test. Successful pushes to `main` also publish the tested image to GitHub Container Registry:
