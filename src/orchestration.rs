@@ -475,7 +475,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, b"fixture").unwrap();
             file.bytes = 7;
-            file.digest = format!("{:x}", Sha256::digest(b"fixture"));
+            file.digest = hex::encode(Sha256::digest(b"fixture"));
         }
         let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
         let owner = nix::unistd::geteuid().as_raw();
