@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.96.0-alpine3.24@sha256:42cc159f02dd5f56e62f5131c54fb3c321050ba5660b04e54d348f3e21ac1dbf AS builder
+FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 # Pin the signed Alpine musl update separately from the immutable builder image.
 RUN set -eu; \
     for package in musl musl-dev musl-utils; do \
