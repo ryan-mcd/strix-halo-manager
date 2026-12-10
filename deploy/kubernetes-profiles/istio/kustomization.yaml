@@ -6,7 +6,78 @@ resources:
 components:
   - ../managed-admission
 patches:
-  - path: transports.yaml
+  # These partial Deployment patches inherit the security contexts from the base.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: strix-console
+        namespace: strix
+      spec:
+        template:
+          metadata:
+            labels: {sidecar.istio.io/inject: "true"}
+          spec:
+            containers:
+              - name: console
+                env:
+                  - {name: STRIX_CONTROLLER_TRANSPORT, value: mesh}
+                  - {name: STRIX_CONTROLLER_URL, value: "http://strix-controller.strix.svc:8091"}
+                  - {name: STRIX_CONTROLLER_CA_FILE, $patch: delete}
+                volumeMounts:
+                  - {mountPath: /controller-ca, $patch: delete}
+            volumes:
+              - {name: controller-ca, $patch: delete}
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: strix-controller
+        namespace: strix
+      spec:
+        template:
+          metadata:
+            labels: {sidecar.istio.io/inject: "true"}
+          spec:
+            containers:
+              - name: controller
+                env:
+                  - {name: STRIX_POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+                  - {name: STRIX_CONTROLLER_LISTEN, value: "$(STRIX_POD_IP):8091"}
+                  - {name: STRIX_CONTROLLER_TRANSPORT, value: mesh}
+                  - {name: STRIX_CONTROLLER_TLS_CERT, $patch: delete}
+                  - {name: STRIX_CONTROLLER_TLS_KEY, $patch: delete}
+                  - {name: STRIX_DRIVER_TRANSPORT, value: mesh}
+                  - {name: STRIX_DRIVER_URL, value: "http://strix-kubernetes-driver.strix.svc:8092"}
+                  - {name: STRIX_DRIVER_CA_FILE, $patch: delete}
+                volumeMounts:
+                  - {mountPath: /controller-tls, $patch: delete}
+                  - {mountPath: /driver-ca, $patch: delete}
+            volumes:
+              - {name: controller-tls, $patch: delete}
+              - {name: driver-ca, $patch: delete}
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: strix-kubernetes-driver
+        namespace: strix
+      spec:
+        template:
+          metadata:
+            labels: {sidecar.istio.io/inject: "true"}
+          spec:
+            containers:
+              - name: driver
+                args:
+                  - "-listen=[$(STRIX_POD_IP)]:8092"
+                  - "-transport=mesh"
+                  - "-config=/backend.json"
+                  - "-token-file=/driver-auth/token"
+                volumeMounts:
+                  - {mountPath: /driver-tls, $patch: delete}
+            volumes:
+              - {name: driver-tls, $patch: delete}
   - target: {kind: Service, name: strix-controller}
     patch: |-
       - op: add
