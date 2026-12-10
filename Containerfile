@@ -58,7 +58,7 @@ COPY driver/cmd/kubernetes-driver ./cmd/kubernetes-driver
 RUN --mount=type=cache,target=/root/go/pkg/mod \
     CGO_ENABLED=0 GOTOOLCHAIN=local /usr/local/go/bin/go build -mod=readonly -trimpath -o /strix-kubernetes-driver ./cmd/kubernetes-driver
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6 AS podman-driver
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS podman-driver
 ARG SOURCE_REVISION=uncommitted
 LABEL org.opencontainers.image.title="Strix Podman driver" org.opencontainers.image.version="0.5.0" org.opencontainers.image.revision=$SOURCE_REVISION
 COPY --from=podman-driver-builder /strix-podman-driver /strix-podman-driver
@@ -66,7 +66,7 @@ COPY --from=builder /source/target/release/strix-manager /strix-manager
 USER 65532:65532
 ENTRYPOINT ["/strix-podman-driver"]
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6 AS kubernetes-driver
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS kubernetes-driver
 ARG SOURCE_REVISION=uncommitted
 LABEL org.opencontainers.image.title="Strix Kubernetes driver" org.opencontainers.image.version="0.5.0" org.opencontainers.image.revision=$SOURCE_REVISION
 COPY --from=kubernetes-driver-builder /strix-kubernetes-driver /strix-kubernetes-driver
@@ -74,7 +74,7 @@ COPY --from=builder /source/target/release/strix-kube-templates /strix-kube-temp
 USER 65532:65532
 ENTRYPOINT ["/strix-kubernetes-driver"]
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6 AS console
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS console
 ARG SOURCE_REVISION=uncommitted
 LABEL org.opencontainers.image.title="Strix Manager" org.opencontainers.image.version="0.5.0" org.opencontainers.image.revision=$SOURCE_REVISION
 COPY --from=builder /source/target/release/strix-manager /strix-manager
