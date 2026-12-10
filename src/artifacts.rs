@@ -337,6 +337,47 @@ pub(crate) fn verify_with_cancel(
     Ok(())
 }
 
+pub(crate) fn qwen4_strata_draft(model: &Model) -> Result<bool, &'static str> {
+    const REQUIRED: &[(&str, FileRole)] = &[
+        ("dense.gguf", FileRole::Weights),
+        ("ple.gguf", FileRole::Weights),
+        ("expert-profile.bin", FileRole::Config),
+        ("pack/dense.bin", FileRole::Weights),
+        ("pack/index.txt", FileRole::Config),
+        ("pack/native_experts.txt", FileRole::Config),
+        ("pack/tokenizer/vocab.json", FileRole::Tokenizer),
+        ("pack/tokenizer/merges.txt", FileRole::Tokenizer),
+        ("pack/tokenizer/token_type.json", FileRole::Tokenizer),
+        ("pack/tokenizer/tokenizer.json", FileRole::Tokenizer),
+        ("pack/tokenizer/chat_template.jinja", FileRole::Tokenizer),
+    ];
+    const DRAFT: &[&str] = &[
+        "draft/dense.bin",
+        "draft/dense.txt",
+        "draft/experts.bin",
+        "draft/experts.txt",
+    ];
+    let draft = model.files.iter().any(|file| file.role == FileRole::Draft);
+    let matches_file = |path: &str, role: &FileRole| {
+        model
+            .files
+            .iter()
+            .any(|file| file.path == path && &file.role == role)
+    };
+    if model.format != Format::StrataQwen4PackV1
+        || model.source != Source::Offline
+        || model.files.len() != REQUIRED.len() + if draft { DRAFT.len() } else { 0 }
+        || !REQUIRED.iter().all(|(path, role)| matches_file(path, role))
+        || (draft
+            && !DRAFT
+                .iter()
+                .all(|path| matches_file(path, &FileRole::Draft)))
+    {
+        return Err("unsupported_strata_qwen4_layout");
+    }
+    Ok(draft)
+}
+
 fn validate_layout(model: &Model) -> Result<(), &'static str> {
     let names: BTreeSet<_> = model.files.iter().map(|file| file.path.as_str()).collect();
     match model.format {
@@ -420,6 +461,9 @@ fn validate_layout(model: &Model) -> Result<(), &'static str> {
             {
                 return Err("unsupported_strata_layout");
             }
+        }
+        Format::StrataQwen4PackV1 => {
+            qwen4_strata_draft(model)?;
         }
         _ => {}
     }
@@ -602,6 +646,28 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
     };
+
+    #[test]
+    fn qwen4_pack_requires_the_approved_files_and_complete_draft() {
+        let model: crate::domain::Model =
+            serde_json::from_str(include_str!("../fixtures/strata-qwen4.model.json")).unwrap();
+        assert!(model.valid());
+        assert_eq!(super::qwen4_strata_draft(&model), Ok(true));
+        let mut modified = model.clone();
+        modified.files.retain(|file| file.role != FileRole::Draft);
+        assert_eq!(super::qwen4_strata_draft(&modified), Ok(false));
+        for path in ["expert-profile.bin", "pack/index.txt", "draft/experts.txt"] {
+            let mut incomplete = model.clone();
+            incomplete.files.retain(|file| file.path != path);
+            assert_eq!(
+                validate_layout(&incomplete),
+                Err("unsupported_strata_qwen4_layout")
+            );
+        }
+        modified = model;
+        modified.format = Format::StrataPack;
+        assert_eq!(validate_layout(&modified), Err("unsupported_strata_layout"));
+    }
 
     #[tokio::test]
     async fn dropped_owner_signals_worker_while_worker_retains_lock() {

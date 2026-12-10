@@ -1,0 +1,23 @@
+apiVersion: trust.cert-manager.io/v1alpha1
+kind: Bundle
+metadata:
+  name: strix-controller-ca
+spec:
+  sources:
+    - configMap: {name: strix-issuer-trust, key: ca.crt}
+  target:
+    configMap: {key: ca.crt}
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: strix}
+---
+apiVersion: trust.cert-manager.io/v1alpha1
+kind: Bundle
+metadata:
+  name: strix-driver-ca
+spec:
+  sources:
+    - configMap: {name: strix-issuer-trust, key: ca.crt}
+  target:
+    configMap: {key: ca.crt}
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: strix}

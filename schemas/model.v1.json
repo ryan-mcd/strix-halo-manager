@@ -42,6 +42,7 @@
         "gguf",
         "hf_snapshot",
         "strata_pack",
+        "strata_qwen4_pack_v1",
         "fixture"
       ]
     },

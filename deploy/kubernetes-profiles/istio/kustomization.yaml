@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../kubernetes
+  - policies.yaml
+components:
+  - ../managed-admission
+patches:
+  - path: transports.yaml
+  - target: {kind: Service, name: strix-controller}
+    patch: |-
+      - op: add
+        path: /spec/ports/0/appProtocol
+        value: http
+  - target: {kind: Service, name: strix-kubernetes-driver}
+    patch: |-
+      - op: add
+        path: /spec/ports/0/appProtocol
+        value: grpc

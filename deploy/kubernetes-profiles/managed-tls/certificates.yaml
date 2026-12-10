@@ -1,0 +1,23 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: strix-controller
+  namespace: strix
+spec:
+  secretName: strix-controller-tls
+  dnsNames: [strix-controller.strix.svc]
+  usages: [server auth]
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Always}
+  issuerRef: {name: REPLACE_WITH_STRIX_ISSUER, kind: ClusterIssuer, group: cert-manager.io}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: strix-kubernetes-driver
+  namespace: strix
+spec:
+  secretName: strix-driver-tls
+  dnsNames: [strix-kubernetes-driver.strix.svc]
+  usages: [server auth]
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Always}
+  issuerRef: {name: REPLACE_WITH_STRIX_ISSUER, kind: ClusterIssuer, group: cert-manager.io}

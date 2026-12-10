@@ -33,6 +33,15 @@ jobs:
             --driver-opt image=moby/buildkit@sha256:6eceb8971ce4fceb3daca562832642706238b7eea72941fcf9896c93c3c4a53e --use
       - name: Build the manager, drivers and matching helper
         run: bash scripts/build-ci-images.sh
+      - name: Build the Strata Qwen4 provider
+        run: |
+          context="$RUNNER_TEMP/strata-qwen4-provider"
+          bash scripts/stage-strata-qwen4-provider.sh "$context"
+          docker buildx build --platform linux/amd64 --provenance=false \
+            --file "$context/Containerfile" --tag localhost/strix-strata-qwen4:test \
+            --output type=oci,dest=out/strix-strata-qwen4.oci.tar "$context"
+          python3 scripts/oci_manifest.py --runtime out/strix-strata-qwen4.oci.tar > out/strix-strata-qwen4.manifest.json
+          (cd out && sha256sum strix-strata-qwen4.oci.tar strix-strata-qwen4.manifest.json >> SHA256SUMS)
       - name: Summarize tested image digests
         run: |
           {
@@ -41,6 +50,7 @@ jobs:
             echo "Manager: $(jq -er .digest out/manifest.json)"
             echo "Podman driver: $(jq -er .digest out/strix-podman-driver.manifest.json)"
             echo "Kubernetes driver: $(jq -er .digest out/strix-kubernetes-driver.manifest.json)"
+            echo "Strata Qwen4 provider: $(jq -er .digest out/strix-strata-qwen4.manifest.json)"
             echo 'Download the artifact and follow the testing instructions in README.md.'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise the built console
@@ -57,10 +67,12 @@ jobs:
             out/strix-manager.oci.tar
             out/strix-podman-driver.oci.tar
             out/strix-kubernetes-driver.oci.tar
+            out/strix-strata-qwen4.oci.tar
             out/helper/strix-host
             out/manifest.json
             out/strix-podman-driver.manifest.json
             out/strix-kubernetes-driver.manifest.json
+            out/strix-strata-qwen4.manifest.json
             out/source-commit.txt
             out/SHA256SUMS
           if-no-files-found: error
@@ -86,6 +98,7 @@ jobs:
           for driver in podman-driver kubernetes-driver; do
             publish_image "out/strix-$driver.oci.tar" "out/strix-$driver.manifest.json" "$repo-$driver"
           done
+          publish_image out/strix-strata-qwen4.oci.tar out/strix-strata-qwen4.manifest.json "$repo-strata-qwen4"
       - name: Remove builder
         if: always()
         run: docker buildx rm strix-test || true

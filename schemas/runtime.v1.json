@@ -48,6 +48,7 @@
         "ai_box_gguf_v1",
         "vllm_rocm_v1",
         "strata_hip_v1",
+        "strata_qwen4_hip_v1",
         "open_ai_v1"
       ]
     },
@@ -63,6 +64,7 @@
           "gguf",
           "hf_snapshot",
           "strata_pack",
+          "strata_qwen4_pack_v1",
           "fixture"
         ]
       },

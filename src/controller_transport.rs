@@ -3,7 +3,10 @@ use axum::{
     Router,
     body::Body,
     extract::Request,
-    http::{HeaderValue, Uri, header, uri::Authority},
+    http::{
+        HeaderValue, Uri, header,
+        uri::{Authority, Scheme},
+    },
     response::Response,
     serve::Listener,
 };
@@ -12,15 +15,12 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
-use std::{
-    fs::File,
-    io::{self, BufReader, Read},
-    net::SocketAddr,
-    path::Path,
-    sync::Arc,
-    time::Duration,
+use std::{io, net::SocketAddr, time::Duration};
+use strix_manager::{
+    host,
+    store::Result,
+    transport_tls::{self, InternalTransport},
 };
-use strix_manager::{host, store::Result};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tower_service::Service;
@@ -40,6 +40,7 @@ impl ControllerLink {
 }
 
 pub(crate) struct ControllerClient {
+    scheme: Scheme,
     authority: Authority,
     authorization: HeaderValue,
     client: Client<HttpsConnector<HttpConnector>, Body>,
@@ -49,20 +50,30 @@ impl ControllerClient {
     pub(crate) fn from_env(credential: String) -> Result<Self> {
         let origin = std::env::var("STRIX_CONTROLLER_URL")?;
         let uri: Uri = origin.parse()?;
+        let transport = InternalTransport::from_env("STRIX_CONTROLLER_TRANSPORT")?;
+        let scheme = match transport {
+            InternalTransport::Tls => Scheme::HTTPS,
+            InternalTransport::Mesh => Scheme::HTTP,
+        };
         let authority = uri
             .authority()
             .filter(|authority| !authority.as_str().contains('@') && !authority.host().is_empty())
             .filter(|_| {
-                uri.scheme_str() == Some("https")
+                uri.scheme() == Some(&scheme)
                     && uri.path_and_query().is_none_or(|path| path.as_str() == "/")
             })
-            .ok_or("STRIX_CONTROLLER_URL must be an HTTPS origin")?
+            .ok_or_else(|| format!("STRIX_CONTROLLER_URL must be a {scheme} origin"))?
             .clone();
-        let ca_path =
-            optional_path("STRIX_CONTROLLER_CA_FILE").ok_or("STRIX_CONTROLLER_CA_FILE missing")?;
         let mut roots = rustls::RootCertStore::empty();
-        for cert in certificates(&ca_path)? {
-            roots.add(cert)?;
+        let ca_path = optional_path("STRIX_CONTROLLER_CA_FILE");
+        if transport == InternalTransport::Tls {
+            for cert in
+                transport_tls::certificates(&ca_path.ok_or("STRIX_CONTROLLER_CA_FILE missing")?)?
+            {
+                roots.add(cert)?;
+            }
+        } else if ca_path.is_some() {
+            return Err("STRIX_CONTROLLER_CA_FILE is incompatible with mesh transport".into());
         }
         let mut authorization = HeaderValue::from_str(&format!("Bearer {credential}"))?;
         authorization.set_sensitive(true);
@@ -72,16 +83,17 @@ impl ControllerClient {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(Duration::from_secs(3)));
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_only()
-            .enable_http1()
-            .wrap_connector(http);
+        let builder = HttpsConnectorBuilder::new().with_tls_config(tls);
+        let connector = match transport {
+            InternalTransport::Tls => builder.https_only().enable_http1().wrap_connector(http),
+            InternalTransport::Mesh => builder.https_or_http().enable_http1().wrap_connector(http),
+        };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_max_idle_per_host(4)
             .build(connector);
         Ok(Self {
+            scheme,
             authority,
             authorization,
             client,
@@ -90,7 +102,7 @@ impl ControllerClient {
 
     async fn send(&self, mut request: Request) -> Result<Response> {
         *request.uri_mut() = Uri::builder()
-            .scheme("https")
+            .scheme(self.scheme.clone())
             .authority(self.authority.clone())
             .path_and_query(request.uri().path())
             .build()?;
@@ -109,25 +121,6 @@ pub(crate) fn credential() -> Result<String> {
     )?)
 }
 
-fn bounded_pem(path: &Path) -> Result<Vec<u8>> {
-    const LIMIT: u64 = 1024 * 1024;
-    let mut bytes = Vec::new();
-    File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() as u64 > LIMIT {
-        return Err("invalid controller TLS file size".into());
-    }
-    Ok(bytes)
-}
-
-fn certificates(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
-    let pem = bounded_pem(path)?;
-    let certs = rustls_pemfile::certs(&mut pem.as_slice()).collect::<io::Result<Vec<_>>>()?;
-    if certs.is_empty() || certs.len() > 64 {
-        return Err("invalid controller TLS certificate count".into());
-    }
-    Ok(certs)
-}
-
 pub(crate) fn server_tls() -> Result<Option<TlsAcceptor>> {
     let (cert, key) = match (
         optional_path("STRIX_CONTROLLER_TLS_CERT"),
@@ -137,13 +130,7 @@ pub(crate) fn server_tls() -> Result<Option<TlsAcceptor>> {
         (None, None) => return Ok(None),
         _ => return Err("set both STRIX_CONTROLLER_TLS_CERT and STRIX_CONTROLLER_TLS_KEY".into()),
     };
-    let pem = bounded_pem(&key)?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(pem.as_slice()))?
-        .ok_or("missing controller TLS private key")?;
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certificates(&cert)?, key)?;
-    Ok(Some(TlsAcceptor::from(Arc::new(config))))
+    Ok(Some(transport_tls::server_acceptor(cert, key)?))
 }
 
 type Connection = (TlsStream<tokio::net::TcpStream>, SocketAddr);

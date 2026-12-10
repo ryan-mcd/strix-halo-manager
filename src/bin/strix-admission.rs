@@ -6,9 +6,11 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use std::{io::Read, net::SocketAddr, path::Path, sync::Arc, time::Duration};
-use strix_manager::kube_admission::{AdmissionGuard, GuardConfig};
+use strix_manager::{
+    kube_admission::{AdmissionGuard, GuardConfig},
+    transport_tls,
+};
 use tokio::sync::Semaphore;
-use tokio_rustls::TlsAcceptor;
 
 fn bounded_file(
     path: &Path,
@@ -66,22 +68,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
     let config: GuardConfig = serde_json::from_slice(&config)?;
     let guard = Arc::new(AdmissionGuard::new(config)?);
-    let cert = bounded_file(
-        Path::new(&std::env::var("STRIX_ADMISSION_TLS_CERT")?),
-        1024 * 1024,
+    let acceptor = transport_tls::server_acceptor(
+        std::env::var("STRIX_ADMISSION_TLS_CERT")?.into(),
+        std::env::var("STRIX_ADMISSION_TLS_KEY")?.into(),
     )?;
-    let key = bounded_file(
-        Path::new(&std::env::var("STRIX_ADMISSION_TLS_KEY")?),
-        1024 * 1024,
-    )?;
-    let certs =
-        rustls_pemfile::certs(&mut std::io::Cursor::new(cert)).collect::<Result<Vec<_>, _>>()?;
-    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(key))?
-        .ok_or("missing TLS private key")?;
-    let tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
     let listen: SocketAddr = std::env::var("STRIX_ADMISSION_LISTEN")?.parse()?;
     if listen.port() == 0 {
         return Err("invalid admission listener".into());
@@ -122,6 +112,7 @@ mod tests {
         kubernetes::{WorkloadConfig, workload},
         orchestration::{ApprovalPolicy, ApprovedPlan, KubernetesStorage},
     };
+    use tokio_rustls::TlsAcceptor;
 
     #[tokio::test]
     async fn tls_endpoint_returns_allow_and_deny_admission_reviews() {

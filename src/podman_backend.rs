@@ -174,8 +174,7 @@ pub struct PodmanBackend {
     _journal_lock: nix::fcntl::Flock<std::fs::File>,
 }
 
-// An approved memory_gib is an operator-provided total workload estimate, not
-// a measured limit. Keep the on-disk artifact total as a conservative floor.
+// Keep the on-disk artifact total as a conservative floor for resident models.
 pub fn estimated_workload_memory(
     preview: &crate::domain::Preview,
     plan: &ApprovedPlan,
@@ -192,6 +191,10 @@ pub fn estimated_workload_memory(
                 .ok_or("memory_estimate_unavailable")
         })
         .transpose()?;
+    if plan.runtime.adapter == crate::domain::Adapter::StrataQwen4HipV1 {
+        // This adapter memory-maps the experts and bounds the provider cgroup.
+        return budget.ok_or("memory_estimate_unavailable");
+    }
     let calculated = preview
         .kv_bytes
         .map(|kv| {

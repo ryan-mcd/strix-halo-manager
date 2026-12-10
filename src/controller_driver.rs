@@ -12,6 +12,7 @@ use strix_manager::{
     host::{self, Command},
     now, store,
     telemetry::{BenchmarkReading, Sample},
+    transport_tls::InternalTransport,
 };
 
 mod platform;
@@ -43,18 +44,25 @@ fn driver_settings(controller_credential: &str) -> store::Result<(DriverClient, 
     if credential == controller_credential {
         return Err("driver credential must differ from console-to-controller credential".into());
     }
-    let mut ca = Vec::new();
-    File::open(optional_path("STRIX_DRIVER_CA_FILE").ok_or("STRIX_DRIVER_CA_FILE missing")?)?
-        .take(1_048_577)
-        .read_to_end(&mut ca)?;
-    if ca.len() > 1_048_576 {
-        return Err("driver CA exceeds size limit".into());
-    }
-    Ok((
-        DriverClient::new(&std::env::var("STRIX_DRIVER_URL")?, ca, &credential)?,
-        installation,
-        credential,
-    ))
+    let origin = std::env::var("STRIX_DRIVER_URL")?;
+    let ca_path = optional_path("STRIX_DRIVER_CA_FILE");
+    let client = match InternalTransport::from_env("STRIX_DRIVER_TRANSPORT")? {
+        InternalTransport::Tls => {
+            let mut ca = Vec::new();
+            File::open(ca_path.ok_or("STRIX_DRIVER_CA_FILE missing")?)?
+                .take(1_048_577)
+                .read_to_end(&mut ca)?;
+            if ca.len() > 1_048_576 {
+                return Err("driver CA exceeds size limit".into());
+            }
+            DriverClient::new(&origin, ca, &credential)?
+        }
+        InternalTransport::Mesh if ca_path.is_some() => {
+            return Err("STRIX_DRIVER_CA_FILE is incompatible with mesh transport".into());
+        }
+        InternalTransport::Mesh => DriverClient::new_mesh(&origin, &credential)?,
+    };
+    Ok((client, installation, credential))
 }
 
 impl Orchestrator for DriverFixture {

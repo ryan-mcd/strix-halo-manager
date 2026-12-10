@@ -51,8 +51,17 @@ pub struct DriverClient {
 
 impl DriverClient {
     pub fn new(origin: &str, ca: Vec<u8>, credential: &str) -> store::Result<Self> {
+        Self::connect(origin, Some(ca), credential)
+    }
+
+    pub fn new_mesh(origin: &str, credential: &str) -> store::Result<Self> {
+        Self::connect(origin, None, credential)
+    }
+
+    fn connect(origin: &str, ca: Option<Vec<u8>>, credential: &str) -> store::Result<Self> {
         let uri: Uri = origin.parse()?;
-        if uri.scheme_str() != Some("https")
+        let scheme = if ca.is_some() { "https" } else { "http" };
+        if uri.scheme_str() != Some(scheme)
             || !uri
                 .authority()
                 .is_some_and(|name| !name.host().is_empty() && !name.as_str().contains('@'))
@@ -60,19 +69,21 @@ impl DriverClient {
                 .path_and_query()
                 .is_some_and(|path| path.as_str() != "/")
         {
-            return Err("driver endpoint must be an HTTPS origin".into());
+            return Err(format!("driver endpoint must be a {scheme} origin").into());
         }
-        if ca.is_empty() || !domain::hex_len(credential, 64) {
+        if ca.as_ref().is_some_and(Vec::is_empty) || !domain::hex_len(credential, 64) {
             return Err("invalid driver trust material".into());
         }
         let mut authorization: AsciiMetadataValue = format!("Bearer {credential}").parse()?;
         authorization.set_sensitive(true);
-        let channel = Endpoint::from(uri)
-            .connect_timeout(OBSERVE_TIMEOUT)
-            .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))?
-            .connect_lazy();
+        let endpoint = Endpoint::from(uri).connect_timeout(OBSERVE_TIMEOUT);
+        let endpoint = match ca {
+            Some(ca) => endpoint
+                .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))?,
+            None => endpoint,
+        };
         Ok(Self {
-            client: v1::platform_driver_client::PlatformDriverClient::new(channel)
+            client: v1::platform_driver_client::PlatformDriverClient::new(endpoint.connect_lazy())
                 .max_decoding_message_size(4 * 1024 * 1024),
             authorization,
         })

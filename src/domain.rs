@@ -63,6 +63,7 @@ pub enum Format {
     Gguf,
     HfSnapshot,
     StrataPack,
+    StrataQwen4PackV1,
     Fixture,
 }
 
@@ -193,6 +194,7 @@ pub enum Adapter {
     LlamaCppLocalV1,
     VllmRocmV1,
     StrataHipV1,
+    StrataQwen4HipV1,
     OpenAiV1,
 }
 
@@ -202,6 +204,7 @@ impl Adapter {
             Self::AiBoxGgufV1 | Self::LlamaCppLocalV1 => Some(Format::Gguf),
             Self::VllmRocmV1 => Some(Format::HfSnapshot),
             Self::StrataHipV1 => Some(Format::StrataPack),
+            Self::StrataQwen4HipV1 => Some(Format::StrataQwen4PackV1),
             _ => None,
         }
     }

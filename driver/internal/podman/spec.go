@@ -20,6 +20,8 @@ const (
 	operationLabel    = "io.strix-manager.operation"
 	networkLabel      = "io.strix-manager.network-id"
 	providerKey       = "/run/secrets/ai-box-api-key"
+	qwen4ProviderKey  = "/run/strix-api-key"
+	confinedROCmType  = "strix_rocm.process"
 )
 
 // These reviewed launchers mirror the existing Rust direct Podman backend.
@@ -54,6 +56,8 @@ func (p *plan) command() (string, []string, error) {
 			"--gpu-memory-utilization", fmt.Sprintf("0.%02d", gpu), "--load-format", "safetensors"}, nil
 	case "strata_hip_v1":
 		return p.strataCommand(ctx, alias)
+	case "strata_qwen4_hip_v1":
+		return p.strataQwen4Command(ctx, alias)
 	default:
 		return "", nil, errors.New("unsupported Podman runtime adapter")
 	}
@@ -186,6 +190,45 @@ func (p *plan) strataCommand(ctx, alias string) (string, []string, error) {
 	return "/opt/strata/terminal/python/bin/python3", []string{"-c", strataLauncher, string(value)}, err
 }
 
+func (p *plan) strataQwen4Command(ctx, alias string) (string, []string, error) {
+	parallel := p.Profile.Settings["parallel"]
+	memory := p.Profile.Settings["memory_gib"]
+	if p.Model.Format != "strata_qwen4_pack_v1" || p.Model.Source.Kind != "offline" ||
+		p.Runtime.Target != "gfx1151" || parallel < 1 || parallel > 8 || memory < 36 || memory > 124 {
+		return "", nil, errors.New("unsupported Qwen4 Strata settings")
+	}
+	expected := map[string]string{
+		"dense.gguf": "weights", "ple.gguf": "weights", "expert-profile.bin": "config",
+		"pack/dense.bin": "weights", "pack/index.txt": "config", "pack/native_experts.txt": "config",
+		"pack/tokenizer/vocab.json": "tokenizer", "pack/tokenizer/merges.txt": "tokenizer",
+		"pack/tokenizer/token_type.json": "tokenizer", "pack/tokenizer/tokenizer.json": "tokenizer",
+		"pack/tokenizer/chat_template.jinja": "tokenizer",
+	}
+	drafting := "off"
+	for _, file := range p.Model.Files {
+		if file.Role == "draft" {
+			drafting = "mtp"
+			for _, name := range []string{"dense.bin", "dense.txt", "experts.bin", "experts.txt"} {
+				expected["draft/"+name] = "draft"
+			}
+			break
+		}
+	}
+	for _, file := range p.Model.Files {
+		if role, exists := expected[file.Path]; !exists || role != file.Role {
+			return "", nil, errors.New("unsupported Qwen4 Strata layout")
+		}
+		delete(expected, file.Path)
+	}
+	if len(expected) != 0 {
+		return "", nil, errors.New("incomplete Qwen4 Strata layout")
+	}
+	return "/opt/strata/control/python/bin/python3.12", []string{
+		"/opt/strata/launch-qwen4.py", "--credential-file", qwen4ProviderKey,
+		alias, ctx, strconv.FormatInt(parallel, 10), drafting,
+	}, nil
+}
+
 type mount struct {
 	Type        string   `json:"type"`
 	Source      string   `json:"source"`
@@ -209,9 +252,16 @@ type device struct {
 	FileMode uint32 `json:"fileMode"`
 }
 
+type resourceLimits struct {
+	Memory struct {
+		Limit int64 `json:"limit"`
+	} `json:"memory"`
+}
+
 type spec struct {
 	Name            string                 `json:"name"`
 	Image           string                 `json:"image"`
+	User            string                 `json:"user,omitempty"`
 	Entrypoint      []string               `json:"entrypoint"`
 	Command         []string               `json:"command"`
 	Labels          map[string]string      `json:"labels"`
@@ -227,6 +277,8 @@ type spec struct {
 	Mounts          []mount                `json:"mounts"`
 	Devices         []device               `json:"devices,omitempty"`
 	GPUs            []string               `json:"gpus,omitempty"`
+	ResourceLimits  *resourceLimits        `json:"resource_limits,omitempty"`
+	SELinuxOptions  []string               `json:"selinux_opts,omitempty"`
 }
 
 type networkSpec struct {
@@ -244,6 +296,12 @@ func (c config) launchSpec(p *plan, nonce string) (spec, error) {
 	if err != nil {
 		return spec{}, err
 	}
+	qwen4 := p.Runtime.Adapter == "strata_qwen4_hip_v1"
+	credentialPath := providerKey
+	if qwen4 {
+		// Distro-managed mounts can make /run/secrets read-only before crun binds a file there.
+		credentialPath = qwen4ProviderKey
+	}
 	s := spec{
 		Name: "strix-" + c.Installation, Image: p.Runtime.Image, Entrypoint: []string{entrypoint}, Command: args,
 		Labels:          map[string]string{installationLabel: c.Installation, operationLabel: nonce},
@@ -253,12 +311,21 @@ func (c config) launchSpec(p *plan, nonce string) (spec, error) {
 			"PYTHONNOUSERSITE": "1"},
 		Mounts: []mount{
 			{Type: "bind", Source: c.modelDir(p), Destination: "/models", Options: []string{"rbind", "ro", "nosuid", "nodev"}},
-			{Type: "bind", Source: c.ServingCredential, Destination: providerKey, Options: []string{"bind", "ro", "nosuid", "nodev"}},
+			{Type: "bind", Source: c.ServingCredential, Destination: credentialPath, Options: []string{"bind", "ro", "nosuid", "nodev"}},
 		},
 	}
 	if c.Relabel {
 		for i := range s.Mounts {
 			s.Mounts[i].Options = append(s.Mounts[i].Options, "z")
+		}
+	}
+	if qwen4 {
+		// Container root maps to the unprivileged service account that owns the private store.
+		s.User = "0:0"
+		s.ResourceLimits = &resourceLimits{}
+		s.ResourceLimits.Memory.Limit = p.Profile.Settings["memory_gib"] * gib
+		if c.GPU.SELinuxType != "" {
+			s.SELinuxOptions = []string{"type:" + c.GPU.SELinuxType}
 		}
 	}
 	if n := c.PrivateNetwork; n != nil {

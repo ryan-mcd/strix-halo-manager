@@ -18,6 +18,7 @@ pub mod podman_backend;
 pub mod provider;
 pub mod store;
 pub mod telemetry;
+pub mod transport_tls;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

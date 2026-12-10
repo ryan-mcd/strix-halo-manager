@@ -40,6 +40,58 @@ podman pull docker.io/kyuz0/amd-strix-halo-toolboxes@sha256:c76750126c1adde03f0e
 
 If you already have the pinned SmolLM2 GGUF, add `--model /absolute/path/to/file.gguf` during setup to use it offline. If the system CA bundle is elsewhere, use `--ca-bundle`.
 
+## ROCm on a generic Linux host
+
+Run Podman as the account that will serve models. Check that Linux exposes `/dev/kfd` and the AMD render node you intend to use. The account needs permission to open both devices through the distribution's device rules. `/dev/dri/renderD128` is the example node. Use your actual render node in `backend.json` and `app.kube.yaml`. [AMD container GPU access](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/how-to/docker.html)
+
+```sh
+podman info --format '{{.Host.Security.Rootless}} {{.Host.Security.SELinuxEnabled}}'
+ls -l /dev/kfd /dev/dri/renderD*
+id
+```
+
+The first value should be `true`. The second indicates whether Podman uses SELinux. On a host without SELinux, leave `gpu.selinux_type` unset and use the host's normal Podman device-access policy. On an enforcing Fedora-style host, configure Qwen4 Strata to use `strix_rocm.process` for KFD memory mapping. The confined policy is designed for enforcing mode with `container_use_devices` off. [Observed KFD mapping failure and policy check](evidence/strata-qwen4-2026-12-10.md#podman-confinement)
+
+### Install the confined policy on Fedora-style hosts
+
+The example assumes the `targeted` SELinux policy, a `/dev/kfd` node labeled `hsa_device_t`, and the container template at `/usr/share/udica/templates/base_container.cil`. Fedora provides the template in `container-selinux` and `semodule` in `policycoreutils`. On a different SELinux distribution, have the administrator verify the local device label and container policy before using the module. [Fedora container-selinux package](https://packages.fedoraproject.org/pkgs/container-selinux/container-selinux/) · [Reviewed ROCm policy source](../host/0008-strix-rocm-device-policy.patch)
+
+From the Strix Manager checkout, extract the CIL module from the reviewed host patch and have an administrator install it. `semodule` applies it to the running host.
+
+```sh
+policy_dir=$(mktemp -d)
+awk '
+  /^diff --git / { in_policy = ($0 ~ /\/strix_rocm\.cil$/) }
+  in_policy && /^\+([^+]|$)/ { print substr($0, 2) }
+' host/0008-strix-rocm-device-policy.patch > "$policy_dir/strix_rocm.cil"
+test -s "$policy_dir/strix_rocm.cil" &&
+  sudo semodule -s targeted -i /usr/share/udica/templates/base_container.cil \
+    "$policy_dir/strix_rocm.cil"
+```
+
+Set `gpu.selinux_type` to `strix_rocm.process` in the approved `backend.json`. For example, a direct device setup using `/dev/dri/renderD128` has this `gpu` value.
+
+```json
+{
+  "kind": "direct",
+  "render_node": "/dev/dri/renderD128",
+  "selinux_type": "strix_rocm.process"
+}
+```
+
+Recreate the app Pod if the driver is already running so it reads the updated approvals.
+
+After loading the digest-pinned Qwen4 provider image into the serving account's image store, substitute its reference below. Run the label check as that account before staging the model. The output should contain `:strix_rocm.process:`.
+
+```sh
+podman run --rm --pull=never --network none --user 0:0 \
+  --read-only --cap-drop=all --security-opt no-new-privileges \
+  --security-opt label=type:strix_rocm.process --entrypoint /bin/cat \
+  REPLACE_WITH_PROVIDER_IMAGE_AT_DIGEST /proc/self/attr/current
+```
+
+The label check uses no model or GPU. The confined Qwen4 acceptance procedure imports the pinned pack, activates the provider, checks its label, and verifies MTP streaming through the gateway. [Rootless Podman acceptance](evidence/strata-qwen4-2026-12-10.md#rootless-podman-acceptance)
+
 ## Start
 
 Start the dedicated Podman API process and leave it running (it does not require a systemd service):

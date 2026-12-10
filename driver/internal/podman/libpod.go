@@ -114,10 +114,11 @@ func candidate(items []summary, installation string) (string, bool) {
 }
 
 type inspection struct {
-	ID          string `json:"Id"`
-	Name        string
-	ImageDigest string
-	State       *struct {
+	ID           string `json:"Id"`
+	Name         string
+	ImageDigest  string
+	ProcessLabel string
+	State        *struct {
 		Status  string
 		Running *bool
 	}
@@ -126,8 +127,10 @@ type inspection struct {
 		Cmd        []string
 		Labels     map[string]string
 		Env        []string
+		User       string
 	}
 	HostConfig *struct {
+		Memory         int64
 		Privileged     *bool
 		ReadonlyRootfs *bool
 		NetworkMode    string
@@ -185,6 +188,9 @@ func (i *inspection) matches(id string, s spec, private *privateNetwork) bool {
 	if !slices.Equal(entry, s.Entrypoint) || !slices.Equal(i.Config.Cmd, s.Command) {
 		return false
 	}
+	if s.User != "" && i.Config.User != s.User {
+		return false
+	}
 	for key, value := range s.Labels {
 		if i.Config.Labels[key] != value {
 			return false
@@ -200,6 +206,15 @@ func (i *inspection) matches(id string, s spec, private *privateNetwork) bool {
 		h.ReadonlyRootfs == nil || !*h.ReadonlyRootfs || len(h.CapAdd) != 0 ||
 		!slices.Contains(h.SecurityOpt, "no-new-privileges") || len(i.Mounts) != len(s.Mounts) {
 		return false
+	}
+	if s.ResourceLimits != nil && h.Memory != s.ResourceLimits.Memory.Limit {
+		return false
+	}
+	if len(s.SELinuxOptions) != 0 {
+		label := strings.SplitN(i.ProcessLabel, ":", 4)
+		if len(label) != 4 || s.SELinuxOptions[0] != "type:"+label[2] {
+			return false
+		}
 	}
 	for _, want := range s.Mounts {
 		count := 0

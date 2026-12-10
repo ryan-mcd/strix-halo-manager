@@ -587,10 +587,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn run_controller_mode(demo: bool) -> strix_manager::store::Result<()> {
+    use strix_manager::transport_tls::InternalTransport;
+
     let listen = controller_listen()?;
+    let transport = InternalTransport::from_env("STRIX_CONTROLLER_TRANSPORT")?;
     let tls = controller_transport::server_tls()?;
-    if tls.is_none() && (!demo || !listen.ip().is_loopback()) {
-        return Err("controller requires TLS outside loopback demo mode".into());
+    match transport {
+        InternalTransport::Tls if tls.is_none() && (!demo || !listen.ip().is_loopback()) => {
+            return Err("controller requires TLS outside loopback demo mode".into());
+        }
+        InternalTransport::Mesh => {
+            if tls.is_some() {
+                return Err("controller TLS files are incompatible with mesh transport".into());
+            }
+            let private = match listen.ip() {
+                IpAddr::V4(ip) => ip.is_private(),
+                IpAddr::V6(ip) => ip.is_unique_local(),
+            };
+            if !listen.ip().is_loopback() && !private {
+                return Err("controller mesh listener requires a private or loopback IP".into());
+            }
+        }
+        _ => {}
     }
     let credential = controller_transport::credential()?;
     let listener = tokio::net::TcpListener::bind(listen).await?;

@@ -62,13 +62,14 @@ def configure_models(cluster, args):
     return {'models': [plan['model'] for plan in plans], 'runtimes': [runtime]}, plans
 
 
-def storage(cluster):
+def storage(cluster, size_gib=8):
     volumes = []
     for name in ('state', 'journal', 'offline-source', 'models'):
         path = f'/var/local/strix-8/{name}'
         mode = '0755' if name == 'offline-source' else '0700'
         cluster.node_exec('install', '-d', '-m', mode, '-o', '65532', '-g', '65532', path)
-        spec = {'storageClassName': '', 'accessModes': ['ReadWriteOnce'], 'capacity': {'storage': '8Gi'},
+        capacity = f'{size_gib if name in ("models", "offline-source") else 8}Gi'
+        spec = {'storageClassName': '', 'accessModes': ['ReadWriteOnce'], 'capacity': {'storage': capacity},
                 'hostPath': {'path': path, 'type': 'Directory'}}
         if name == 'models':
             del spec['hostPath']
@@ -81,7 +82,7 @@ def storage(cluster):
             volumes.extend([split.resource('PersistentVolume', pv, None, spec=spec),
                             split.resource('PersistentVolumeClaim', name, spec={
                                 'storageClassName': '', 'volumeName': pv, 'accessModes': ['ReadWriteOnce'],
-                                'resources': {'requests': {'storage': '8Gi'}}})])
+                                'resources': {'requests': {'storage': capacity}}})])
     cluster.node_exec('install', '-d', '-m', '0700', '-o', '65532', '-g', '65532',
                       '/var/local/strix-8/journal/journal')
     cluster.apply(split.resource('StorageClass', STORAGE, None, api='storage.k8s.io/v1',

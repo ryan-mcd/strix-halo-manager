@@ -2,6 +2,7 @@
 target
 out
 demo-data
+scratch
 .env
 *.sqlite*
 ._*

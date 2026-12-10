@@ -34,18 +34,19 @@ Use `--demo` on both commands for a split simulation. The controller also accept
 
 ## Download the test images
 
-The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. After the Gitleaks check, it builds the Linux AMD64 manager, Podman driver and Kubernetes driver OCI archives from the same commit. It verifies the packaged executables and runs the console API smoke test. Successful pushes to `main` publish all three test images to GitHub Container Registry.
+The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. After the Gitleaks check, it builds the Linux AMD64 manager, Podman driver, Kubernetes driver and Strata Qwen4 provider OCI archives. It verifies the packaged executables and runs the console API smoke test. Successful pushes to `main` publish the four test images to GitHub Container Registry.
 
 ```sh
 podman pull ghcr.io/ryan-mcd/strix-halo-manager:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-podman-driver:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-kubernetes-driver:test
+podman pull ghcr.io/ryan-mcd/strix-halo-manager-strata-qwen4:test
 podman tag ghcr.io/ryan-mcd/strix-halo-manager:test localhost/strix-manager:test
 ```
 
 The packages may require authentication. The `test` tags follow successful main-branch publications. For a matched set, use the manifest digests from the same workflow run.
 
-For any successful build, download and extract the `strix-test-image-<commit>` artifact. It contains `strix-manager.oci.tar`, `strix-podman-driver.oci.tar`, `strix-kubernetes-driver.oci.tar`, a manifest for each image, the matching host helper, the source commit and checksums. The Validate workflow also builds these archives in its candidate artifact. GitHub builds the selected committed revision.
+Download and extract the `strix-test-image-<commit>` artifact. It contains `strix-manager.oci.tar`, `strix-podman-driver.oci.tar`, `strix-kubernetes-driver.oci.tar`, `strix-strata-qwen4.oci.tar`, a manifest for each image, the matching host helper, the source commit and checksums. The Validate workflow also builds the manager and driver archives in its candidate artifact. GitHub builds the selected committed revision.
 
 In the extracted directory, verify the files and load the manager and selected driver.
 
@@ -55,9 +56,14 @@ image=$(podman pull --quiet "oci-archive:$PWD/strix-manager.oci.tar")
 podman tag "$image" localhost/strix-manager:test
 podman load -i strix-podman-driver.oci.tar       # Rootless Podman
 podman load -i strix-kubernetes-driver.oci.tar   # Local Kubernetes image staging
+podman load -i strix-strata-qwen4.oci.tar        # Qwen4 provider on Strix Halo
 ```
 
 These are unsigned test builds. For deployment configuration, follow the [rootless Podman setup](docs/podman-poc.md) or the [Kubernetes split setup](docs/platform-drivers.md#kubernetes-deployment-and-acceptance).
+
+For the Qwen4 provider, use the immutable provider digest and the pinned offline artifact layout. See the tested image digests, hardware results, and rerun commands. [Qwen4 verification](docs/evidence/strata-qwen4-2026-12-10.md)
+
+Configure Podman device access and, on SELinux hosts, verify that the serving account can apply the confined process label. [ROCm on a generic Linux host](docs/podman-poc.md#rocm-on-a-generic-linux-host)
 
 To try the downloaded image in simulation mode with rootless Podman, run:
 

@@ -1,0 +1,62 @@
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: strix-controller
+  namespace: strix
+spec:
+  selector: {matchLabels: {app: strix-controller}}
+  portLevelMtls:
+    "8091": {mode: STRICT}
+    # Bifrost reaches the colocated gateway under its existing NetworkPolicy.
+    "8081": {mode: PERMISSIVE}
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: strix-kubernetes-driver
+  namespace: strix
+spec:
+  selector: {matchLabels: {app: strix-kubernetes-driver}}
+  mtls: {mode: STRICT}
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: strix-controller
+  namespace: strix
+spec:
+  selector: {matchLabels: {app: strix-controller}}
+  action: DENY
+  rules:
+    - from:
+        - source: {notServiceAccounts: [strix/strix-console]}
+      to:
+        - operation: {ports: ["8091"]}
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: strix-kubernetes-driver
+  namespace: strix
+spec:
+  selector: {matchLabels: {app: strix-kubernetes-driver}}
+  action: ALLOW
+  rules:
+    - from:
+        - source: {serviceAccounts: [strix/strix-controller]}
+      to:
+        - operation: {ports: ["8092"]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strix-console-istiod
+  namespace: strix
+spec:
+  podSelector: {matchLabels: {app: strix-console}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: istio-system}}
+          podSelector: {matchLabels: {app: istiod}}
+      ports: [{protocol: TCP, port: 15012}]

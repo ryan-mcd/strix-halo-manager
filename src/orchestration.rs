@@ -230,6 +230,25 @@ pub fn runtime_command(
                 strata_config: Some(config),
             })
         }
+        Adapter::StrataQwen4HipV1 => {
+            let parallel = setting("parallel", 1, 8)?.to_string();
+            setting("memory_gib", 36, 124)?;
+            let draft = crate::artifacts::qwen4_strata_draft(&plan.model)?;
+            if plan.runtime.target != "gfx1151" {
+                return Err("unsupported_runtime_settings");
+            }
+            Ok(RuntimeCommand {
+                entrypoint: strings(&["/opt/strata/control/python/bin/python3.12"]),
+                args: strings(&[
+                    "/opt/strata/launch-qwen4.py",
+                    &alias,
+                    &context,
+                    &parallel,
+                    if draft { "mtp" } else { "off" },
+                ]),
+                strata_config: None,
+            })
+        }
         _ => Err("unsupported_runtime_adapter"),
     }
 }
@@ -405,6 +424,66 @@ mod tests {
         let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
         let command = runtime_command(&policy, &plan).unwrap();
         assert_eq!(command.strata_config.unwrap()["model_name"], "fixture");
+    }
+
+    #[test]
+    fn qwen4_launch_uses_the_pinned_provider_contract() {
+        let mut plan = fixture_plan();
+        plan.model =
+            serde_json::from_str(include_str!("../fixtures/strata-qwen4.model.json")).unwrap();
+        plan.profile.model = plan.model.reference.clone();
+        plan.runtime.target = "gfx1151".into();
+        plan.runtime.formats = vec![Format::StrataQwen4PackV1];
+        plan.runtime.adapter = Adapter::StrataHipV1;
+        assert!(ApprovalPolicy::new(vec![plan.clone()]).is_err());
+        plan.runtime.adapter = Adapter::StrataQwen4HipV1;
+        plan.runtime.parameters.insert(
+            "parallel".into(),
+            Parameter {
+                label: "Parallel".into(),
+                min: 1,
+                max: 1,
+                default: 1,
+            },
+        );
+        plan.profile.settings.insert("parallel".into(), 1);
+        plan.runtime.parameters.insert(
+            "memory_gib".into(),
+            Parameter {
+                label: "Memory (GiB)".into(),
+                min: 36,
+                max: 124,
+                default: 36,
+            },
+        );
+        plan.profile.settings.insert("memory_gib".into(), 36);
+        let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+        let command = runtime_command(&policy, &plan).unwrap();
+        assert_eq!(
+            command.entrypoint,
+            ["/opt/strata/control/python/bin/python3.12"]
+        );
+        assert_eq!(command.args[0], "/opt/strata/launch-qwen4.py");
+        assert_eq!(command.args.last().unwrap(), "mtp");
+        assert!(command.strata_config.is_none());
+
+        let root = std::env::temp_dir().join(format!("strix-qwen4-{}", crate::random().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        for file in &mut plan.model.files {
+            use sha2::{Digest, Sha256};
+            let path = root.join(&file.path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"fixture").unwrap();
+            file.bytes = 7;
+            file.digest = format!("{:x}", Sha256::digest(b"fixture"));
+        }
+        let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        let verify = || crate::artifacts::verify_approved_files(&policy, &plan.model, &root, owner);
+        assert_eq!(verify(), Ok(()));
+        std::fs::write(root.join("draft/experts.bin"), b"changed").unwrap();
+        assert_eq!(verify(), Err("artifact_digest_or_metadata_mismatch"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

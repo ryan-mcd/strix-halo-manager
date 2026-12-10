@@ -1,4 +1,4 @@
-// Package drivertransport configures the authenticated TLS driver boundary.
+// Package drivertransport configures the authenticated driver boundary.
 package drivertransport
 
 import (
@@ -11,6 +11,8 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -63,11 +65,26 @@ func ListenPrivateTLS(address, cert, key string) (net.Listener, grpc.ServerOptio
 	return listenTLS(address, cert, key, true)
 }
 
-func listenTLS(address, cert, key string, private bool) (net.Listener, grpc.ServerOption, error) {
+// ListenMesh accepts plaintext HTTP/2 behind an authenticated mesh proxy.
+func ListenMesh(address string) (net.Listener, error) {
+	if err := validateAddress(address, true); err != nil {
+		return nil, err
+	}
+	return net.Listen("tcp", address)
+}
+
+func validateAddress(address string, private bool) error {
 	host, _, err := net.SplitHostPort(address)
 	ip := net.ParseIP(host)
 	if err != nil || !(ip.IsLoopback() || private && ip.IsPrivate()) {
-		return nil, nil, fmt.Errorf("driver listen address must be a literal IP on the allowed network and a port")
+		return fmt.Errorf("driver listen address must be a literal IP on the allowed network and a port")
+	}
+	return nil
+}
+
+func listenTLS(address, cert, key string, private bool) (net.Listener, grpc.ServerOption, error) {
+	if err := validateAddress(address, private); err != nil {
+		return nil, nil, err
 	}
 	certificate, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
@@ -77,7 +94,22 @@ func listenTLS(address, cert, key string, private bool) (net.Listener, grpc.Serv
 	if err != nil {
 		return nil, nil, err
 	}
+	current := &certificate
+	var mu sync.Mutex
+	var nextCheck time.Time
 	return listener, grpc.Creds(credentials.NewTLS(&tls.Config{
-		MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate},
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if now := time.Now(); !now.Before(nextCheck) {
+				nextCheck = now.Add(5 * time.Second)
+				// Keep the most recent valid pair if one Secret projection is incomplete.
+				if pair, err := tls.LoadX509KeyPair(cert, key); err == nil {
+					current = &pair
+				}
+			}
+			return current, nil
+		},
 	})), nil
 }

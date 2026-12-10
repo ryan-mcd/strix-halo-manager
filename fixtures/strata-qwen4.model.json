@@ -1,0 +1,109 @@
+{
+  "reference": {
+    "id": "qwen4-35b-a3b-ud-q8-k-xl",
+    "revision": "41ee4fb95c1a552ac7ad3df7a02ad49ea8fad45fe7ed136002603f671db834b9"
+  },
+  "schema": 1,
+  "name": "Unsloth Qwen4-35B-A3B with MTP",
+  "architecture": "qwen4exp_q4_lite",
+  "format": "strata_qwen4_pack_v1",
+  "quantization": "UD-Q8_K_XL",
+  "tokenizer": "Qwen4",
+  "source": {
+    "kind": "offline"
+  },
+  "files": [
+    {
+      "path": "dense.gguf",
+      "bytes": 38811802752,
+      "digest": "bfa3e92049721f81b4f7d9da30bfaee3b4c9b034591d185e11c96700a315929f",
+      "role": "weights"
+    },
+    {
+      "path": "ple.gguf",
+      "bytes": 21760487616,
+      "digest": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+      "role": "weights"
+    },
+    {
+      "path": "pack/dense.bin",
+      "bytes": 3619836416,
+      "digest": "8a64212b55b2d2ace93454cfe98d1a2b1006929666e781109951f469cf1bda88",
+      "role": "weights"
+    },
+    {
+      "path": "pack/index.txt",
+      "bytes": 82485,
+      "digest": "89fb4dc24bb95b5b701d02fbd1f3488d750485e6f5ff3c982bb40aa50678cb31",
+      "role": "config"
+    },
+    {
+      "path": "pack/native_experts.txt",
+      "bytes": 2663,
+      "digest": "d6a8c8b57d0396589d866ceadd4c023deb5aad41fb4599c0f3c16710b23920c7",
+      "role": "config"
+    },
+    {
+      "path": "pack/tokenizer/vocab.json",
+      "bytes": 5737005,
+      "digest": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/merges.txt",
+      "bytes": 3353258,
+      "digest": "4ba698529766c7a2f5052083ea10cdf2485577f5237a332ee291054eb11e3332",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/token_type.json",
+      "bytes": 744960,
+      "digest": "4b6efcb1612066847b5ad7522d44908d311484f022bd521f470daa621c29db36",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/tokenizer.json",
+      "bytes": 523,
+      "digest": "c931255288f4b36a41a5dab6e5d764c139fd9b69e29711c6cef1839369b986d2",
+      "role": "tokenizer"
+    },
+    {
+      "path": "pack/tokenizer/chat_template.jinja",
+      "bytes": 11373,
+      "digest": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+      "role": "tokenizer"
+    },
+    {
+      "path": "draft/dense.bin",
+      "bytes": 69106688,
+      "digest": "5c081e3d658b60df8e83ace9aefa2c83dda746a35bb485d2d1b881edfe662e7e",
+      "role": "draft"
+    },
+    {
+      "path": "draft/dense.txt",
+      "bytes": 1831,
+      "digest": "db53b6db9698cf1eaa6ea325860137137fda35af351dfa9fa4e78b76ed45fa40",
+      "role": "draft"
+    },
+    {
+      "path": "draft/experts.bin",
+      "bytes": 855638016,
+      "digest": "26b132ed7fb80fd1e1ce3234fdd5963ad2034a3dd9f31a156bc8c8aee1ec9a95",
+      "role": "draft"
+    },
+    {
+      "path": "draft/experts.txt",
+      "bytes": 86,
+      "digest": "8765f26a2b1733859fac05904299c432a715c48b655ab78bb5e796bd071cb253",
+      "role": "draft"
+    },
+    {
+      "path": "expert-profile.bin",
+      "bytes": 81944,
+      "digest": "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c",
+      "role": "config"
+    }
+  ],
+  "estimated_kv_bytes_per_token": null,
+  "compatibility": []
+}

@@ -3323,6 +3323,9 @@ pub fn workload(
         requests.insert(config.gpu_resource.clone(), json!(1));
         requests.insert("memory".into(), json!(format!("{memory_gib}Gi")));
         resources["requests"] = Value::Object(requests);
+        if plan.runtime.adapter == crate::domain::Adapter::StrataQwen4HipV1 {
+            resources["limits"]["memory"] = json!(format!("{memory_gib}Gi"));
+        }
     }
     let container = json!({"name":"inference","image":plan.runtime.image,"imagePullPolicy":"IfNotPresent","command":command.entrypoint,"args":command.args,
         "ports":[{"name":"inference","containerPort":8080,"protocol":"TCP"}],"resources":resources,"volumeMounts":mounts,

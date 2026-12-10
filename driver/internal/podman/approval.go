@@ -64,9 +64,10 @@ type config struct {
 }
 
 type gpuConfig struct {
-	Kind   string `json:"kind"`
-	Render string `json:"render_node"`
-	Name   string `json:"name"`
+	Kind        string `json:"kind"`
+	Render      string `json:"render_node"`
+	Name        string `json:"name"`
+	SELinuxType string `json:"selinux_type"`
 }
 
 type privateNetwork struct {
@@ -128,6 +129,7 @@ type plan struct {
 		Reference  reference            `json:"reference"`
 		Image      string               `json:"image"`
 		Adapter    string               `json:"adapter"`
+		Target     string               `json:"target"`
 		Formats    []string             `json:"formats"`
 		Parameters map[string]parameter `json:"parameters"`
 	} `json:"runtime"`
@@ -290,6 +292,9 @@ func (c config) validate() error {
 	default:
 		return errors.New("invalid GPU mode")
 	}
+	if c.GPU.SELinuxType != "" && c.GPU.SELinuxType != confinedROCmType {
+		return errors.New("unsupported GPU SELinux type")
+	}
 	return nil
 }
 
@@ -406,6 +411,10 @@ func (p *plan) memoryRequired(size, overhead, reserve uint64) (uint64, error) {
 		memory += *p.Model.KV * context
 	}
 	memory = max(memory, budget)
+	if p.Runtime.Adapter == "strata_qwen4_hip_v1" {
+		// This adapter uses disk-backed experts under the approved cgroup limit.
+		memory = budget
+	}
 	if overhead > math.MaxUint64-memory || reserve > math.MaxUint64-memory-overhead {
 		return 0, errors.New("memory_estimate_unavailable")
 	}

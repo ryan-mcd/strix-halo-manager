@@ -1,12 +1,65 @@
 package podman
 
 import (
+	"encoding/json"
 	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestQwen4StrataApproval(t *testing.T) {
+	model, err := os.ReadFile("../../../fixtures/strata-qwen4.model.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p plan
+	if err := json.Unmarshal(model, &p.Model); err != nil {
+		t.Fatal(err)
+	}
+	p.Runtime.Adapter, p.Runtime.Target = "strata_qwen4_hip_v1", "gfx1151"
+	p.Runtime.Formats = []string{"strata_qwen4_pack_v1"}
+	p.Profile.Alias = "qwen4-handoff"
+	p.Profile.Settings = map[string]int64{"context": 2048, "parallel": 1, "memory_gib": 36}
+	exe, args, err := p.command()
+	if err != nil || exe != "/opt/strata/control/python/bin/python3.12" || !slices.Equal(args,
+		[]string{"/opt/strata/launch-qwen4.py", "--credential-file", "/run/strix-api-key", "qwen4-handoff", "2048", "1", "mtp"}) {
+		t.Fatalf("unexpected Qwen4 launch: %s %v %v", exe, args, err)
+	}
+	c := config{
+		Provider: netip.MustParseAddrPort("127.0.0.1:18080"),
+		GPU:      gpuConfig{Kind: "cdi", Name: "amd.com/gpu=0", SELinuxType: confinedROCmType},
+	}
+	spec, err := c.launchSpec(&p, "test")
+	if err != nil || spec.User != "0:0" || !slices.Equal(spec.SELinuxOptions, []string{"type:strix_rocm.process"}) ||
+		spec.ResourceLimits == nil || spec.ResourceLimits.Memory.Limit != 36*gib || !spec.NoNewPrivileges {
+		t.Fatalf("unexpected Qwen4 workload constraints: %+v %v", spec, err)
+	}
+	if spec.Mounts[1].Destination != "/run/strix-api-key" || !slices.Contains(spec.Mounts[1].Options, "ro") {
+		t.Fatalf("unexpected Qwen4 credential mount: %+v", spec.Mounts[1])
+	}
+	files := p.Model.Files
+	p.Model.Files = slices.DeleteFunc(slices.Clone(files), func(f artifact) bool { return f.Path == "draft/experts.txt" })
+	if _, _, err := p.command(); err == nil {
+		t.Fatal("accepted partial MTP pack")
+	}
+	p.Model.Files = slices.DeleteFunc(slices.Clone(files), func(f artifact) bool { return f.Role == "draft" })
+	_, args, err = p.command()
+	if err != nil || args[len(args)-1] != "off" {
+		t.Fatalf("unexpected Qwen4 launch without MTP: %v %v", args, err)
+	}
+	p.Model.Files = files
+	if required, err := p.memoryRequired(60*gib, gib, 2*gib); err != nil || required != 39*gib {
+		t.Fatalf("disk-backed memory budget: %d %v", required, err)
+	}
+	p.Runtime.Adapter = "strata_hip_v1"
+	if _, _, err := p.command(); err == nil {
+		t.Fatal("accepted Qwen4 pack for Flash Next engine")
+	}
+}
 
 func TestMemoryAdmissionEstimate(t *testing.T) {
 	kv := uint64(1024 * 1024)

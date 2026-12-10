@@ -1,0 +1,19 @@
+FROM docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS unpack
+COPY control.tar.gz hip.tar.gz /tmp/
+RUN echo '5b240a63b304ef15f5d02eb7997ff4a3a58aaa01675b412de74243d9f169eaa8  /tmp/control.tar.gz' | sha256sum -c - \
+ && echo '15a72613dab8e0f1fc2f5d87419933feb55c82fe94e4f101ad9dd0f98f7d4255  /tmp/hip.tar.gz' | sha256sum -c - \
+ && mkdir -p /opt/strata/control /opt/strata/hip \
+ && tar --extract --gzip --no-same-owner --file /tmp/control.tar.gz --directory /opt/strata/control \
+ && tar --extract --gzip --no-same-owner --file /tmp/hip.tar.gz --directory /opt/strata/hip
+
+FROM docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+COPY --from=unpack /opt/strata /opt/strata
+COPY launch-qwen4.py /opt/strata/launch-qwen4.py
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+RUN test "$(cat /opt/strata/control/VERSION)" = 0.1.78 \
+ && test "$(LD_LIBRARY_PATH=/opt/strata/hip /opt/strata/hip/strata --geometry)" = q4_lite \
+ && /opt/strata/control/python/bin/python3.12 /opt/strata/control/serve/server.py --help > /dev/null
+USER 65532:65532
+RUN --mount=type=bind,source=probe-strata-image.py,target=/tmp/probe-strata-image.py \
+    /opt/strata/control/python/bin/python3.12 /tmp/probe-strata-image.py --qwen4
+ENTRYPOINT ["/opt/strata/control/python/bin/python3.12", "/opt/strata/launch-qwen4.py"]

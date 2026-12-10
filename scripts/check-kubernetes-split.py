@@ -7,8 +7,10 @@ import copy
 import json
 from pathlib import Path
 import secrets
+import ssl
 import subprocess
 import tempfile
+import time
 
 import yaml
 
@@ -17,6 +19,7 @@ from smoke import ROOT, body, new_client, request, stop_server
 
 
 EXAMPLES = ROOT / 'deploy/kubernetes'
+PROFILES = ROOT / 'deploy/kubernetes-profiles'
 PLACEMENT = 'strix-halo.node-restriction.kubernetes.io/installation'
 GPU = 'fixtures.strix.invalid/gpu'
 
@@ -107,6 +110,36 @@ def tls_material(work, component, dns, namespace='strix'):
     return ca, tls
 
 
+def managed_profile(cluster, profile):
+    objects = list(yaml.safe_load_all(cluster.cli('kustomize', str(PROFILES / profile)).stdout))
+    bootstrap = 'strix-fixture-selfsigned'
+    issuer = 'strix-fixture-issuer'
+    cluster.apply(resource('ClusterIssuer', bootstrap, None, 'cert-manager.io/v1', spec={'selfSigned': {}}),
+                  resource('Certificate', 'strix-fixture-ca', 'cert-manager', 'cert-manager.io/v1', spec={
+                      'isCA': True, 'commonName': 'Strix acceptance CA', 'secretName': 'strix-fixture-ca',
+                      'issuerRef': {'name': bootstrap, 'kind': 'ClusterIssuer'}}))
+    cluster.cli('-n', 'cert-manager', 'wait', 'certificate/strix-fixture-ca', '--for=condition=Ready', '--timeout=90s')
+    root = cluster.cli('-n', 'cert-manager', 'get', 'secret/strix-fixture-ca', '-o', r'jsonpath={.data.tls\.crt}')
+    ca = base64.b64decode(root.stdout).decode()
+    cluster.apply(resource('ClusterIssuer', issuer, None, 'cert-manager.io/v1',
+                           spec={'ca': {'secretName': 'strix-fixture-ca'}}),
+                  config_map('strix-issuer-trust', 'ca.crt', ca, 'cert-manager'))
+    by_kind = {}
+    for obj in objects:
+        by_kind.setdefault(obj['kind'], []).append(obj)
+    for certificate in by_kind['Certificate']:
+        certificate['spec']['issuerRef']['name'] = issuer
+    cluster.apply(*by_kind['Certificate'], *by_kind.get('Bundle', []))
+    for ns in ('strix', 'strix-system') if profile == 'managed-tls' else ('strix-system',):
+        cluster.cli('-n', ns, 'wait', 'certificate', '--all', '--for=condition=Ready', '--timeout=90s')
+    if profile == 'managed-tls':
+        for bundle in ('strix-controller-ca', 'strix-driver-ca'):
+            cluster.cli('wait', f'bundle/{bundle}', '--for=condition=Synced', '--timeout=90s')
+            cluster.cli('-n', 'strix', 'wait', f'configmap/{bundle}', '--for=create', '--timeout=90s')
+            assert cluster.get('-n', 'strix', f'configmap/{bundle}')['data']['ca.crt'].strip() == ca.strip()
+    return objects, ca
+
+
 def storage(cluster, model):
     volumes = []
     for name in ('state', 'journal', 'models', 'offline-source'):
@@ -159,27 +192,43 @@ def fixtures(cluster, args, work, console_port):
 def install(cluster, args, work, console_port, catalog, plans, gpu_resource, *,
             existing_claim_uid=None, storage_config=None):
     tokens = {name: secrets.token_hex(32) for name in ('operator', 'viewer', 'controller', 'driver', 'gateway', 'provider')}
-    controller_ca, controller_tls = tls_material(work, 'controller', 'strix-controller.strix.svc')
-    driver_ca, driver_tls = tls_material(work, 'driver', 'strix-kubernetes-driver.strix.svc')
-    admission_ca, admission_tls = tls_material(work, 'admission', 'strix-admission.strix-system.svc', 'strix-system')
-    cluster.apply(controller_tls, driver_tls, admission_tls,
-                  secret('strix-console-auth', operator=tokens['operator'], viewer=tokens['viewer']),
+    profile = getattr(args, 'tls_profile', 'manual')
+    if profile == 'manual':
+        controller_ca, controller_tls = tls_material(work, 'controller', 'strix-controller.strix.svc')
+        driver_ca, driver_tls = tls_material(work, 'driver', 'strix-kubernetes-driver.strix.svc')
+        admission_ca, admission_tls = tls_material(work, 'admission', 'strix-admission.strix-system.svc', 'strix-system')
+        cluster.apply(controller_tls, driver_tls, admission_tls,
+                      config_map('strix-controller-ca', 'ca.crt', controller_ca.read_text()),
+                      config_map('strix-driver-ca', 'ca.crt', driver_ca.read_text()))
+        objects = [obj for name in ('controller', 'console', 'driver', 'admission-service', 'admission',
+                                     'authorization', 'network-policy') for obj in examples(name)]
+        ca = admission_ca.read_text()
+    else:
+        objects, ca = managed_profile(cluster, profile)
+    (work / 'admission-ca.pem').write_text(ca)
+    cluster.apply(secret('strix-console-auth', operator=tokens['operator'], viewer=tokens['viewer']),
                   secret('strix-controller-auth', token=tokens['controller']),
                   secret('strix-driver-auth', token=tokens['driver']),
                   secret('strix-gateway-credential', token=tokens['gateway']),
                   secret('runtime-key', **{'api-key': tokens['provider']}),
                   config_map('strix-controller-catalog', 'catalog.json', json.dumps(catalog)),
-                  config_map('strix-controller-ca', 'ca.crt', controller_ca.read_text()),
-                  config_map('strix-driver-ca', 'ca.crt', driver_ca.read_text()),
                   config_map('strix-import-approval', 'approval.json', json.dumps({'plans': plans})))
 
     image = 'ghcr.io/REPLACE/strix-manager@sha256:REPLACE_WITH_64_HEX_DIGEST'
     api_ip = cluster.get('-n', 'default', 'svc/kubernetes')['spec']['clusterIP']
     origin = f'http://127.0.0.1:{console_port}'
     replacements = {image: args.manager, '10.0.0.20': '10.96.0.20', 'REPLACE_WITH_STATE_CLAIM': 'state',
-                    'https://REPLACE_WITH_CONSOLE_ORIGIN': origin}
-    controller = examples('controller', replacements)
-    cluster.apply(*controller[1:])
+                    'https://REPLACE_WITH_CONSOLE_ORIGIN': origin, 'REPLACE_WITH_DRIVER_JOURNAL_CLAIM': 'journal',
+                    'ghcr.io/REPLACE/strix-kubernetes-driver@sha256:REPLACE_WITH_64_HEX_DIGEST': args.driver,
+                    'REPLACE_BASE64_CA': base64.b64encode(ca.encode()).decode()}
+    rendered = yaml.safe_dump_all(objects)
+    for before, after in replacements.items():
+        rendered = rendered.replace(before, after)
+    objects = list(yaml.safe_load_all(rendered))
+    by_kind = {}
+    for obj in objects:
+        by_kind.setdefault(obj['kind'], []).append(obj)
+    cluster.apply(*by_kind['ServiceAccount'], *by_kind['Service'])
     service = cluster.get('-n', 'strix', 'svc/strix-node-1')
     backend = json.loads((EXAMPLES / 'backend.example.json').read_text())
     backend['workload'].update(gpu_resource=gpu_resource, service_cluster_ip=service['spec']['clusterIP'])
@@ -192,10 +241,16 @@ def install(cluster, args, work, console_port, catalog, plans, gpu_resource, *,
     guard['manager_service_account'] = 'strix-kubernetes-driver'
     cluster.apply(config_map('strix-kubernetes-driver-config', 'backend.json', json.dumps(backend)),
                   config_map('strix-admission-config', 'guard.json', json.dumps(guard), 'strix-system'))
-    cluster.apply(*examples('admission-service', {image: args.manager}))
+    deployments = {obj['metadata']['name']: obj for obj in by_kind['Deployment']}
+    cluster.apply(deployments.pop('strix-admission'))
     cluster.rollout('strix-system', 'strix-admission')
-    cluster.apply(*examples('admission', {'REPLACE_BASE64_CA': base64.b64encode(admission_ca.read_bytes()).decode()}))
-    cluster.apply(*examples('authorization'), *examples('network-policy'))
+    cluster.apply(*by_kind['ValidatingWebhookConfiguration'])
+    if profile != 'manual':
+        cluster.cli('wait', 'validatingwebhookconfiguration/strix-manager.example.invalid',
+                    '--for=jsonpath={.webhooks[0].clientConfig.caBundle}', '--timeout=90s')
+    for kind in ('Role', 'RoleBinding', 'NetworkPolicy', 'PeerAuthentication', 'AuthorizationPolicy'):
+        if kind in by_kind:
+            cluster.apply(*by_kind[kind])
 
     rendered = cluster.node_exec('crictl', 'images', '-q', args.driver)
     assert rendered.strip(), 'load the driver image into kind first'
@@ -204,11 +259,10 @@ def install(cluster, args, work, console_port, catalog, plans, gpu_resource, *,
          args.driver], input=json.dumps({field: backend[field] for field in ('workload', 'import', 'plans')}),
         check=True, capture_output=True, text=True, timeout=30).stdout)[0]
     check_admission(cluster, template)
-    console = examples('console', replacements)
-    console[0]['spec']['template']['spec']['containers'][0]['env'].append({'name': 'STRIX_ALLOW_HTTP', 'value': '1'})
-    driver = examples('driver', {'ghcr.io/REPLACE/strix-kubernetes-driver@sha256:REPLACE_WITH_64_HEX_DIGEST':
-                                 args.driver, 'REPLACE_WITH_DRIVER_JOURNAL_CLAIM': 'journal'})
-    cluster.apply(*console, controller[0], *driver)
+    (work / 'admission-templates.json').write_text(json.dumps(template))
+    deployments['strix-console']['spec']['template']['spec']['containers'][0]['env'].append(
+        {'name': 'STRIX_ALLOW_HTTP', 'value': '1'})
+    cluster.apply(*deployments.values())
     for role in ('console', 'controller', 'kubernetes-driver'):
         cluster.rollout('strix', f'strix-{role}')
     return origin, tokens
@@ -242,7 +296,7 @@ def check_admission(cluster, template):
           flush=True)
 
 
-def check_mounts(cluster):
+def check_mounts(cluster, profile='manual'):
     found = {}
     pods = cluster.get('-n', 'strix', 'pods')['items']
     for pod in pods:
@@ -251,6 +305,8 @@ def check_mounts(cluster):
             continue
         assert pod['spec']['automountServiceAccountToken'] is False
         for container in pod['status']['containerStatuses']:
+            if container['name'] == 'istio-proxy':
+                continue
             container_id = container['containerID'].split('://', 1)[1]
             info = json.loads(cluster.node_exec('crictl', 'inspect', container_id))
             mounts = {mount['destination'] for mount in info['info']['runtimeSpec']['mounts']}
@@ -261,7 +317,86 @@ def check_mounts(cluster):
     assert {'/driver-data', '/backend.json'} <= found['driver']
     assert {'/driver-data', '/backend.json', '/state', '/provider-secret', '/gateway-secret'}.isdisjoint(found['console'])
     assert {'/driver-data', '/backend.json', '/provider-secret'}.isdisjoint(found['controller'])
+    if profile == 'istio':
+        for role, paths in {'console': ['/controller-ca'], 'controller': ['/driver-ca', '/controller-tls'],
+                            'driver': ['/driver-tls']}.items():
+            assert found[role].isdisjoint(paths)
     print('PASS: running console, controller and gateway are tokenless, and only the driver mounts the projected token',
+          flush=True)
+
+
+def check_renewal(cluster, args, work):
+    endpoints = [('strix-system', 'strix-admission', 9443)]
+    if args.tls_profile == 'managed-tls':
+        endpoints += [('strix', 'strix-controller', 8091), ('strix', 'strix-kubernetes-driver', 8092)]
+    ca_path = '/tmp/strix-tls-fixture-ca.pem'
+    cluster.node_exec('tee', ca_path, data=(work / 'admission-ca.pem').read_bytes())
+
+    def current(namespace, name, port):
+        [pod] = cluster.get('-n', namespace, 'pods', '-l', f'app={name}')['items']
+        ip = pod['status']['podIP']
+        dns = f'{name}.{namespace}.svc'
+        output = cluster.node_exec('openssl', 's_client', '-connect', f'{ip}:{port}', '-servername', dns,
+                                   '-verify_hostname', dns, '-verify_return_error', '-CAfile', ca_path,
+                                   data=b'').decode()
+        start, end = '-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----'
+        pem = start + output.split(start, 1)[1].split(end, 1)[0] + end
+        return pod['metadata']['uid'], ssl.PEM_cert_to_DER_cert(pem)
+
+    previous = {endpoint: current(*endpoint) for endpoint in endpoints}
+    for namespace, name, _ in endpoints:
+        subprocess.run([args.cmctl, 'renew', '--kubeconfig', str(args.kubeconfig),
+                        '--context', f'kind-{args.cluster}', '-n', namespace, name], check=True, timeout=30)
+
+    def renewed(endpoint):
+        uid, certificate = current(*endpoint)
+        old_uid, old_certificate = previous[endpoint]
+        assert uid == old_uid, (endpoint, old_uid, uid)
+        if certificate == old_certificate:
+            time.sleep(1)
+            return False
+        return True
+
+    for endpoint in endpoints:
+        wait_for(lambda: renewed(endpoint), f'{endpoint[1]} to serve its renewed certificate', timeout=160)
+    check_admission(cluster, json.loads((work / 'admission-templates.json').read_text()))
+    print(f'PASS: {len(endpoints)} TLS endpoints served renewed, CA-verified certificates with unchanged Pod UIDs',
+          flush=True)
+
+
+def check_mesh_denials(cluster, args, tokens):
+    cluster.apply(resource('NetworkPolicy', 'strix-mesh-test-peers', api='networking.k8s.io/v1', spec={
+        'podSelector': {'matchExpressions': [{'key': 'app', 'operator': 'In',
+                                               'values': ['strix-controller', 'strix-kubernetes-driver']}]},
+        'policyTypes': ['Ingress'], 'ingress': [{'from': [
+            {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'strix-edge'}},
+             'podSelector': {'matchLabels': {'strix-mesh-test': 'denied'}}}],
+            'ports': [{'port': port, 'protocol': 'TCP'} for port in (8091, 8092)]}]}))
+    for name, inject in [('mesh-denied', 'true'), ('plaintext-denied', 'false')]:
+        pod = resource('Pod', name, 'strix-edge', spec={
+            'automountServiceAccountToken': False,
+            'containers': [{'name': 'probe', 'image': args.probe, 'command': ['sleep', '600']}]})
+        pod['metadata']['labels'] = {'strix-mesh-test': 'denied', 'sidecar.istio.io/inject': inject}
+        cluster.apply(pod)
+        cluster.cli('-n', 'strix-edge', 'wait', f'pod/{name}', '--for=condition=Ready', '--timeout=90s')
+        spec = cluster.get('-n', 'strix-edge', f'pod/{name}')['spec']
+        sidecars = spec['containers'] + spec.get('initContainers', [])
+        assert any(c['name'] == 'istio-proxy' for c in sidecars) == (inject == 'true')
+        probes = [('controller', (), 'http://strix-controller.strix.svc:8091/internal/v1/status'),
+                  ('driver', ('--http2-prior-knowledge', '-H', 'Content-Type: application/grpc',
+                              '--data-binary', ''),
+                   'http://strix-kubernetes-driver.strix.svc:8092/strix.driver.v1.PlatformDriver/Observe')]
+        for role, options, url in probes:
+            result = cluster.cli('-n', 'strix-edge', 'exec', name, '-c', 'probe', '--', 'curl', '-isS',
+                                 '--max-time', '4', '-H', f'Authorization: Bearer {tokens[role]}',
+                                 '-w', '\n%{http_code}', *options, url, check=False)
+            if inject == 'true':
+                assert result.returncode == 0 and (result.stdout.endswith('\n403') or
+                                                   'grpc-status: 7' in result.stdout.lower()), (name, role, result.stdout, result.stderr)
+            else:
+                assert result.returncode and result.stdout.endswith('\n000'), (name, role, result.stdout, result.stderr)
+    cluster.cli('-n', 'strix', 'delete', 'networkpolicy/strix-mesh-test-peers')
+    print('PASS: both private APIs rejected an unauthorized mesh identity and a plaintext peer with valid bearers',
           flush=True)
 
 
@@ -365,13 +500,19 @@ def main():
     parser.add_argument('--driver', required=True)
     parser.add_argument('--provider', required=True)
     parser.add_argument('--probe', required=True)
+    parser.add_argument('--tls-profile', choices=('manual', 'managed-tls', 'istio'), default='manual')
+    parser.add_argument('--cmctl', default='cmctl', help='cert-manager CLI for forcing fixture certificate renewal')
     args = parser.parse_args()
     console_port, gateway_port = reserve_ports(2)
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='strix-kube-split-')))
         cluster = Cluster(args)
         origin, tokens, model, profiles = fixtures(cluster, args, work, console_port)
-        check_mounts(cluster)
+        check_mounts(cluster, args.tls_profile)
+        if args.tls_profile != 'manual':
+            check_renewal(cluster, args, work)
+        if args.tls_profile == 'istio':
+            check_mesh_denials(cluster, args, tokens)
         lifecycle(cluster, args, origin, tokens, model, profiles, console_port, gateway_port, stack)
 
 
