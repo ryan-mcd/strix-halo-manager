@@ -4,6 +4,8 @@ A self-hosted Rust console for a single Strix Halo inference machine. The browse
 
 **Status:** Local candidate. The [candidate evidence](docs/candidate-evidence.md) and [qualification matrix](docs/qualification.md) record the software tests, physical GPU results and remaining release checks.
 
+Start with the deployment guide to choose a platform, launch the console, and verify the inference endpoint. [Podman and Kubernetes quick start](docs/quick-start.md)
+
 For a direct Podman proof of concept without the legacy broker, follow the [short setup and start guide](docs/podman-poc.md). The experimental Kubernetes split and its synthetic cluster check are documented in [Platform drivers](docs/platform-drivers.md#kubernetes-deployment-and-acceptance). The [physical Halo qualification](docs/evidence/kubernetes-halo-2026-12-09.md) covers llama.cpp Vulkan and a fresh node-local claim on a disposable single-node cluster. The existing kube-play manifest and [legacy operator guide](docs/operator.md) still use the broker. NixOS has not been verified.
 
 ## Run the simulation
