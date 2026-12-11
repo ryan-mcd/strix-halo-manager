@@ -52,6 +52,22 @@ curl -fsS -o /dev/null -w '%{http_code}\n' "$STRIX_ORIGIN/healthz"
 cat "$STRIX_ROOT/secrets/operator"
 ```
 
+### Follow CI test images
+
+For a development server that tracks `main`, set the console, controller and gateway images in the installed `app.kube.yaml` to `ghcr.io/ryan-mcd/strix-halo-manager:test`. Set the driver image to `ghcr.io/ryan-mcd/strix-halo-manager-podman-driver:test`. Set `imagePullPolicy: IfNotPresent` on those four containers so a restart uses the locally staged images when available.
+
+For each update, pull both images as the serving account and check that they report the same source commit. CI publishes the tags separately, so they can briefly point to different builds.
+
+```sh
+manager_image=ghcr.io/ryan-mcd/strix-halo-manager:test
+driver_image=ghcr.io/ryan-mcd/strix-halo-manager-podman-driver:test
+podman pull "$manager_image" && podman pull "$driver_image" &&
+  podman image inspect --format '{{index .Labels "org.opencontainers.image.revision"}}' \
+    "$manager_image" "$driver_image"
+```
+
+Once the two revisions match, recreate the app pod with `podman kube play --replace "$STRIX_ROOT/app.kube.yaml"`. If systemd manages the pods through Quadlet, restart their existing user services instead. Verify that `/healthz` at the configured console origin returns HTTP 204.
+
 ## Kubernetes
 
 You need `kubectl`, permission to install the Strix admission webhook and RBAC, and a CNI that enforces `NetworkPolicy`. The approved Strix Halo node must advertise the GPU resource configured in the backend, `amd.com/gpu` in the example. Start with an explicit kubeconfig and check the context before applying resources.

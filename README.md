@@ -48,7 +48,7 @@ podman pull ghcr.io/ryan-mcd/strix-halo-manager-strata-qwen4:test
 podman tag ghcr.io/ryan-mcd/strix-halo-manager:test localhost/strix-manager:test
 ```
 
-The packages may require authentication. The `test` tags follow successful main-branch publications. For a matched set, use the manifest digests from the same workflow run.
+The packages may require authentication. The `:test` tags move with main-branch publications. Pin the manifest digests from one workflow run when you need to reproduce the exact tested images or record qualification evidence. For a development server that follows CI builds, see the [rootless Podman refresh procedure](docs/quick-start.md#follow-ci-test-images).
 
 Download and extract the `strix-test-image-<commit>` artifact. It contains `strix-manager.oci.tar`, `strix-podman-driver.oci.tar`, `strix-kubernetes-driver.oci.tar`, `strix-strata-qwen4.oci.tar`, a manifest for each image, the matching host helper, the source commit and checksums. The Validate workflow also builds the manager and driver archives in its candidate artifact. GitHub builds the selected committed revision.
 

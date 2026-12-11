@@ -30,7 +30,7 @@ sources:
 
 # Test images
 
-**Build test image** runs Gitleaks before building Linux AMD64 OCI archives for the manager, both platform drivers, and the Strata Qwen4 provider. It checks the packaged manager binaries and runs the console smoke test. The Qwen4 image build runs a mock provider probe. The workflow uploads the archives with checksums and manifest digests. Successful pushes to `main` publish the images to GHCR under moving `:test` tags. Use digests from the same workflow run to install a matched set. Use the [runtime evidence](runtimes.md) for physical GPU results from specific builds.[^test-image-workflow][^qwen4-build]
+**Build test image** runs Gitleaks before building Linux AMD64 OCI archives for the manager, both platform drivers, and the Strata Qwen4 provider. It checks the packaged manager binaries and runs the console smoke test. The Qwen4 image build runs a mock provider probe. The workflow uploads the archives with checksums and manifest digests. Successful pushes to `main` publish the images to GHCR under moving `:test` tags. Use digests from the same workflow run to reproduce the exact tested images. A rootless Podman development server can [follow the CI tags](../quick-start.md#follow-ci-test-images). See the [runtime evidence](runtimes.md) for physical GPU results from specific builds.[^test-image-workflow][^qwen4-build]
 
 | Image role | GHCR repository |
 | --- | --- |
