@@ -1,6 +1,7 @@
 use crate::{
     domain::{Action, Model, Profile, Revision, Runtime},
     now,
+    orchestration::ApprovedPlan,
     telemetry::{Benchmark, Sample},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -143,8 +144,19 @@ impl Store {
     }
 
     fn save<T: Serialize>(&mut self, kind: &str, key: &str, data: &T) -> Result<bool> {
-        let payload = serde_json::to_string(data)?;
         let tx = self.0.transaction()?;
+        let saved = Self::save_entry(&tx, kind, key, data)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    fn save_entry<T: Serialize>(
+        tx: &Transaction<'_>,
+        kind: &str,
+        key: &str,
+        data: &T,
+    ) -> Result<bool> {
+        let payload = serde_json::to_string(data)?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT data FROM catalog WHERE kind=?1 AND key=?2",
@@ -167,8 +179,7 @@ impl Store {
             "INSERT INTO catalog(kind,key,data) VALUES (?1,?2,?3)",
             params![kind, key, payload],
         )?;
-        audit(&tx, "operator", kind, None)?;
-        tx.commit()?;
+        audit(tx, "operator", kind, None)?;
         Ok(true)
     }
 
@@ -200,6 +211,17 @@ impl Store {
     }
     pub fn save_profile(&mut self, profile: &Profile) -> Result<bool> {
         self.save("profile", &profile.id, profile)
+    }
+    pub fn save_approved_plan(&mut self, plan: &ApprovedPlan) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        if !Self::save_entry(&tx, "model", &plan.model.reference.key(), &plan.model)?
+            || !Self::save_entry(&tx, "runtime", &plan.runtime.reference.key(), &plan.runtime)?
+            || !Self::save_entry(&tx, "profile", &plan.profile.id, &plan.profile)?
+        {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
     pub fn model(&self, reference: &Revision) -> Result<Option<Model>> {
         self.get("model", &reference.key())

@@ -71,6 +71,7 @@ jobs:
             /inputs/check.py /inputs/strix-manager
       - run: python3 scripts/check-offline-staging.py
       - run: python3 scripts/test_prepare_podman_smollm.py
+      - run: python3 scripts/test_strata_qwen4.py
       - run: python3 scripts/test_podman_strata_launcher.py
       - name: Check portable integration fixture syntax
         run: |

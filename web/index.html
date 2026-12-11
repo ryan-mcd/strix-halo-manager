@@ -24,6 +24,7 @@
       <nav aria-label="Console pages">
         <a href="#overview" aria-current="page">Overview</a>
         <a href="#library">Library</a>
+        <a href="#runtimes">Runtimes</a>
         <a href="#run">Run a model</a>
         <a href="#compare">Compare</a>
       </nav>
@@ -64,6 +65,51 @@
           <form id="model-form" class="manifest-form"><label for="model-manifest">Model manifest (JSON)</label><textarea id="model-manifest" name="manifest" maxlength="55000" required></textarea><button class="primary" type="submit">Register model</button></form>
         </details>
       </section>
+      <section id="runtimes" class="screen" hidden>
+        <div class="heading"><div><h1>Runtimes</h1><p>Configure a runtime and check its deployment approval.</p></div></div>
+        <div id="runtime-list" class="card-grid"></div>
+        <div class="panel operator">
+          <h2>Configure Strata Qwen4</h2>
+          <p>Use the provider image digest from your build. This preset uses the prepared Unsloth Qwen4 35B A3B pack with MTP.</p>
+          <form id="strata-preset">
+            <label>Provider image at digest<input name="image" placeholder="registry/repository@sha256:…" maxlength="340" required></label>
+            <div class="actions"><button type="submit">Configure Strata</button></div>
+          </form>
+        </div>
+        <div class="panel operator">
+          <h2>Use an existing configuration</h2>
+          <form id="runtime-pair">
+            <div class="fields">
+              <label>Model<select name="model" required></select></label>
+              <label>Runtime<select name="runtime" required></select></label>
+            </div>
+            <div class="actions"><button type="submit">Configure selected runtime</button></div>
+          </form>
+          <label>Load approval JSON<input id="runtime-bundle" type="file" accept=".json,application/json"></label>
+        </div>
+        <div class="operator">
+          <output id="runtime-feedback" class="feedback" aria-live="polite"></output>
+          <form id="runtime-plan" class="panel" hidden>
+            <h2>Runtime profile</h2>
+            <p id="runtime-plan-pair" class="muted"></p>
+            <div class="fields">
+              <label>Profile name<input name="id" pattern="[a-z0-9][a-z0-9_-]{0,63}" required></label>
+              <label>API alias<input name="alias" pattern="[a-z0-9][a-z0-9_-]{0,63}" required></label>
+            </div>
+            <div id="runtime-plan-settings" class="fields"></div>
+            <dl id="runtime-plan-status" class="details" aria-live="polite"></dl>
+            <div class="actions">
+              <button type="submit" value="check">Check configuration</button>
+              <button type="submit" value="export">Export approval</button>
+              <button type="submit" value="save" class="primary" disabled>Save approved profile</button>
+            </div>
+            <p class="muted">Apply the exported plan to the deployment as an administrator. Check again after the controller and driver load it.</p>
+          </form>
+        </div>
+        <details class="panel operator"><summary>Register a runtime manifest</summary>
+          <form id="runtime-form" class="manifest-form"><label for="runtime-manifest">Runtime manifest (JSON)</label><textarea id="runtime-manifest" name="manifest" maxlength="55000" required></textarea><button class="primary" type="submit">Register runtime</button></form>
+        </details>
+      </section>
       <section id="run" class="screen" hidden>
         <div class="heading"><div><h1>Run a model</h1><p>Validate settings, stage a profile and activate it.</p></div></div>
         <div class="panel operator">
@@ -83,9 +129,6 @@
           </form>
         </div>
         <div class="panel"><div class="section-heading"><h2>Saved profiles</h2><div class="actions operator"><button id="stop" type="button">Drain and stop</button><button id="rollback" type="button">Roll back</button></div></div><div id="profile-list"></div></div>
-        <details class="panel operator"><summary>Register a runtime manifest</summary>
-          <form id="runtime-form" class="manifest-form"><label for="runtime-manifest">Runtime manifest (JSON)</label><textarea id="runtime-manifest" name="manifest" maxlength="55000" required></textarea><button class="primary" type="submit">Register runtime</button></form>
-        </details>
       </section>
       <section id="compare" class="screen" hidden>
         <div class="heading"><div><h1>Compare</h1><p>Compare fixed-workload runs on serving profiles.</p></div><button id="benchmark" type="button" class="primary operator">Run benchmark</button></div>

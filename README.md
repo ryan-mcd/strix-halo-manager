@@ -1,10 +1,12 @@
 # Strix Manager
 
-A self-hosted Rust console for a single Strix Halo inference machine. The browser has four screens for deployment status, the model library, deployment profiles and benchmark comparison. The console keeps its own SQLite state and can be configured to manage inference through a Podman API or an existing Kubernetes cluster. A legacy uCore integration also uses the host's ai-box and Bifrost services.
+A self-hosted Rust console for a single Strix Halo inference machine. The browser covers deployment status, the model library, runtime configuration, deployment profiles, and benchmark comparison. The console keeps its own SQLite state and can be configured to manage inference through a Podman API or an existing Kubernetes cluster. A legacy uCore integration also uses the host's ai-box and Bifrost services.
 
 **Status:** Local candidate. The [candidate evidence](docs/candidate-evidence.md) and [qualification matrix](docs/qualification.md) record the software tests, physical GPU results and remaining release checks.
 
 Start with the deployment guide to choose a platform, launch the console, and verify the inference endpoint. [Podman and Kubernetes quick start](docs/quick-start.md)
+
+For a source-linked overview of architecture, deployment, model compatibility, and release checks, start at the [Open Knowledge Format bundle](docs/okf/index.md).
 
 For a direct Podman proof of concept without the legacy broker, follow the [short setup and start guide](docs/podman-poc.md). The experimental Kubernetes split and its synthetic cluster check are documented in [Platform drivers](docs/platform-drivers.md#kubernetes-deployment-and-acceptance). The [physical Halo qualification](docs/evidence/kubernetes-halo-2026-12-09.md) covers llama.cpp Vulkan and a fresh node-local claim on a disposable single-node cluster. The existing kube-play manifest and [legacy operator guide](docs/operator.md) still use the broker. NixOS has not been verified.
 
@@ -63,7 +65,7 @@ podman load -i strix-strata-qwen4.oci.tar        # Qwen4 provider on Strix Halo
 
 These are unsigned test builds. For deployment configuration, follow the [rootless Podman setup](docs/podman-poc.md) or the [Kubernetes split setup](docs/platform-drivers.md#kubernetes-deployment-and-acceptance).
 
-For the Qwen4 provider, use the immutable provider digest and the pinned offline artifact layout. See the tested image digests, hardware results, and rerun commands. [Qwen4 verification](docs/evidence/strata-qwen4-2026-12-10.md)
+For the Qwen4 provider, prepare the pinned model pack, configure the runtime in the web console, and install the reviewed plan on Podman or Kubernetes. [Strata Qwen4 runtime setup](docs/runtimes.md#prepare-strata-qwen4-for-the-split-deployment) · [Hardware verification](docs/evidence/strata-qwen4-2026-12-10.md)
 
 Configure Podman device access and, on SELinux hosts, verify that the serving account can apply the confined process label. [ROCm on a generic Linux host](docs/podman-poc.md#rocm-on-a-generic-linux-host)
 

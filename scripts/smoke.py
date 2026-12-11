@@ -195,7 +195,19 @@ def acceptance(binary, root):
         assert body(request(base, viewer, '/api/v1/status'), 200)['role'] == 'viewer'
         expect_error(request(base, viewer, '/api/v1/jobs', {'action': 'stop'}, 'viewer-test'), 403, 'operator_required')
         expect_error(api('jobs', {'action': 'stop'}, 'csrf-test', origin=False), 403, 'origin_mismatch')
+        preset = 'runtime-setup/strata-qwen4'
+        image = {'image': 'localhost/strix-strata-qwen4@sha256:' + 'a' * 64}
+        expect_error(request(base, viewer, '/api/v1/' + preset, image), 403, 'operator_required')
+        expect_error(api(preset, {'image': 'localhost/strix-strata-qwen4:test'}), 422, 'invalid_provider_image')
+        plan = body(api(preset, image), 200)
+        assert plan['runtime']['image'] == image['image']
+        assert plan['profile']['settings'] == {'context': 2048, 'memory_gib': 36, 'parallel': 1}
+        assert body(api('runtime-setup/check', plan), 200) == {
+            'runtime_configured': False, 'driver_approved': None, 'model_verified': False, 'profile_saved': False,
+        }
+        expect_error(api('runtime-setup/save', plan), 422, 'runtime_unapproved')
         data = body(api('catalog'), 200)
+        assert all(entry['reference'] != plan['model']['reference'] for entry in data['models'])
         model, runtime = data['models'][0], data['runtimes'][0]['manifest']
         unsafe = copy.deepcopy(model)
         unsafe['files'][0]['path'] = '../operator'

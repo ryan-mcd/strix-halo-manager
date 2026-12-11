@@ -8,7 +8,7 @@ let catalog;
 let events;
 let pendingRefresh;
 let visibleJob;
-const pages = new Set(["overview", "library", "run", "compare"]);
+const pages = new Set(["overview", "library", "runtimes", "run", "compare"]);
 const errors = {
   invalid_credentials: "The access token was rejected.",
   unsupported_format: "This runtime cannot read the model’s artifact format.",
@@ -44,6 +44,9 @@ const errors = {
   externally_managed_or_unhealthy: "The current service is outside console control or unhealthy. Inspect it on the host.",
   origin_mismatch: "The request origin did not match the configured console address.",
   invalid_artifact_manifest: "Check the artifact paths, sizes, hashes and revision against the manifest contract.",
+  invalid_provider_image: "Enter the provider repository followed by @sha256: and its 64-character digest.",
+  immutable_revision: "The catalog already has different content for this revision or profile name.",
+  invalid_settings: "Use settings within the selected runtime’s allowed ranges.",
   operation_failed: "The request could not be completed."
 };
 
@@ -320,6 +323,10 @@ function option(label, value) {
 }
 
 const profileForm = byId("profile-form");
+const runtimePlanForm = byId("runtime-plan");
+const runtimePairForm = byId("runtime-pair");
+let runtimePlan;
+let runtimeCheck;
 let hubSelection;
 let hubSearchSequence = 0;
 byId("hub-form").elements.repo.addEventListener("input", () => {
@@ -373,23 +380,163 @@ function updatePairing() {
     (declared ? explain(declared.evidence) + " · " + declared.detail : "Compatibility unknown") + (labels ? " · " + labels : "");
 }
 
-function settings() {
-  const previous = new Map(Array.from(profileForm.querySelectorAll("[data-parameter]"), (input) => [input.name,input.value]));
-  const {runtime} = selections();
-  const controls = Object.entries(runtime?.manifest.parameters || {}).map(([key, parameter]) => {
-    const label = node("label",parameter.label);
+function parameterControls(parameters, values) {
+  const labels = {context: "Context (tokens)", memory_gib: "Memory limit (GiB)", parallel: "Inference slots"};
+  return Object.entries(parameters).map(([key, parameter]) => {
+    const label = node("label", parameter.label === key ? labels[key] || key : parameter.label);
     const input = node("input");
     Object.assign(input, {name:key, type:"number", required:true, min:parameter.min, max:parameter.max, step:1,
-      value:previous.get(key) ?? parameter.default});
+      value:values.get(key) ?? parameter.default});
     input.dataset.parameter = key;
     label.append(input);
     return {key, label};
   });
+}
+
+function settings() {
+  const previous = new Map(Array.from(profileForm.querySelectorAll("[data-parameter]"), (input) => [input.name,input.value]));
+  const {runtime} = selections();
+  const controls = parameterControls(runtime?.manifest.parameters || {}, previous);
   byId("runtime-context").replaceChildren(...controls.filter(({key}) => key === "context").map(({label}) => label));
   byId("parameters").replaceChildren(...controls.filter(({key}) => key !== "context").map(({label}) => label));
   byId("advanced").hidden = controls.length <= 1;
   updatePairing();
 }
+
+function setConfigOptions(field, entries) {
+  const value = field.value;
+  field.replaceChildren(option("Choose " + field.name, ""), ...entries);
+  if (Array.from(field.options).some((entry) => entry.value === value)) field.value = value;
+}
+
+function renderRuntimeCatalog() {
+  const cards = catalog.runtimes.map(({approved, manifest}) => {
+    const card = node("article", undefined, "panel");
+    const heading = node("div", undefined, "section-heading");
+    heading.append(node("h2", manifest.name), node("span", approved ? "Configured" : "Approval required", approved ? "badge ok" : "badge"));
+    const details = node("dl", undefined, "details");
+    details.append(stat("Version", manifest.version), stat("Adapter", explain(manifest.adapter)),
+      stat("Target", manifest.target), stat("Image", manifest.image));
+    card.append(heading, details);
+    return card;
+  });
+  byId("runtime-list").replaceChildren(...(cards.length ? cards : [node("p", "No runtimes in the catalog.", "muted")]));
+  setConfigOptions(runtimePairForm.elements.model, catalog.models.map((model) => option(model.name, ref(model.reference))));
+  setConfigOptions(runtimePairForm.elements.runtime, catalog.runtimes.map(({manifest}) => option(manifest.name, ref(manifest.reference))));
+}
+
+function planSettings(form) {
+  return Object.fromEntries(Array.from(form.querySelectorAll("[data-parameter]"),
+    (input) => [input.name, Number(input.value)]));
+}
+
+function setRuntimeCheck(check) {
+  runtimeCheck = check;
+  const output = byId("runtime-plan-status");
+  output.replaceChildren();
+  if (check) {
+    output.append(
+      stat("Runtime", check.runtime_configured ? "Configured" : "Administrator configuration required"),
+      stat("Exact plan", check.driver_approved == null ? "Approval check unavailable" : check.driver_approved ? "Driver approved" : "Awaiting driver approval"),
+      stat("Model", check.model_verified ? "Verified" : "Import required"),
+      stat("Profile", check.profile_saved ? "Saved" : "Pending")
+    );
+  }
+  runtimePlanForm.querySelector('[value="save"]').disabled = !check?.runtime_configured || check.driver_approved !== true;
+}
+
+function openRuntimePlan(plan) {
+  runtimePlan = plan;
+  runtimePlanForm.elements.id.value = plan.profile.id;
+  runtimePlanForm.elements.alias.value = plan.profile.alias;
+  byId("runtime-plan-pair").textContent = plan.model.name + " · " + plan.runtime.name + " · " + plan.runtime.image;
+  byId("runtime-plan-settings").replaceChildren(...parameterControls(
+    plan.runtime.parameters, new Map(Object.entries(plan.profile.settings))
+  ).map(({label}) => label));
+  byId("runtime-feedback").textContent = "";
+  setRuntimeCheck(null);
+  runtimePlanForm.hidden = false;
+}
+
+function currentRuntimePlan() {
+  return {
+    ...runtimePlan,
+    profile: {
+      ...runtimePlan.profile,
+      id: runtimePlanForm.elements.id.value,
+      alias: runtimePlanForm.elements.alias.value,
+      settings: planSettings(runtimePlanForm)
+    }
+  };
+}
+
+function downloadApproval(plan) {
+  const contents = new Blob([JSON.stringify({plans: [plan]}, null, 2) + "\n"], {type: "application/json"});
+  const url = URL.createObjectURL(contents);
+  const link = node("a");
+  link.href = url;
+  link.download = plan.profile.id + ".approval.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+byId("strata-preset").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    openRuntimePlan(await request(endpoints + "/runtime-setup/strata-qwen4", {image: event.currentTarget.elements.image.value.trim()}));
+  } catch (error) { byId("runtime-feedback").textContent = explain(error.message); }
+});
+
+runtimePairForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const model = catalog.models.find((entry) => ref(entry.reference) === runtimePairForm.elements.model.value);
+  const runtime = catalog.runtimes.find(({manifest}) => ref(manifest.reference) === runtimePairForm.elements.runtime.value)?.manifest;
+  if (!model || !runtime) return;
+  openRuntimePlan({model, runtime, profile: {
+    schema: 1, id: "", alias: "", model: model.reference, runtime: runtime.reference, settings: {}
+  }});
+});
+
+byId("runtime-bundle").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 55_000) throw new Error("Select an approval JSON file under 55 KB.");
+    const raw = JSON.parse(await file.text());
+    if (!Array.isArray(raw?.plans) || raw.plans.length !== 1) throw new Error("Load approval JSON containing one plan.");
+    const [plan] = raw.plans;
+    const check = await request(endpoints + "/runtime-setup/check", plan);
+    openRuntimePlan(plan);
+    setRuntimeCheck(check);
+  } catch (error) { byId("runtime-feedback").textContent = explain(error.message); }
+});
+
+runtimePlanForm.addEventListener("input", () => setRuntimeCheck(null));
+runtimePlanForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  const step = button?.value || "check";
+  const output = byId("runtime-feedback");
+  const plan = currentRuntimePlan();
+  output.textContent = "";
+  if (button) button.disabled = true;
+  try {
+    if (step === "save") {
+      await request(endpoints + "/runtime-setup/save", plan);
+      await refreshCatalog();
+      output.textContent = "Profile saved. Open Library to verify and import the model, then activate it in Run a model.";
+    }
+    const check = await request(endpoints + "/runtime-setup/check", plan);
+    if (!runtimePlan || JSON.stringify(currentRuntimePlan()) !== JSON.stringify(plan)) return;
+    setRuntimeCheck(check);
+    if (step === "export") downloadApproval(plan);
+  } catch (error) { output.textContent = explain(error.message); }
+  finally {
+    if (button) button.disabled = step === "save" && (!runtimeCheck?.runtime_configured || runtimeCheck.driver_approved !== true);
+  }
+});
 
 function updateCatalog() {
   const operator = status?.role === "operator";
@@ -431,11 +578,10 @@ function updateCatalog() {
     [profileForm.elements.model,catalog.models.map((entry) => option(entry.name,ref(entry.reference)))],
     [profileForm.elements.runtime,catalog.runtimes.map(({approved,manifest}) => option(manifest.name + (approved ? "" : " · approval required"),ref(manifest.reference)))]
   ]) {
-    const value = field.value;
-    field.replaceChildren(option("Choose " + field.name,""),...options);
-    if (Array.from(field.options).some((entry) => entry.value === value)) field.value = value;
+    setConfigOptions(field, options);
   }
   settings();
+  renderRuntimeCatalog();
 }
 
 async function refreshCatalog() { catalog = await request(endpoints + "/catalog"); updateCatalog(); }
@@ -445,6 +591,11 @@ function signedOut() {
   events?.close();
   byId("job-log").close();
   feedback("");
+  runtimePlan = undefined;
+  runtimePlanForm.reset();
+  runtimePlanForm.hidden = true;
+  byId("runtime-feedback").textContent = "";
+  setRuntimeCheck(null);
   byId("app").hidden = true;
   byId("login").hidden = false;
   byId("token").value = "";
@@ -504,8 +655,7 @@ profileForm.addEventListener("submit",async (event) => {
   const {model,runtime} = selections();
   if (!model || !runtime) return;
   const profile = {schema:1,id:profileForm.elements.id.value,alias:profileForm.elements.alias.value,
-    model:model.reference,runtime:runtime.manifest.reference,settings:Object.fromEntries(
-      Array.from(profileForm.querySelectorAll("[data-parameter]"),(input) => [input.name,Number(input.value)]))};
+    model:model.reference,runtime:runtime.manifest.reference,settings:planSettings(profileForm)};
   const target = byId("preview");
   target.hidden = false;
   try {

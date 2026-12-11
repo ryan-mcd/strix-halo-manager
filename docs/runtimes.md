@@ -1,5 +1,128 @@
 # Runtime adapters
 
+## Prepare Strata Qwen4 for the split deployment
+
+The Strata Qwen4 provider runs the Unsloth Qwen4 35B A3B UD-Q8_K_XL pack with MTP on Strix Halo. Start with the provider image and model files, then produce the catalog, approval, and profile used by the Podman or Kubernetes deployment. Use an unprivileged account and allow disk space for the downloads, Strata's prepared files, and the verified offline bundle. [Hardware acceptance on Podman and Kubernetes](evidence/strata-runtime-setup-2026-12-11.md)
+
+### Get the provider image
+
+From the repository root, create a working directory for the provider and model preparation.
+
+```sh
+mkdir -p target
+work=$(mktemp -d "$PWD/target/strix-qwen4.XXXXXXXX")
+```
+
+Use the `strix-halo-manager-strata-qwen4` image from the same test-image workflow run as the manager and driver. Set `provider` to its complete `repository@sha256:digest` reference. To build the provider locally, run the commands below. The staging script verifies the two upstream archives, and the image build runs the provider's mock smoke check. [Test images and digests](../README.md#download-the-test-images)
+
+```sh
+bash scripts/stage-strata-qwen4-provider.sh "$work/provider"
+podman build -t localhost/strix-strata-qwen4:local "$work/provider"
+digest=$(podman image inspect --format '{{.Digest}}' localhost/strix-strata-qwen4:local)
+provider="localhost/strix-strata-qwen4@$digest"
+```
+
+Kubernetes plans must use the digest available to the target nodes.
+
+### Prepare or reuse the model files
+
+If you already have a matching Strata setup, set `prepared` to its data directory. The directory contains `models/qwen4-35b-a3b` and `packs/qwen4-35b-a3b-ud-q8_k_xl`. Keep the prepared trunk, PLE shard, expert profile, tokenizer pack, and draft files together.
+
+On a Linux Strix Halo host, you can use Strata's pinned Control archive to prepare the files. The installer downloads the model and prepares the files with MTP enabled. `--no-start` leaves inference startup to Strix Manager. [Strata Control release](https://github.com/Niko1221/Strata/releases/tag/v0.2.29)
+
+```sh
+if [ ! -f "$work/provider/control.tar.gz" ]; then
+  bash scripts/stage-strata-qwen4-provider.sh "$work/provider"
+fi
+mkdir -p "$work/control" "$work/config" "$work/cache" "$work/state"
+tar -xzf "$work/provider/control.tar.gz" -C "$work/control"
+prepared="$work/model-data"
+STRATA_CONTROL_INSTALL=1 STRATA_INSTALL_DIR="$work/strata-install" \
+  STRATA_COMPONENTS_DIR="$work/components" \
+  XDG_CONFIG_HOME="$work/config" \
+  XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state" \
+  "$work/control/python/bin/python3.12" "$work/control/setup.py" \
+  --setup --yes --no-start --backend hip --family qwen4-35b-a3b \
+  --model UD-Q8_K_XL --context 2048 --mtp on --drafter mtp --data-dir "$prepared"
+```
+
+### Verify and export the runtime bundle
+
+Run the preparation command with Python 3.11 or newer and GNU `cp`. Add `--pull-image` to pull a registry digest into the local Podman store during this step.
+
+```sh
+python3 scripts/strata_qwen4.py \
+  --prepared "$prepared" --provider "$provider" --output "$work/bundle"
+```
+
+The command verifies the byte length and SHA-256 of each staged file against the pinned model manifest. It publishes the bundle only after all checks pass. Review the entries before configuring the running deployment.
+
+| Output | Purpose |
+| --- | --- |
+| `offline/<model-id>/<revision>/` | Verified input for the platform's offline import. |
+| `catalog.json` | Model and runtime declarations for the controller catalog. |
+| `approval.json` | Exact model, runtime, and profile approved together. Review it for the platform driver and Kubernetes import and admission configuration. |
+| `profile.json` | Profile to save and activate in the console after import. |
+
+The generated profile uses a 2,048-token context, a 36 GiB provider limit, and one inference slot. For Podman on an enforcing Fedora-style host, verify the confined ROCm process label before activation. [Host setup](podman-poc.md#install-the-confined-policy-on-fedora-style-hosts)
+
+### Configure the plan in the console
+
+Sign in as an operator and open **Runtimes**. Use **Configure Strata Qwen4** with the provider image digest, or use **Load approval JSON** with the bundle's `approval.json`. You can also select a model and runtime already in the catalog. Set the profile name, alias, and runtime settings. Give changed settings a new profile name. **Check configuration** shows whether the controller has the runtime and whether the driver approves this exact plan. **Export approval** downloads the reviewed settings for the administrator to apply below.
+
+After the deployment has loaded the approved settings, check the plan again and choose **Save approved profile**. Then verify and import the model in **Library** and activate the profile in **Run a model**. The browser handles the configuration and status checks. The administrator provides the digest-pinned image, model files, and platform approval.
+
+### Install on rootless Podman
+
+Use the serving account and the private installation directory from the Podman quick start. In a shell with its `.env` sourced, set `bundle` to the verified bundle and `approval` to either its `approval.json` or the plan exported from **Runtimes**. Run the merger with your current deployment files. Add `--confined-rocm` on an enforcing host after verifying the installed Strix ROCm process label. The merger retains existing models, runtimes, and plan approvals and refuses conflicting revisions or profile names. [Podman setup](quick-start.md#rootless-podman)
+
+```sh
+python3 scripts/configure-runtime.py podman \
+  --backend "$STRIX_ROOT/backend.json" --catalog "$STRIX_ROOT/catalog.json" \
+  --approval "$approval" --output "$work/podman-config"
+```
+
+Copy the bundle's `offline/<model-id>/<revision>/` to the same path under `offline/` in the installation directory. Preserve any previously staged revisions. Wait for active management jobs to finish. Back up the current JSON files and copy the reviewed outputs into the existing files. Writing the existing files retains their labels and ownership. Replace the app Pod so the controller and driver read the updated files.
+
+```sh
+cp -- "$work/podman-config/backend.json" "$STRIX_ROOT/backend.json"
+cp -- "$work/podman-config/catalog.json" "$STRIX_ROOT/catalog.json"
+podman kube play --replace "$STRIX_ROOT/app.kube.yaml"
+```
+
+### Install on Kubernetes
+
+Use the administrator-reviewed backend and catalog from the installation. Set `approval` to the bundle's approval file or the approved plan exported in **Runtimes**. Make the provider image digest available on the approved GPU node. Copy the bundle's `offline/<model-id>/<revision>/` to the same relative path on the configured offline-source claim. The import worker must be able to read it. [Cluster prerequisites and placement](quick-start.md#prepare-the-cluster-resources)
+
+```sh
+python3 scripts/configure-runtime.py kubernetes \
+  --backend "$install_dir/backend.json" --catalog "$install_dir/catalog.json" \
+  --approval "$approval" --output "$work/kube-config"
+```
+
+The administrator responsible for admission reviews `guard.json` independently. Apply the guard and confirm its serving Deployment is ready before rolling the driver. Use the exact ConfigMap names from your installation if they differ from the example below. Complete the rollout while no management jobs are running.
+
+```sh
+kubectl -n strix-system create configmap strix-admission-config \
+  --from-file=guard.json="$work/kube-config/guard.json" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n strix-system rollout restart deployment/strix-admission
+kubectl -n strix-system rollout status deployment/strix-admission
+
+kubectl -n strix create configmap strix-import-approval \
+  --from-file=approval.json="$work/kube-config/approval.json" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n strix create configmap strix-kubernetes-driver-config \
+  --from-file=backend.json="$work/kube-config/backend.json" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n strix create configmap strix-controller-catalog \
+  --from-file=catalog.json="$work/kube-config/catalog.json" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n strix rollout restart deployment/strix-kubernetes-driver deployment/strix-controller
+kubectl -n strix rollout status deployment/strix-kubernetes-driver
+kubectl -n strix rollout status deployment/strix-controller
+```
+
+Return to **Runtimes** to save the approved profile. Verify import and inference through the gateway. [Verify a served model](quick-start.md#run-and-verify-a-model)
+
+## Legacy uCore runtime adapters
+
 The browser and broker use exact versioned model, runtime and profile manifests. The serving account renders one systemd/Quadlet slot named `ai-box-llama.service` for all three adapters. The existing unit name keeps the terminal tools and the boot target compatible. Bifrost remains the inference endpoint and talks to the authenticated backend on loopback port 8080. The serving API key stays in a serving-account secret mount. The fixed vLLM and Strata launchers read it at startup.
 
 Apply the host patches in order on the documented host commit. In the example deployment catalog, each model has a corresponding approved profile in `deploy/host.example.json`. Review the host settings and install the same version of the console and broker. The published images are review candidates for the approving administrator. Qualification on physical gfx1151 remains pending for all three pairings.

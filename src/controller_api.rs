@@ -54,6 +54,9 @@ pub(crate) fn operations(engine: Engine) -> Router {
             .route("/hub/search", post(hub_search))
             .route("/hub/models", post(hub_add))
             .route("/runtimes", post(register_runtime))
+            .route("/runtime-setup/strata-qwen4", post(strata_qwen4_plan))
+            .route("/runtime-setup/check", post(check_runtime_plan))
+            .route("/runtime-setup/save", post(save_runtime_plan))
             .route("/preview", post(preview))
             .route("/profiles", post(save_profile))
             .route("/jobs", post(enqueue))
@@ -208,6 +211,110 @@ async fn register_runtime(
         .store()
         .map_err(db_error)?
         .save_runtime(&runtime)
+        .map_err(db_error)?
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "immutable_revision"));
+    }
+    engine.changed();
+    Ok(StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderImage {
+    image: String,
+}
+
+async fn strata_qwen4_plan(Json(input): Json<ProviderImage>) -> ApiResult<Json<ApprovedPlan>> {
+    let Some((_, digest)) = input.image.split_once("@sha256:") else {
+        return Err(rejected("invalid_provider_image"));
+    };
+    let invalid_preset = |_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_runtime_preset");
+    let mut runtime: Runtime =
+        serde_json::from_str(include_str!("../fixtures/strata-qwen4.runtime.json"))
+            .map_err(invalid_preset)?;
+    let model: Model = serde_json::from_str(include_str!("../fixtures/strata-qwen4.model.json"))
+        .map_err(invalid_preset)?;
+    runtime.reference.revision = digest.into();
+    runtime.image = input.image;
+    if !runtime.valid() {
+        return Err(rejected("invalid_provider_image"));
+    }
+    let profile = Profile {
+        schema: 1,
+        id: "qwen4-35b-a3b-ud-q8_k_xl".into(),
+        alias: "qwen4-35b-a3b-ud-q8_k_xl".into(),
+        model: model.reference.clone(),
+        runtime: runtime.reference.clone(),
+        settings: runtime
+            .parameters
+            .iter()
+            .map(|(key, parameter)| (key.clone(), parameter.default))
+            .collect(),
+    };
+    Ok(Json(ApprovedPlan {
+        model,
+        runtime,
+        profile,
+    }))
+}
+
+#[derive(Serialize)]
+struct RuntimeSetupStatus {
+    runtime_configured: bool,
+    driver_approved: Option<bool>,
+    model_verified: bool,
+    profile_saved: bool,
+}
+
+async fn check_runtime_plan(
+    State(engine): State<Engine>,
+    Json(plan): Json<ApprovedPlan>,
+) -> ApiResult<Json<RuntimeSetupStatus>> {
+    domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
+    let (model_verified, profile_saved) = {
+        let store = engine.store().map_err(db_error)?;
+        let profile = store.profile(&plan.profile.id).map_err(db_error)?;
+        if store
+            .model(&plan.model.reference)
+            .map_err(db_error)?
+            .is_some_and(|saved| saved != plan.model)
+            || store
+                .runtime(&plan.runtime.reference)
+                .map_err(db_error)?
+                .is_some_and(|saved| saved != plan.runtime)
+            || profile.as_ref().is_some_and(|saved| saved != &plan.profile)
+        {
+            return Err(ApiError(StatusCode::CONFLICT, "immutable_revision"));
+        }
+        (
+            store.imported(&plan.model.reference).map_err(db_error)?,
+            profile.is_some(),
+        )
+    };
+    Ok(Json(RuntimeSetupStatus {
+        runtime_configured: engine.approved(&plan.runtime),
+        driver_approved: engine.preview_approval(plan).await,
+        model_verified,
+        profile_saved,
+    }))
+}
+
+async fn save_runtime_plan(
+    State(engine): State<Engine>,
+    Json(plan): Json<ApprovedPlan>,
+) -> ApiResult<StatusCode> {
+    domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
+    if !engine.approved(&plan.runtime) {
+        return Err(rejected("runtime_unapproved"));
+    }
+    if engine.preview_approval(plan.clone()).await != Some(true) {
+        return Err(rejected("unapproved_plan"));
+    }
+    if !engine
+        .store()
+        .map_err(db_error)?
+        .save_approved_plan(&plan)
         .map_err(db_error)?
     {
         return Err(ApiError(StatusCode::CONFLICT, "immutable_revision"));

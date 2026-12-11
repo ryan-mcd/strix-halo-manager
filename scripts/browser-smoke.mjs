@@ -36,9 +36,9 @@ try {
   await desktop.getByRole("button", {name:"Verify and import"}).click();
   await desktop.getByText("Verified", {exact:true}).waitFor();
   await desktop.getByRole("button", {name:"Use model"}).click();
-  await desktop.locator('select[name="runtime"]').selectOption({label:"Mock runtime"});
-  await desktop.getByLabel("Profile name").fill("browser-smoke");
-  await desktop.getByLabel("API alias").fill("browser-smoke");
+  await desktop.locator('#profile-form select[name="runtime"]').selectOption({label:"Mock runtime"});
+  await desktop.locator("#profile-form").getByLabel("Profile name").fill("browser-smoke");
+  await desktop.locator("#profile-form").getByLabel("API alias").fill("browser-smoke");
   await desktop.getByRole("button", {name:"Preview", exact:true}).click();
   await desktop.locator("#preview").filter({hasText:/KV cache .*estimated/}).waitFor();
   await desktop.getByRole("button", {name:"Save profile"}).click();
@@ -53,8 +53,8 @@ try {
   await desktop.getByRole("button", {name:"Run benchmark"}).click();
   await desktop.getByText("5 J/token", {exact:true}).waitFor();
   await desktop.getByRole("link", {name:"Run a model"}).click();
-  await desktop.getByLabel("Profile name").fill("browser-failure");
-  await desktop.getByLabel("API alias").fill("fixture-failure");
+  await desktop.locator("#profile-form").getByLabel("Profile name").fill("browser-failure");
+  await desktop.locator("#profile-form").getByLabel("API alias").fill("fixture-failure");
   await desktop.getByRole("button", {name:"Save profile"}).click();
   await saved.filter({hasText:"browser-failure"}).getByRole("button", {name:"Activate"}).click();
   await desktop.getByRole("link", {name:"Overview"}).click();
@@ -72,17 +72,19 @@ try {
   await desktop.getByRole("button", {name:"Register model", exact:true}).click();
   const modelCard = desktop.locator("#model-list article").filter({hasText:extensionModel.name});
   await modelCard.getByRole("button", {name:"Use model"}).click();
+  await desktop.getByRole("link", {name:"Runtimes"}).click();
   await desktop.getByText("Register a runtime manifest", {exact:true}).click();
   await desktop.getByLabel("Runtime manifest (JSON)").fill(JSON.stringify(extensionRuntime));
   await desktop.getByRole("button", {name:"Register runtime", exact:true}).click();
-  const runtime = desktop.locator('select[name="runtime"]');
+  await desktop.getByRole("link", {name:"Run a model"}).click();
+  const runtime = desktop.locator('#profile-form select[name="runtime"]');
   const runtimeRef = extensionRuntime.reference.id + "@" + extensionRuntime.reference.revision;
   await runtime.selectOption(runtimeRef);
   await desktop.locator("#pairing").filter({hasText:"fixture benchmark"}).waitFor();
   await desktop.locator("#advanced summary").click();
   assert.equal(await desktop.locator('input[name="workers"]').inputValue(), "1");
-  await desktop.getByLabel("Profile name").fill("browser-extension");
-  await desktop.getByLabel("API alias").fill("browser-extension");
+  await desktop.locator("#profile-form").getByLabel("Profile name").fill("browser-extension");
+  await desktop.locator("#profile-form").getByLabel("API alias").fill("browser-extension");
   await desktop.getByRole("button", {name:"Preview", exact:true}).click();
   await desktop.locator("#preview").filter({hasText:"target cpu"}).waitFor();
   const buttons = await desktop.locator("#profile-form .actions").boundingBox();
@@ -93,14 +95,41 @@ try {
 
   const incompatible = {...extensionRuntime, name:"Incompatible fixture", formats:["gguf"],
     reference:{...extensionRuntime.reference, id:"incompatible-fixture"}};
+  await desktop.getByRole("link", {name:"Runtimes"}).click();
   await desktop.getByLabel("Runtime manifest (JSON)").fill(JSON.stringify(incompatible));
   await desktop.getByRole("button", {name:"Register runtime", exact:true}).click();
+  await desktop.getByRole("link", {name:"Run a model"}).click();
   await runtime.selectOption(incompatible.reference.id + "@" + incompatible.reference.revision);
   await desktop.locator("#pairing").filter({hasText:"cannot read the model"}).waitFor();
   await desktop.getByRole("button", {name:"Preview", exact:true}).click();
   await desktop.locator("#preview").filter({hasText:"cannot read the model"}).waitFor();
 
+  await desktop.getByRole("link", {name:"Runtimes"}).click();
+  const providerImage = "localhost/strix-strata-qwen4@sha256:" + "a".repeat(64);
+  await desktop.getByLabel("Provider image at digest").fill(providerImage);
+  await desktop.getByRole("button", {name:"Configure Strata", exact:true}).click();
+  const plan = desktop.locator("#runtime-plan");
+  await plan.getByLabel("Context (tokens)").fill("4096");
+  await plan.getByRole("button", {name:"Check configuration"}).click();
+  await plan.getByText("Administrator configuration required").waitFor();
+  assert(await plan.getByRole("button", {name:"Save approved profile"}).isDisabled());
+  const downloaded = desktop.waitForEvent("download");
+  await plan.getByRole("button", {name:"Export approval"}).click();
+  const exported = await downloaded;
+  const path = await exported.path();
+  const {plans: [approval]} = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(approval.runtime.image, providerImage);
+  assert.equal(approval.profile.settings.context, 4096);
+  const loaded = desktop.waitForResponse((response) => response.url().endsWith("/runtime-setup/check") && response.ok());
+  await desktop.locator("#runtime-bundle").setInputFiles(path);
+  await loaded;
+  await plan.getByText("Approval check unavailable").waitFor();
+  await screenshot(desktop, "runtime-plan.png");
+
   const phone = await session("viewer", {width:390, height:844});
+  await phone.getByRole("link", {name:"Runtimes"}).click();
+  await phone.getByRole("heading", {name:"Runtimes", exact:true}).waitFor();
+  assert.equal(await phone.getByRole("button", {name:"Configure Strata", exact:true}).count(), 0);
   await phone.getByRole("link", {name:"Run a model"}).click();
   await phone.getByRole("heading", {name:"Run a model"}).waitFor();
   assert.equal(await phone.getByRole("button", {name:"Activate"}).count(), 0);
@@ -109,7 +138,7 @@ try {
   assert(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await screenshot(phone, "overview-phone.png");
   assert.deepEqual(errors, []);
-  console.log("PASS: desktop operator import, preview, stage, activate, benchmark, failure log and typed post-install extension; phone viewer and layout");
+  console.log("PASS: operator lifecycle, extension and Strata configuration export; viewer access and phone layout");
 } catch (error) {
   if (errors.length) console.error("Browser script errors:", errors);
   throw error;

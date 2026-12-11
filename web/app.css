@@ -37,6 +37,8 @@ nav a[aria-current=page]{color:var(--accent);background:#18332f;border-color:#24
 .deployment{border-top:2px solid #41856f}
 .details,.metrics{display:grid;gap:12px;margin:17px 0 0;grid-template-columns:repeat(auto-fit,minmax(125px,1fr))}
 .details{border-top:1px solid var(--line);padding-top:12px}
+#runtime-list dd,#runtime-plan-pair{overflow-wrap:anywhere}
+#runtime-list .details>div:last-child{grid-column:1/-1}
 dt{color:var(--muted);font-size:.875rem}
 dd{margin:4px 0 0;overflow-wrap:anywhere}
 .metrics{margin:0 0 16px;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr))}

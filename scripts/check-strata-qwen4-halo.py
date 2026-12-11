@@ -12,6 +12,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import podman_fixture as fixture
 from smoke import ROOT, body, new_client, request, stop_server
@@ -24,56 +25,13 @@ def load_check(name):
     return module
 
 
-def approval(image):
-    model = json.loads((ROOT / 'fixtures/strata-qwen4.model.json').read_text())
-    reference = {'id': 'strata-qwen4-halo', 'revision': image.split('@sha256:')[1]}
-    settings = {'context': 2048, 'memory_gib': 36, 'parallel': 1}
-    limits = {'context': (512, 131072), 'memory_gib': (36, 124), 'parallel': (1, 8)}
-    runtime = {
-        'schema': 1, 'reference': reference, 'name': 'Strata Qwen4 HIP',
-        'version': 'Control 0.1.78 and Qwen4 HIP 0.1.76', 'image': image,
-        'adapter': 'strata_qwen4_hip_v1', 'target': 'gfx1151', 'formats': [model['format']],
-        'capabilities': ['chat', 'api_metrics', 'prepared_pack'],
-        'parameters': {
-            key: {'label': key, 'min': limits[key][0], 'max': limits[key][1], 'default': value}
-            for key, value in settings.items()
-        },
-    }
-    alias = 'qwen4-35b-a3b-ud-q8_k_xl'
-    return {'model': model, 'runtime': runtime, 'profile': {
-        'schema': 1, 'id': alias, 'model': model['reference'], 'runtime': reference,
-        'alias': alias, 'settings': settings,
-    }}
-
-
-def stage(model, prepared, offline):
-    weights = prepared / 'models/models/qwen4-35b-a3b'
-    pack = prepared / 'models/packs/qwen4-35b-a3b-ud-q8_k_xl'
-    paths = {
-        'dense.gguf': weights / 'trunk40-UD-Q8_K_XL.gguf',
-        'ple.gguf': weights / 'Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf',
-        'expert-profile.bin': weights / 'expert-profile-40x256.bin',
-    }
-    revision = model['reference']
-    directory = offline / revision['id'] / revision['revision']
-    for file in model['files']:
-        name = file['path']
-        if name.startswith('pack/'):
-            source = pack / name.removeprefix('pack/')
-        elif name.startswith('draft/'):
-            source = weights / 'mtp-rt' / name.removeprefix('draft/')
-        else:
-            source = paths[name]
-        assert source.stat().st_size == file['bytes'], source
-        dest = directory / name
-        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        fixture.run('cp', '--reflink=auto', '--', str(source), str(dest))
-        dest.chmod(0o644)
-    # Kubernetes uses the read-only offline source as its unprivileged worker UID.
-    for parent, dirs, _ in os.walk(offline):
-        for name in dirs:
-            (Path(parent) / name).chmod(0o755)
-    return directory
+def prepare_bundle(args, image):
+    bundle = args.work / 'bundle'
+    subprocess.run([sys.executable, ROOT / 'scripts/strata_qwen4.py',
+                    '--prepared', args.prepared / 'models', '--provider', image,
+                    '--output', bundle], check=True)
+    plan, = json.loads((bundle / 'approval.json').read_text())['plans']
+    return bundle, plan
 
 
 def probe(port, key, alias):
@@ -105,7 +63,7 @@ def probe(port, key, alias):
     return {'alias': alias, 'answer': answer, 'stream_done': True, 'mtp': timing}
 
 
-def exercise(origin, operator, gateway, key, plan, observe, restart, stopped):
+def exercise(args, bundle, origin, operator, gateway, key, plan, observe, restart, stopped):
     def connect():
         client = new_client()
         fixture.wait_for(lambda: request(origin, client, '/healthz')[0] == 204, 'console', timeout=90)
@@ -127,8 +85,21 @@ def exercise(origin, operator, gateway, key, plan, observe, restart, stopped):
                 return True
         fixture.wait_for(finished, f'{action} job', timeout=1200)
 
+    check = body(request(origin, client, '/api/v1/runtime-setup/check', plan), 200)
+    assert check == {'runtime_configured': True, 'driver_approved': True,
+                     'model_verified': False, 'profile_saved': False}, check
+    if args.browser_check:
+        with tempfile.TemporaryDirectory(dir=args.work) as private:
+            token = Path(private) / 'operator'
+            token.write_text(operator)
+            subprocess.run([args.browser_check], check=True, timeout=120, env={
+                **os.environ, 'STRIX_TEST_ORIGIN': origin, 'STRIX_TEST_OPERATOR': str(token),
+                'STRIX_RUNTIME_APPROVAL': str(bundle / 'approval.json'),
+            })
+    else:
+        body(request(origin, client, '/api/v1/runtime-setup/save', plan), 201)
+    assert body(request(origin, client, '/api/v1/runtime-setup/check', plan), 200)['profile_saved']
     submit('import', model=plan['model']['reference'])
-    body(request(origin, client, '/api/v1/profiles', plan['profile']), 201)
     alias = plan['profile']['alias']
     submit('activate', profile=alias)
     result = probe(gateway, key, alias)
@@ -147,13 +118,13 @@ def podman_run(args):
     assert fixture.output('podman', 'info', '--format', '{{.Host.Security.Rootless}}') == 'true'
     assert fixture.output('getenforce') == 'Enforcing'
     digest = fixture.output('podman', 'image', 'inspect', args.provider, '--format', '{{.Digest}}')
-    plan = approval(f'{args.provider.rsplit(":", 1)[0]}@{digest}')
+    image = f'{args.provider.rsplit(":", 1)[0]}@{digest}'
     if args.confined_rocm:
         check = subprocess.run([
             'podman', 'run', '--rm', '--pull=never', '--network', 'none', '--user', '0:0',
             '--read-only', '--cap-drop=all', '--security-opt', 'no-new-privileges',
             '--security-opt', 'label=type:strix_rocm.process', '--entrypoint', '/bin/cat',
-            plan['runtime']['image'], '/proc/self/attr/current',
+            image, '/proc/self/attr/current',
         ], capture_output=True, text=True, timeout=30)
         label = check.stdout.strip().split(':', 3)
         if check.returncode or len(label) != 4 or label[2] != 'strix_rocm.process':
@@ -164,14 +135,17 @@ def podman_run(args):
     install = 'qwen4-' + secrets.token_hex(4)
     *ports, driver_port = fixture.reserve_ports(8)
     root, origin, _ = halo.configure(work, ports, driver_port, install, args.manager, args.driver, args.smollm, [])
-    stage(plan['model'], args.prepared, root / 'offline')
-    backend_path = root / 'backend.json'
-    backend = json.loads(backend_path.read_text())
-    backend['plans'] = [plan]
+    bundle, plan = prepare_bundle(args, image)
+    fixture.run('cp', '-a', '--reflink=auto', str(bundle / 'offline') + '/.', str(root / 'offline'))
+    config = work / 'deployment-config'
+    merge = [sys.executable, ROOT / 'scripts/configure-runtime.py', 'podman',
+             '--backend', root / 'backend.json', '--catalog', root / 'catalog.json',
+             '--approval', bundle / 'approval.json', '--output', config]
     if args.confined_rocm:
-        backend['gpu']['selinux_type'] = 'strix_rocm.process'
-    backend_path.write_text(json.dumps(backend))
-    (root / 'catalog.json').write_text(json.dumps({'models': [plan['model']], 'runtimes': [plan['runtime']]}))
+        merge.append('--confined-rocm')
+    subprocess.run(merge, check=True)
+    for name in ('backend.json', 'catalog.json'):
+        shutil.copyfile(config / name, root / name)
     provider = f'strix-{install}'
     key = (root / 'secrets/provider').read_text().strip()
 
@@ -207,8 +181,8 @@ def podman_run(args):
         try:
             fixture.run('podman', 'kube', 'play', str(root / 'app.kube.yaml'))
             fixture.run('podman', 'kube', 'play', str(root / 'proxy-http.kube.yaml'))
-            exercise(origin, (root / 'secrets/operator').read_text().strip(), ports[2], key,
-                     plan, observe, restart, stopped)
+            exercise(args, bundle, origin, (root / 'secrets/operator').read_text().strip(),
+                     ports[2], key, plan, observe, restart, stopped)
         finally:
             for name in (provider, f'{install}-app-console', f'{install}-app-podman-driver',
                          f'{install}-app-controller'):
@@ -232,18 +206,18 @@ def kubernetes_run(args):
     cluster.apply(*(split.resource('Namespace', name, None) for name in namespaces))
     cluster.cli('label', 'node', cluster.node, f'{split.PLACEMENT}=node-1')
     halo.storage(cluster, size_gib=80)
-    plan = approval(cluster.digest_ref(args.provider))
-    offline = work / 'offline'
-    directory = stage(plan['model'], args.prepared, offline)
+    bundle, plan = prepare_bundle(args, cluster.digest_ref(args.provider))
+    model_id = plan['model']['reference']['id']
     cluster.node_exec('chmod', '0755', '/var/local/strix-8/offline-source')
-    subprocess.run(['podman', 'cp', str(directory.parent),
+    subprocess.run(['podman', 'cp', str(bundle / 'offline' / model_id),
                     f'{cluster.node}:/var/local/strix-8/offline-source/'], check=True, timeout=480)
-    cluster.node_exec('chmod', '-R', 'a+rX', f'/var/local/strix-8/offline-source/{directory.parent.name}')
+    cluster.node_exec('chmod', '-R', 'a+rX', f'/var/local/strix-8/offline-source/{model_id}')
     console, gateway, provider = fixture.reserve_ports(3)
-    catalog = {'models': [plan['model']], 'runtimes': [plan['runtime']]}
-    origin, tokens = split.install(cluster, args, work, console, catalog, [plan], halo.GPU, storage_config={
-        'mode': 'provision', 'claim': 'models', 'size_gib': 80, 'storage_class': halo.STORAGE,
-    })
+    origin, tokens = split.install(
+        cluster, args, work, console, {'models': [], 'runtimes': []}, [], halo.GPU,
+        storage_config={'mode': 'provision', 'claim': 'models', 'size_gib': 80, 'storage_class': halo.STORAGE},
+        runtime_approval=bundle / 'approval.json',
+    )
     split.check_mounts(cluster)
     with ExitStack() as stack:
         forwarded = cluster.forward('strix-console', console, 8090, stack)
@@ -281,8 +255,7 @@ def kubernetes_run(args):
             model = plan['model']['reference']
             cluster.node_exec('test', '-f', f"/var/local/strix-8/models/models/{model['id']}/{model['revision']}/dense.gguf")
 
-        exercise(origin, tokens['operator'], gateway, tokens['provider'], plan, observe, restart, stopped)
-    shutil.rmtree(offline)
+        exercise(args, bundle, origin, tokens['operator'], gateway, tokens['provider'], plan, observe, restart, stopped)
 
 
 def main():
@@ -295,6 +268,8 @@ def main():
             command.add_argument(f'--{name}', required=True)
         for name in ('work', 'prepared'):
             command.add_argument(f'--{name}', required=True, type=Path)
+        command.add_argument('--browser-check', type=Path,
+                             help='executable running the browser-runtime-setup.mjs acceptance check')
         if platform == 'podman':
             command.add_argument('--smollm', required=True, type=Path)
             command.add_argument('--confined-rocm', action='store_true')
@@ -305,6 +280,8 @@ def main():
     args = parser.parse_args()
     args.work = args.work.resolve(strict=True)
     args.prepared = args.prepared.resolve(strict=True)
+    if args.browser_check:
+        args.browser_check = args.browser_check.resolve(strict=True)
     if any(args.work.iterdir()) or args.work.stat().st_uid != os.getuid() or args.work.stat().st_mode & 0o077:
         parser.error('work must be an empty private directory owned by the current account')
     os.umask(0o077)

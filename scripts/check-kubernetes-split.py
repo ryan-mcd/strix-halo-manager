@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -190,7 +191,7 @@ def fixtures(cluster, args, work, console_port):
 
 
 def install(cluster, args, work, console_port, catalog, plans, gpu_resource, *,
-            existing_claim_uid=None, storage_config=None):
+            existing_claim_uid=None, storage_config=None, runtime_approval=None):
     tokens = {name: secrets.token_hex(32) for name in ('operator', 'viewer', 'controller', 'driver', 'gateway', 'provider')}
     profile = getattr(args, 'tls_profile', 'manual')
     if profile == 'manual':
@@ -210,9 +211,7 @@ def install(cluster, args, work, console_port, catalog, plans, gpu_resource, *,
                   secret('strix-controller-auth', token=tokens['controller']),
                   secret('strix-driver-auth', token=tokens['driver']),
                   secret('strix-gateway-credential', token=tokens['gateway']),
-                  secret('runtime-key', **{'api-key': tokens['provider']}),
-                  config_map('strix-controller-catalog', 'catalog.json', json.dumps(catalog)),
-                  config_map('strix-import-approval', 'approval.json', json.dumps({'plans': plans})))
+                  secret('runtime-key', **{'api-key': tokens['provider']}))
 
     image = 'ghcr.io/REPLACE/strix-manager@sha256:REPLACE_WITH_64_HEX_DIGEST'
     api_ip = cluster.get('-n', 'default', 'svc/kubernetes')['spec']['clusterIP']
@@ -237,10 +236,25 @@ def install(cluster, args, work, console_port, catalog, plans, gpu_resource, *,
                    existing_claim_uid=existing_claim_uid)
     if storage_config is not None:
         backend['workload']['storage'] = storage_config
-    guard = {field: backend[field] for field in ('workload', 'import', 'plans')}
-    guard['manager_service_account'] = 'strix-kubernetes-driver'
-    cluster.apply(config_map('strix-kubernetes-driver-config', 'backend.json', json.dumps(backend)),
-                  config_map('strix-admission-config', 'guard.json', json.dumps(guard), 'strix-system'))
+    if runtime_approval is not None:
+        base_backend, base_catalog = work / 'base-backend.json', work / 'base-catalog.json'
+        base_backend.write_text(json.dumps(backend))
+        base_catalog.write_text(json.dumps(catalog))
+        output = work / 'deployment-config'
+        subprocess.run([sys.executable, ROOT / 'scripts/configure-runtime.py', 'kubernetes',
+                        '--backend', base_backend, '--catalog', base_catalog,
+                        '--approval', runtime_approval, '--output', output], check=True)
+        backend = json.loads((output / 'backend.json').read_text())
+        documents = {path.name: path.read_text() for path in output.glob('*.json')}
+    else:
+        guard = {field: backend[field] for field in ('workload', 'import', 'plans')}
+        guard['manager_service_account'] = 'strix-kubernetes-driver'
+        documents = {'backend.json': json.dumps(backend), 'catalog.json': json.dumps(catalog),
+                     'approval.json': json.dumps({'plans': plans}), 'guard.json': json.dumps(guard)}
+    cluster.apply(config_map('strix-controller-catalog', 'catalog.json', documents['catalog.json']),
+                  config_map('strix-import-approval', 'approval.json', documents['approval.json']),
+                  config_map('strix-kubernetes-driver-config', 'backend.json', documents['backend.json']),
+                  config_map('strix-admission-config', 'guard.json', documents['guard.json'], 'strix-system'))
     deployments = {obj['metadata']['name']: obj for obj in by_kind['Deployment']}
     cluster.apply(deployments.pop('strix-admission'))
     cluster.rollout('strix-system', 'strix-admission')
