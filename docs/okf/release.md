@@ -37,7 +37,7 @@ sources:
 | Manager | `ghcr.io/ryan-mcd/strix-halo-manager` |
 | Podman driver | `ghcr.io/ryan-mcd/strix-halo-manager-podman-driver` |
 | Kubernetes driver | `ghcr.io/ryan-mcd/strix-halo-manager-kubernetes-driver` |
-| Strata Qwen4 provider | `ghcr.io/ryan-mcd/strix-halo-manager-strata-qwen4` |
+| Shared Strata provider | `ghcr.io/ryan-mcd/strix-halo-manager-strata` |
 
 # Release checks and CI diagnosis
 

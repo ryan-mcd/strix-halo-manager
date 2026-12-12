@@ -13,6 +13,7 @@ pub enum WorkerAction {
     #[default]
     Import,
     Verify,
+    Delete,
 }
 
 /// Administrator-only settings. The approval ConfigMap and its CA bundle must
@@ -68,7 +69,7 @@ pub fn import_job(
         json!({"name":"approval","configMap":{"name":config.approval_config_map,"defaultMode":292}}),
         json!({"name":"tmp","emptyDir":{"sizeLimit":"1Gi"}}),
     ];
-    if !verify && matches!(plan.model.source, Source::Offline) {
+    if config.action == WorkerAction::Import && matches!(plan.model.source, Source::Offline) {
         let source = config
             .offline_source_claim
             .as_ref()
@@ -79,10 +80,10 @@ pub fn import_job(
             json!({"name":"source","persistentVolumeClaim":{"claimName":source,"readOnly":true}}),
         );
     }
-    let command = if verify {
-        "verify-worker"
-    } else {
-        "import-worker"
+    let command = match config.action {
+        WorkerAction::Import => "import-worker",
+        WorkerAction::Verify => "verify-worker",
+        WorkerAction::Delete => "delete-model-worker",
     };
     let labels = json!({"app.kubernetes.io/name":"strix-import", "app.kubernetes.io/instance":workload.installation});
     let name = format!("strix-{}-import", workload.installation);
@@ -95,6 +96,9 @@ pub fn import_job(
             "containers":[{"name":"import","image":config.image,"imagePullPolicy":"IfNotPresent","command":["/strix-manager"],"args":[command,plan.model.reference.id,plan.model.reference.revision],"resources":{},
               "securityContext":{"runAsNonRoot":true,"runAsUser":workload.run_as_uid,"runAsGroup":workload.run_as_gid,"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}},"volumeMounts":mounts}],"volumes":volumes}}}});
     workload.apply_node_placement(&mut job["spec"]["template"]["spec"]);
+    if config.action == WorkerAction::Delete {
+        job["spec"]["activeDeadlineSeconds"] = json!(900);
+    }
     Ok(job)
 }
 
@@ -180,6 +184,17 @@ mod tests {
         assert_eq!(pod["containers"][0]["args"][0], "verify-worker");
         assert_eq!(pod["volumes"][0]["persistentVolumeClaim"]["readOnly"], true);
         assert_eq!(pod["volumes"].as_array().unwrap().len(), 3);
+        config.action = WorkerAction::Delete;
+        let deletion = import_job(&policy, &plan, &workload, &config).unwrap();
+        let pod = &deletion["spec"]["template"]["spec"];
+        assert_eq!(pod["containers"][0]["args"][0], "delete-model-worker");
+        assert!(
+            pod["volumes"][0]["persistentVolumeClaim"]
+                .get("readOnly")
+                .is_none()
+        );
+        assert_eq!(pod["volumes"].as_array().unwrap().len(), 3);
+        assert_eq!(pod["automountServiceAccountToken"], false);
         config.action = WorkerAction::Import;
         config.offline_source_claim = Some("offline-source".into());
         let mut changed = plan.clone();

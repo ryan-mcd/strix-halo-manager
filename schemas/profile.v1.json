@@ -63,7 +63,7 @@
         "context"
       ],
       "minProperties": 1,
-      "maxProperties": 12,
+      "maxProperties": 24,
       "propertyNames": {
         "type": "string",
         "minLength": 1,

@@ -17,6 +17,7 @@ service PlatformDriver {
   rpc Stop(StopRequest) returns (OperationResult);
   rpc Import(ArtifactRequest) returns (OperationResult);
   rpc Verify(ArtifactRequest) returns (OperationResult);
+  rpc DeleteModel(ArtifactRequest) returns (OperationResult);
   rpc CancelImport(CancelImportRequest) returns (OperationResult);
   rpc SearchHub(HubSearchRequest) returns (HubRepository);
   rpc ApproveHub(HubApprovalRequest) returns (HubApproval);

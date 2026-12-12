@@ -25,6 +25,8 @@ pub const DRIVER_UNAVAILABLE: &str = "driver_unavailable";
 pub struct Catalog {
     pub models: Vec<Model>,
     pub runtimes: Vec<Runtime>,
+    #[serde(default)]
+    pub tuning_profiles: Vec<Profile>,
 }
 
 #[derive(Clone)]
@@ -49,6 +51,7 @@ pub struct Engine {
     store: Arc<Mutex<Store>>,
     backend: Arc<dyn Orchestrator>,
     installed: Arc<Vec<Runtime>>,
+    tuning_profiles: Arc<Vec<Profile>>,
     switch: Arc<tokio::sync::Mutex<()>>,
     pub notice: Arc<Notify>,
     pub version: watch::Sender<u64>,
@@ -65,6 +68,16 @@ pub trait Orchestrator: Send + Sync {
     }
     fn hub_discovery_enabled(&self) -> bool {
         false
+    }
+    fn model_deletion_enabled(&self) -> bool {
+        false
+    }
+    fn delete_model_for_job(
+        &self,
+        _job: i64,
+        _model: Model,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async { Err("model_deletion_unavailable") })
     }
     fn hub_search(
         &self,
@@ -319,6 +332,9 @@ impl Engine {
     pub fn hub_discovery_enabled(&self) -> bool {
         self.backend.hub_discovery_enabled()
     }
+    pub fn model_deletion_enabled(&self) -> bool {
+        self.backend.model_deletion_enabled()
+    }
     pub async fn hub_search(
         &self,
         repo: String,
@@ -334,6 +350,12 @@ impl Engine {
     ) -> Result<crate::orchestration::ApprovedPlan, &'static str> {
         let plan = self.backend.hub_add(repo, commit, path).await?;
         let mut store = self.store().map_err(|_| "database_error")?;
+        if store
+            .model_deletion_pending(&plan.model.reference)
+            .map_err(|_| "database_error")?
+        {
+            return Err("model_deleting");
+        }
         if !store
             .save_model(&plan.model)
             .map_err(|_| "database_error")?
@@ -372,18 +394,40 @@ impl Engine {
         backend: Arc<dyn Orchestrator>,
         catalog: Catalog,
     ) -> store::Result<Self> {
+        let mut tuning_ids = std::collections::BTreeSet::new();
+        if catalog.tuning_profiles.len() > 64 {
+            return Err("too many configured tuning profiles".into());
+        }
+        for profile in &catalog.tuning_profiles {
+            let model = catalog
+                .models
+                .iter()
+                .find(|model| model.reference == profile.model);
+            let runtime = catalog
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.reference == profile.runtime);
+            if !tuning_ids.insert(&profile.id)
+                || model.zip(runtime).is_none_or(|(model, runtime)| {
+                    domain::preview(model, runtime, profile, false).is_err()
+                })
+            {
+                return Err("invalid or conflicting configured tuning profile".into());
+            }
+        }
         let (version, _) = watch::channel(0);
         let engine = Self {
             store: Arc::new(Mutex::new(store)),
             backend,
             installed: Arc::new(catalog.runtimes),
+            tuning_profiles: Arc::new(catalog.tuning_profiles),
             switch: Arc::new(tokio::sync::Mutex::new(())),
             notice: Arc::new(Notify::new()),
             version,
         };
         let mut db = engine.store()?;
         for model in catalog.models {
-            if !model.valid() || !db.save_model(&model)? {
+            if !model.valid() || !db.seed_model(&model)? {
                 return Err("invalid or conflicting configured model".into());
             }
         }
@@ -400,6 +444,10 @@ impl Engine {
         self.store
             .lock()
             .map_err(|_| "database mutex failed".into())
+    }
+
+    pub fn tuning_profiles(&self) -> &[Profile] {
+        &self.tuning_profiles
     }
 
     pub fn changed(&self) {
@@ -593,6 +641,40 @@ impl Engine {
             .await
     }
 
+    async fn delete_model(&self, job: i64, model: &domain::Revision) -> Result<(), &'static str> {
+        if !self.model_deletion_enabled() {
+            return Err("model_deletion_unavailable");
+        }
+        let (entry, imported) = {
+            let store = self.store().map_err(|_| "database_error")?;
+            let Some(entry) = store.model(model).map_err(|_| "database_error")? else {
+                return Ok(());
+            };
+            if store.model_in_use(model).map_err(|_| "database_error")? {
+                return Err("model_in_use");
+            }
+            let imported = store.imported(model).map_err(|_| "database_error")?;
+            (entry, imported)
+        };
+        match self.backend.delete_model_for_job(job, entry).await {
+            Ok(()) => {}
+            Err("unapproved_model") if !imported => {}
+            Err(
+                error
+                @ ("artifact_delete_cleanup_failed" | "kubernetes_model_delete_worker_failed"),
+            ) => {
+                self.store()
+                    .and_then(|mut store| store.forget_import(model))
+                    .map_err(|_| "database_error")?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+        self.store()
+            .and_then(|mut store| store.delete_model(model))
+            .map_err(|_| "database_error")
+    }
+
     async fn call(
         &self,
         job: i64,
@@ -651,17 +733,22 @@ impl Engine {
         Err("readiness_identity_failed")
     }
 
-    async fn activate(&self, job: i64, target: Plan) -> Result<(), &'static str> {
+    async fn activate(&self, job: i64, target: Plan, restart: bool) -> Result<(), &'static str> {
         if let Some(backend) = self.backend.switch_recovery() {
-            return self.activate_recoverable(backend, job, target).await;
+            return self
+                .activate_recoverable(backend, job, target, restart)
+                .await;
         }
         let before = self.snapshot().await;
         if !before.observed {
             return Err("host_unavailable");
         }
-        if before.backend_status == "ready"
-            && before.active_profile.as_deref() == Some(&target.profile.id)
-        {
+        let target_ready = before.backend_status == "ready"
+            && before.active_profile.as_deref() == Some(&target.profile.id);
+        if restart && !target_ready {
+            return Err("restart_profile_changed");
+        }
+        if !restart && target_ready {
             return self
                 .store()
                 .and_then(|mut store| store.ready(&target.profile.id))
@@ -781,11 +868,13 @@ impl Engine {
                     .and_then(|mut store| store.mark_imported(model))
                     .map_err(|_| "database_error")
             }
+            Action::DeleteModel { model } => self.delete_model(job.id, model).await,
             Action::Stage { profile } => {
                 let _switch = self.switch.lock().await;
                 self.preflight(job.id, &self.plan(profile)?).await
             }
-            Action::Activate { profile } => self.activate(job.id, self.plan(profile)?).await,
+            Action::Activate { profile } => self.activate(job.id, self.plan(profile)?, false).await,
+            Action::Restart { profile } => self.activate(job.id, self.plan(profile)?, true).await,
             Action::Rollback => {
                 let deployment = self
                     .store()
@@ -797,8 +886,12 @@ impl Engine {
                 } else {
                     deployment.last_good
                 };
-                self.activate(job.id, self.plan(&target.ok_or("rollback_unavailable")?)?)
-                    .await
+                self.activate(
+                    job.id,
+                    self.plan(&target.ok_or("rollback_unavailable")?)?,
+                    false,
+                )
+                .await
             }
             Action::Stop => {
                 let _switch = self.switch.lock().await;
@@ -1221,6 +1314,23 @@ mod backend_contract_tests {
             .store()
             .unwrap()
             .enqueue(
+                "restart",
+                &Action::Restart {
+                    profile: "good".into(),
+                },
+            )
+            .unwrap();
+        let restart = engine.store().unwrap().claim().unwrap().unwrap();
+        assert_eq!(engine.execute(&restart).await, Ok(()));
+        engine
+            .store()
+            .unwrap()
+            .phase(restart.id, "succeeded", None)
+            .unwrap();
+        engine
+            .store()
+            .unwrap()
+            .enqueue(
                 "second",
                 &Action::Activate {
                     profile: "broken".into(),
@@ -1234,6 +1344,9 @@ mod backend_contract_tests {
             *backend.calls.lock().unwrap(),
             [
                 "preflight:good",
+                "load:good",
+                "preflight:good",
+                "unload:good",
                 "load:good",
                 "preflight:broken",
                 "unload:good",

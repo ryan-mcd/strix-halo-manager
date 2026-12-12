@@ -1482,7 +1482,7 @@ const file_driver_proto_rawDesc = "" +
 	"\x1aOPERATION_OUTCOME_REJECTED\x10\x02\x12\x1f\n" +
 	"\x1bOPERATION_OUTCOME_UNCERTAIN\x10\x03\x12\x1f\n" +
 	"\x1bOPERATION_OUTCOME_CANCELLED\x10\x04\x12!\n" +
-	"\x1dOPERATION_OUTCOME_IN_PROGRESS\x10\x052\x97\a\n" +
+	"\x1dOPERATION_OUTCOME_IN_PROGRESS\x10\x052\xea\a\n" +
 	"\x0ePlatformDriver\x12H\n" +
 	"\aObserve\x12\x1f.strix.driver.v1.ObserveRequest\x1a\x1c.strix.driver.v1.Observation\x12^\n" +
 	"\x11IsProfileApproved\x12'.strix.driver.v1.ProfileApprovalRequest\x1a .strix.driver.v1.ProfileApproval\x12\\\n" +
@@ -1491,7 +1491,8 @@ const file_driver_proto_rawDesc = "" +
 	"\bActivate\x12\x1f.strix.driver.v1.ProfileRequest\x1a .strix.driver.v1.OperationResult\x12F\n" +
 	"\x04Stop\x12\x1c.strix.driver.v1.StopRequest\x1a .strix.driver.v1.OperationResult\x12L\n" +
 	"\x06Import\x12 .strix.driver.v1.ArtifactRequest\x1a .strix.driver.v1.OperationResult\x12L\n" +
-	"\x06Verify\x12 .strix.driver.v1.ArtifactRequest\x1a .strix.driver.v1.OperationResult\x12V\n" +
+	"\x06Verify\x12 .strix.driver.v1.ArtifactRequest\x1a .strix.driver.v1.OperationResult\x12Q\n" +
+	"\vDeleteModel\x12 .strix.driver.v1.ArtifactRequest\x1a .strix.driver.v1.OperationResult\x12V\n" +
 	"\fCancelImport\x12$.strix.driver.v1.CancelImportRequest\x1a .strix.driver.v1.OperationResult\x12N\n" +
 	"\tSearchHub\x12!.strix.driver.v1.HubSearchRequest\x1a\x1e.strix.driver.v1.HubRepository\x12O\n" +
 	"\n" +
@@ -1561,22 +1562,24 @@ var file_driver_proto_depIdxs = []int32{
 	11, // 22: strix.driver.v1.PlatformDriver.Stop:input_type -> strix.driver.v1.StopRequest
 	12, // 23: strix.driver.v1.PlatformDriver.Import:input_type -> strix.driver.v1.ArtifactRequest
 	12, // 24: strix.driver.v1.PlatformDriver.Verify:input_type -> strix.driver.v1.ArtifactRequest
-	13, // 25: strix.driver.v1.PlatformDriver.CancelImport:input_type -> strix.driver.v1.CancelImportRequest
-	14, // 26: strix.driver.v1.PlatformDriver.SearchHub:input_type -> strix.driver.v1.HubSearchRequest
-	15, // 27: strix.driver.v1.PlatformDriver.ApproveHub:input_type -> strix.driver.v1.HubApprovalRequest
-	20, // 28: strix.driver.v1.PlatformDriver.Observe:output_type -> strix.driver.v1.Observation
-	6,  // 29: strix.driver.v1.PlatformDriver.IsProfileApproved:output_type -> strix.driver.v1.ProfileApproval
-	7,  // 30: strix.driver.v1.PlatformDriver.ReadProfileMemory:output_type -> strix.driver.v1.ProfileMemory
-	21, // 31: strix.driver.v1.PlatformDriver.CheckProfile:output_type -> strix.driver.v1.OperationResult
-	21, // 32: strix.driver.v1.PlatformDriver.Activate:output_type -> strix.driver.v1.OperationResult
-	21, // 33: strix.driver.v1.PlatformDriver.Stop:output_type -> strix.driver.v1.OperationResult
-	21, // 34: strix.driver.v1.PlatformDriver.Import:output_type -> strix.driver.v1.OperationResult
-	21, // 35: strix.driver.v1.PlatformDriver.Verify:output_type -> strix.driver.v1.OperationResult
-	21, // 36: strix.driver.v1.PlatformDriver.CancelImport:output_type -> strix.driver.v1.OperationResult
-	18, // 37: strix.driver.v1.PlatformDriver.SearchHub:output_type -> strix.driver.v1.HubRepository
-	19, // 38: strix.driver.v1.PlatformDriver.ApproveHub:output_type -> strix.driver.v1.HubApproval
-	28, // [28:39] is the sub-list for method output_type
-	17, // [17:28] is the sub-list for method input_type
+	12, // 25: strix.driver.v1.PlatformDriver.DeleteModel:input_type -> strix.driver.v1.ArtifactRequest
+	13, // 26: strix.driver.v1.PlatformDriver.CancelImport:input_type -> strix.driver.v1.CancelImportRequest
+	14, // 27: strix.driver.v1.PlatformDriver.SearchHub:input_type -> strix.driver.v1.HubSearchRequest
+	15, // 28: strix.driver.v1.PlatformDriver.ApproveHub:input_type -> strix.driver.v1.HubApprovalRequest
+	20, // 29: strix.driver.v1.PlatformDriver.Observe:output_type -> strix.driver.v1.Observation
+	6,  // 30: strix.driver.v1.PlatformDriver.IsProfileApproved:output_type -> strix.driver.v1.ProfileApproval
+	7,  // 31: strix.driver.v1.PlatformDriver.ReadProfileMemory:output_type -> strix.driver.v1.ProfileMemory
+	21, // 32: strix.driver.v1.PlatformDriver.CheckProfile:output_type -> strix.driver.v1.OperationResult
+	21, // 33: strix.driver.v1.PlatformDriver.Activate:output_type -> strix.driver.v1.OperationResult
+	21, // 34: strix.driver.v1.PlatformDriver.Stop:output_type -> strix.driver.v1.OperationResult
+	21, // 35: strix.driver.v1.PlatformDriver.Import:output_type -> strix.driver.v1.OperationResult
+	21, // 36: strix.driver.v1.PlatformDriver.Verify:output_type -> strix.driver.v1.OperationResult
+	21, // 37: strix.driver.v1.PlatformDriver.DeleteModel:output_type -> strix.driver.v1.OperationResult
+	21, // 38: strix.driver.v1.PlatformDriver.CancelImport:output_type -> strix.driver.v1.OperationResult
+	18, // 39: strix.driver.v1.PlatformDriver.SearchHub:output_type -> strix.driver.v1.HubRepository
+	19, // 40: strix.driver.v1.PlatformDriver.ApproveHub:output_type -> strix.driver.v1.HubApproval
+	29, // [29:41] is the sub-list for method output_type
+	17, // [17:29] is the sub-list for method input_type
 	17, // [17:17] is the sub-list for extension type_name
 	17, // [17:17] is the sub-list for extension extendee
 	0,  // [0:17] is the sub-list for field type_name

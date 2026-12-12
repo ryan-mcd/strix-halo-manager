@@ -28,6 +28,7 @@ struct Templates {
     runtime_config: Option<Value>,
     import: Value,
     verify: Value,
+    delete: Value,
 }
 
 fn main() -> store::Result<()> {
@@ -49,6 +50,8 @@ fn main() -> store::Result<()> {
         let import = import_job(&policy, &plan, &config.workload, &worker)?;
         worker.action = WorkerAction::Verify;
         let verify = import_job(&policy, &plan, &config.workload, &worker)?;
+        worker.action = WorkerAction::Delete;
+        let delete = import_job(&policy, &plan, &config.workload, &worker)?;
         templates.push(Templates {
             plan,
             deployment: objects.deployment,
@@ -57,6 +60,7 @@ fn main() -> store::Result<()> {
             runtime_config: objects.config_map,
             import,
             verify,
+            delete,
         });
     }
     serde_json::to_writer(io::stdout().lock(), &templates)?;

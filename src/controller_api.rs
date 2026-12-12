@@ -11,9 +11,14 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    convert::Infallible,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use strix_manager::{
-    domain::{self, Action, Model, Profile, Runtime},
+    domain::{self, Action, FileRole, Model, Options, Parameter, Profile, Runtime},
     engine::Engine,
     now,
     orchestration::ApprovedPlan,
@@ -24,6 +29,10 @@ use subtle::ConstantTimeEq;
 use tokio_stream::{StreamExt, wrappers::WatchStream};
 
 pub(crate) const PREFIX: &str = "/internal/v1";
+static RUNTIME_OPTIONS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(strix_manager::runtime_options::JSON)
+        .expect("compiled runtime options must be valid JSON")
+});
 
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
@@ -55,8 +64,10 @@ pub(crate) fn operations(engine: Engine) -> Router {
             .route("/hub/models", post(hub_add))
             .route("/runtimes", post(register_runtime))
             .route("/runtime-setup/strata-qwen4", post(strata_qwen4_plan))
+            .route("/runtime-setup/strata-inkling", post(strata_inkling_plan))
             .route("/runtime-setup/check", post(check_runtime_plan))
             .route("/runtime-setup/save", post(save_runtime_plan))
+            .route("/runtime-setup/tuning", post(tuning_plan))
             .route("/preview", post(preview))
             .route("/profiles", post(save_profile))
             .route("/jobs", post(enqueue))
@@ -134,17 +145,40 @@ fn read_status(engine: &Engine) -> store::Result<Status> {
 
 async fn catalog(State(engine): State<Engine>) -> ApiResult<Json<Value>> {
     let store = engine.store().map_err(db_error)?;
+    let models = store.models().map_err(db_error)?;
+    let profiles = store.profiles().map_err(db_error)?;
     let runtimes: Vec<_> = store
         .runtimes()
         .map_err(db_error)?
         .into_iter()
         .map(|runtime| json!({"approved":engine.approved(&runtime), "manifest":runtime}))
         .collect();
+    let tuning_profiles: Vec<_> = engine
+        .tuning_profiles()
+        .iter()
+        .filter(|candidate| {
+            models
+                .iter()
+                .any(|model| model.reference == candidate.model)
+                && !profiles
+                    .iter()
+                    .any(|profile| profile.id == candidate.id && profile != *candidate)
+        })
+        .collect();
     Ok(Json(json!({
-        "models":store.models().map_err(db_error)?,"runtimes":runtimes,
-        "profiles":store.profiles().map_err(db_error)?, "imports":store.imports().map_err(db_error)?,
-        "hub_discovery": engine.hub_discovery_enabled()
+        "models":models, "runtimes":runtimes, "profiles":profiles,
+        "imports":store.imports().map_err(db_error)?,
+        "runtime_options": *RUNTIME_OPTIONS, "tuning_profiles": tuning_profiles,
+        "hub_discovery": engine.hub_discovery_enabled(),
+        "model_deletion": engine.model_deletion_enabled()
     })))
+}
+
+fn require_model_available(store: &store::Store, model: &domain::Revision) -> ApiResult<()> {
+    if store.model_deletion_pending(model).map_err(db_error)? {
+        return Err(ApiError(StatusCode::CONFLICT, "model_deleting"));
+    }
+    Ok(())
 }
 
 async fn register_model(
@@ -154,12 +188,9 @@ async fn register_model(
     if !model.valid() {
         return Err(rejected("invalid_artifact_manifest"));
     }
-    if !engine
-        .store()
-        .map_err(db_error)?
-        .save_model(&model)
-        .map_err(db_error)?
-    {
+    let mut store = engine.store().map_err(db_error)?;
+    require_model_available(&store, &model.reference)?;
+    if !store.save_model(&model).map_err(db_error)? {
         return Err(ApiError(StatusCode::CONFLICT, "immutable_revision"));
     }
     engine.changed();
@@ -223,27 +254,59 @@ async fn register_runtime(
 #[serde(deny_unknown_fields)]
 struct ProviderImage {
     image: String,
+    #[serde(default)]
+    tuning: bool,
 }
 
 async fn strata_qwen4_plan(Json(input): Json<ProviderImage>) -> ApiResult<Json<ApprovedPlan>> {
+    strata_preset(
+        input,
+        include_str!("../fixtures/strata-qwen4.runtime.json"),
+        include_str!("../fixtures/strata-qwen4.model.json"),
+        "qwen4-35b-a3b-ud-q8_k_xl",
+    )
+}
+
+async fn strata_inkling_plan(Json(input): Json<ProviderImage>) -> ApiResult<Json<ApprovedPlan>> {
+    strata_preset(
+        input,
+        include_str!("../fixtures/strata-inkling.runtime.json"),
+        include_str!("../fixtures/strata-inkling.model.json"),
+        "inkling-2-mini-ud-q8_k_xl",
+    )
+}
+
+fn strata_preset(
+    input: ProviderImage,
+    runtime: &str,
+    model: &str,
+    profile_id: &str,
+) -> ApiResult<Json<ApprovedPlan>> {
     let Some((_, digest)) = input.image.split_once("@sha256:") else {
         return Err(rejected("invalid_provider_image"));
     };
     let invalid_preset = |_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_runtime_preset");
-    let mut runtime: Runtime =
-        serde_json::from_str(include_str!("../fixtures/strata-qwen4.runtime.json"))
-            .map_err(invalid_preset)?;
-    let model: Model = serde_json::from_str(include_str!("../fixtures/strata-qwen4.model.json"))
-        .map_err(invalid_preset)?;
+    let mut runtime: Runtime = serde_json::from_str(runtime).map_err(invalid_preset)?;
+    let model: Model = serde_json::from_str(model).map_err(invalid_preset)?;
     runtime.reference.revision = digest.into();
     runtime.image = input.image;
+    if input.tuning {
+        runtime
+            .capabilities
+            .push(strix_manager::runtime_options::PACKAGED_TUNING.into());
+        revise_runtime(&mut runtime)?;
+    }
     if !runtime.valid() {
         return Err(rejected("invalid_provider_image"));
     }
     let profile = Profile {
         schema: 1,
-        id: "qwen4-35b-a3b-ud-q8_k_xl".into(),
-        alias: "qwen4-35b-a3b-ud-q8_k_xl".into(),
+        id: if input.tuning {
+            format!("{profile_id}-tuning")
+        } else {
+            profile_id.into()
+        },
+        alias: profile_id.into(),
         model: model.reference.clone(),
         runtime: runtime.reference.clone(),
         settings: runtime
@@ -257,6 +320,83 @@ async fn strata_qwen4_plan(Json(input): Json<ProviderImage>) -> ApiResult<Json<A
         runtime,
         profile,
     }))
+}
+
+fn revise_runtime(runtime: &mut Runtime) -> ApiResult<()> {
+    let payload = serde_json::to_vec(runtime)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_runtime_preset"))?;
+    runtime.reference.revision = hex::encode(Sha256::digest(payload));
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TuningRequest {
+    base: Profile,
+    name: Option<String>,
+    settings: Option<Options>,
+}
+
+async fn tuning_plan(
+    State(engine): State<Engine>,
+    Json(input): Json<TuningRequest>,
+) -> ApiResult<Json<ApprovedPlan>> {
+    let mut plan = profile_inputs(&engine, input.base)?;
+    if !engine.approved(&plan.runtime) {
+        return Err(rejected("runtime_unapproved"));
+    }
+    domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
+    let has_draft = plan
+        .model
+        .files
+        .iter()
+        .any(|file| file.role == FileRole::Draft);
+    let mut parameters = plan.runtime.parameters.clone();
+    for option in strix_manager::runtime_options::definitions(&plan.runtime) {
+        let Some(bounds) = &option.parameter else {
+            continue;
+        };
+        if !has_draft && matches!(option.key.as_str(), "mtp" | "mtp_draft_tokens") {
+            continue;
+        }
+        let parameter = parameters
+            .entry(option.key.clone())
+            .or_insert_with(|| Parameter {
+                label: option.label.clone(),
+                min: bounds.min,
+                max: bounds.max,
+                default: bounds.default,
+            });
+        parameter.min = parameter.min.max(bounds.min);
+        parameter.max = parameter.max.min(bounds.max);
+        if parameter.min > parameter.max {
+            return Err(rejected("invalid_settings"));
+        }
+        parameter.default = parameter.default.clamp(parameter.min, parameter.max);
+        plan.profile
+            .settings
+            .entry(option.key.clone())
+            .or_insert(parameter.default);
+    }
+    if parameters != plan.runtime.parameters {
+        plan.runtime.parameters = parameters;
+        revise_runtime(&mut plan.runtime)?;
+        plan.profile.runtime = plan.runtime.reference.clone();
+    }
+    plan.profile.id = input.name.unwrap_or_else(|| {
+        format!(
+            "{}-tuned",
+            &plan.profile.id[..plan.profile.id.len().min(58)]
+        )
+    });
+    if let Some(settings) = input.settings {
+        plan.profile.settings = settings;
+    }
+    domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
+    let policy = strix_manager::orchestration::ApprovalPolicy::new(vec![plan.clone()])
+        .map_err(|_| rejected("invalid_settings"))?;
+    strix_manager::orchestration::runtime_command(&policy, &plan).map_err(rejected)?;
+    Ok(Json(plan))
 }
 
 #[derive(Serialize)]
@@ -311,12 +451,9 @@ async fn save_runtime_plan(
     if engine.preview_approval(plan.clone()).await != Some(true) {
         return Err(rejected("unapproved_plan"));
     }
-    if !engine
-        .store()
-        .map_err(db_error)?
-        .save_approved_plan(&plan)
-        .map_err(db_error)?
-    {
+    let mut store = engine.store().map_err(db_error)?;
+    require_model_available(&store, &plan.model.reference)?;
+    if !store.save_approved_plan(&plan).map_err(db_error)? {
         return Err(ApiError(StatusCode::CONFLICT, "immutable_revision"));
     }
     engine.changed();
@@ -368,12 +505,16 @@ async fn save_profile(
 ) -> ApiResult<StatusCode> {
     let plan = profile_inputs(&engine, profile)?;
     domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
-    if !engine
-        .store()
+    let mut store = engine.store().map_err(db_error)?;
+    require_model_available(&store, &plan.model.reference)?;
+    if store
+        .model(&plan.model.reference)
         .map_err(db_error)?
-        .save_profile(&plan.profile)
-        .map_err(db_error)?
+        .is_none()
     {
+        return Err(rejected("model_missing"));
+    }
+    if !store.save_profile(&plan.profile).map_err(db_error)? {
         return Err(ApiError(StatusCode::CONFLICT, "profile_already_exists"));
     }
     engine.changed();
@@ -386,8 +527,15 @@ async fn enqueue(
     Json(action): Json<Action>,
 ) -> ApiResult<impl IntoResponse> {
     match &action {
-        Action::Import { model } if !model.valid() => return Err(rejected("invalid_revision")),
-        Action::Stage { profile } | Action::Activate { profile } if !domain::id(profile) => {
+        Action::Import { model } | Action::DeleteModel { model } if !model.valid() => {
+            return Err(rejected("invalid_revision"));
+        }
+        Action::DeleteModel { .. } if !engine.model_deletion_enabled() => {
+            return Err(rejected("model_deletion_unavailable"));
+        }
+        Action::Stage { profile } | Action::Activate { profile } | Action::Restart { profile }
+            if !domain::id(profile) =>
+        {
             return Err(rejected("invalid_profile_id"));
         }
         _ => {}

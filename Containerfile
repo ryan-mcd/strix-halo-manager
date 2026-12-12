@@ -32,6 +32,8 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
 COPY web ./web
 COPY fixtures ./fixtures
+# Compile the shared option schema. Mounted deployment profiles supply the selected values.
+COPY driver/internal/runtimeoptions/options.json ./driver/internal/runtimeoptions/options.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry cargo fetch --locked && \
     cargo build --locked --offline --release --bins
 

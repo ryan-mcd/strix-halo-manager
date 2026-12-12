@@ -59,6 +59,15 @@ pub async fn import<'a>(
 ) -> Result<(), &'static str> {
     policy.authorize_model(&model)?;
     if matches!(model.source, Source::HuggingFace { .. }) {
+        let target = store
+            .join("models")
+            .join(&model.reference.id)
+            .join(&model.reference.revision);
+        match std::fs::symlink_metadata(target) {
+            Ok(_) => return verify(policy, model, store, owner_uid, cancelled).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("artifact_open_failed"),
+        }
         let client = crate::hub::HubClient::new(hub_ca.ok_or("hub_ca_not_configured")?)?;
         return client
             .import(&policy, &model, store, owner_uid, cancelled)
@@ -192,7 +201,39 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut hub_plan = policy.plans()[0].clone();
+        hub_plan.model.source = Source::HuggingFace {
+            repo: "publisher/staged-model".into(),
+            commit: "a".repeat(40),
+            first: "model.bin".into(),
+        };
+        let hub_model = hub_plan.model.clone();
+        let hub_policy = ApprovalPolicy::new(vec![hub_plan]).unwrap();
+        import(
+            hub_policy.clone(),
+            hub_model.clone(),
+            &store,
+            root.as_path(),
+            nix::unistd::geteuid().as_raw(),
+            None,
+            Box::pin(std::future::pending()),
+        )
+        .await
+        .unwrap();
         std::fs::write(&target, vec![b'x'; model.files[0].bytes as usize]).unwrap();
+        assert_eq!(
+            import(
+                hub_policy,
+                hub_model,
+                &store,
+                root.as_path(),
+                nix::unistd::geteuid().as_raw(),
+                None,
+                Box::pin(std::future::pending()),
+            )
+            .await,
+            Err("artifact_digest_or_metadata_mismatch")
+        );
         assert!(
             verify(
                 policy,

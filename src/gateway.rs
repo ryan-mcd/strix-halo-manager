@@ -300,7 +300,9 @@ async fn control_benchmark(
                 | crate::domain::Adapter::LlamaCppLocalV1
                 | crate::domain::Adapter::VllmRocmV1
                 | crate::domain::Adapter::StrataHipV1
+                | crate::domain::Adapter::StrataFlashNextHipV1
                 | crate::domain::Adapter::StrataQwen4HipV1
+                | crate::domain::Adapter::StrataInklingHipV1
         )
     {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
@@ -421,7 +423,9 @@ impl ControlClient {
                     | crate::domain::Adapter::LlamaCppLocalV1
                     | crate::domain::Adapter::VllmRocmV1
                     | crate::domain::Adapter::StrataHipV1
+                    | crate::domain::Adapter::StrataFlashNextHipV1
                     | crate::domain::Adapter::StrataQwen4HipV1
+                    | crate::domain::Adapter::StrataInklingHipV1
             )
         {
             return Err("invalid_benchmark_request");

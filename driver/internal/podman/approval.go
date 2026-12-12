@@ -125,13 +125,14 @@ type plan struct {
 		} `json:"compatibility"`
 	} `json:"model"`
 	Runtime struct {
-		Schema     int                  `json:"schema"`
-		Reference  reference            `json:"reference"`
-		Image      string               `json:"image"`
-		Adapter    string               `json:"adapter"`
-		Target     string               `json:"target"`
-		Formats    []string             `json:"formats"`
-		Parameters map[string]parameter `json:"parameters"`
+		Schema       int                  `json:"schema"`
+		Reference    reference            `json:"reference"`
+		Image        string               `json:"image"`
+		Adapter      string               `json:"adapter"`
+		Target       string               `json:"target"`
+		Formats      []string             `json:"formats"`
+		Capabilities []string             `json:"capabilities"`
+		Parameters   map[string]parameter `json:"parameters"`
 	} `json:"runtime"`
 
 	digest        string
@@ -354,7 +355,7 @@ func parsePlan(raw []byte, c config) (*plan, error) {
 			return nil, errors.New("model marked incompatible by approval policy")
 		}
 	}
-	if len(p.Profile.Settings) != len(p.Runtime.Parameters) {
+	if len(p.Profile.Settings) != len(p.Runtime.Parameters) || len(p.Runtime.Parameters) > 24 {
 		return nil, errors.New("approved settings do not match the runtime parameters")
 	}
 	for name, param := range p.Runtime.Parameters {

@@ -11,15 +11,18 @@ import time
 import urllib.error
 import urllib.request
 
-if sys.argv[1:] == ['--qwen4']:
+if sys.argv[1:] == ['--unified']:
     server = '/opt/strata/control/serve/server.py'
-    engine = '/opt/strata/hip/strata'
+    engines = ['/opt/strata/qwen4/strata', '/opt/strata/inkling/strata-inkling', '/opt/strata/flash-next/strata']
+elif sys.argv[1:] == ['--qwen4']:
+    server = '/opt/strata/control/serve/server.py'
+    engines = ['/opt/strata/hip/strata']
 elif not sys.argv[1:]:
     server = '/opt/strata/terminal/serve/server.py'
-    engine = '/opt/strata/components/engine/0.1.72-linux-x86_64-hip-halo/strata'
+    engines = ['/opt/strata/components/engine/0.1.72-linux-x86_64-hip-halo/strata']
 else:
-    raise SystemExit('Usage: probe-strata-image.py [--qwen4]')
-assert os.path.isfile(server) and os.access(engine, os.X_OK)
+    raise SystemExit('Usage: probe-strata-image.py [--qwen4|--unified]')
+assert os.path.isfile(server) and all(os.access(engine, os.X_OK) for engine in engines)
 alias = 'strata-image-fixture'
 key = secrets.token_hex(32)
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

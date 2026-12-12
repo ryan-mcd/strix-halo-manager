@@ -81,6 +81,26 @@ class PrepareTests(unittest.TestCase):
         for name, document in inputs.items():
             self.assertEqual(json.loads((self.work / (name + '.json')).read_text()), document)
 
+    def test_configure_accepts_equivalent_model_from_browser_export(self):
+        configured = {**self.plan, 'model': dict(self.plan['model'])}
+        configured['model'].pop('estimated_kv_bytes_per_token', None)
+        configured['model'].pop('compatibility', None)
+        exported = {**configured, 'model': {**configured['model'],
+                    'estimated_kv_bytes_per_token': None, 'compatibility': []}}
+        documents = {'backend': {'plans': [configured]},
+                     'catalog': {'models': [configured['model']], 'runtimes': [configured['runtime']]},
+                     'approval': {'plans': [exported]}}
+        command = [sys.executable, str(Path(__file__).with_name('configure-runtime.py')), 'podman']
+        for name, document in documents.items():
+            path = self.work / (name + '.json')
+            path.write_text(json.dumps(document))
+            command.extend(['--' + name, str(path)])
+        output = self.work / 'merged'
+        subprocess.run([*command, '--output', output], check=True, capture_output=True, text=True)
+        result = json.loads((output / 'catalog.json').read_text())
+        self.assertEqual(result['models'], [configured['model']])
+        self.assertEqual(result['tuning_profiles'], [configured['profile']])
+
 
 if __name__ == '__main__':
     unittest.main()

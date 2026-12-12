@@ -28,6 +28,10 @@ impl SwitchIntent {
             previous: self.previous.as_deref(),
         }
     }
+
+    fn is_restart(&self) -> bool {
+        self.previous.as_deref() == Some(&self.target)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,6 +110,7 @@ impl Engine {
         backend: &dyn SwitchRecovery,
         job: i64,
         target: Plan,
+        restart: bool,
     ) -> Result<(), &'static str> {
         let _switch = self.switch.lock().await;
         if self
@@ -117,8 +122,11 @@ impl Engine {
         }
         let target_id = &target.profile.id;
         let before = backend.inspect_switch(None, None).await?;
+        if restart && before != SwitchWorkload::Ready(target_id.clone()) {
+            return Err("restart_profile_changed");
+        }
         let previous = match before {
-            SwitchWorkload::Ready(active) if &active == target_id => {
+            SwitchWorkload::Ready(active) if &active == target_id && !restart => {
                 self.admit_ready(backend, None, target_id).await?;
                 return self
                     .store()
@@ -155,7 +163,8 @@ impl Engine {
                 self.phase(job, "draining")?;
                 self.unload(&intent, previous).await?;
             }
-            self.load_closed(backend, &intent, &target).await?;
+            self.load_closed(backend, &intent, &target, "activate-target")
+                .await?;
             Ok(Resolution::TargetReady)
         }
         .await;
@@ -223,7 +232,10 @@ impl Engine {
             && intent.previous.as_ref() == Some(profile)
         {
             let previous = self.plan(profile)?;
-            match self.load_closed(backend, intent, &previous).await {
+            match self
+                .load_closed(backend, intent, &previous, "activate-previous")
+                .await
+            {
                 Ok(()) => {
                     self.record_job_event(intent.job, "previous_profile_restored");
                     return Ok(Resolution::PreviousReady(failure.clone()));
@@ -237,7 +249,9 @@ impl Engine {
         }
         if intent.failure.is_none() {
             match state {
-                SwitchWorkload::Ready(ref profile) if profile == &intent.target => {
+                SwitchWorkload::Ready(ref profile)
+                    if profile == &intent.target && self.target_may_have_started(intent)? =>
+                {
                     return self.confirm_target(backend, intent).await;
                 }
                 SwitchWorkload::Inactive | SwitchWorkload::Starting(_) => {
@@ -250,8 +264,11 @@ impl Engine {
                     }
                     let attempt = async {
                         let target = self.plan(&intent.target)?;
-                        self.preflight(intent.job, &target).await?;
-                        self.load_closed(backend, intent, &target).await
+                        if !intent.is_restart() || !self.target_may_have_started(intent)? {
+                            self.preflight(intent.job, &target).await?;
+                        }
+                        self.load_closed(backend, intent, &target, "activate-target")
+                            .await
                     }
                     .await;
                     return match attempt {
@@ -277,7 +294,9 @@ impl Engine {
             return Err(error);
         }
         let state = wait_for_workload(backend, intent).await?;
-        if state == SwitchWorkload::Ready(intent.target.clone()) {
+        if state == SwitchWorkload::Ready(intent.target.clone())
+            && self.target_may_have_started(intent)?
+        {
             self.record_job_event(intent.job, error);
             return self.confirm_target(backend, intent).await;
         }
@@ -326,7 +345,10 @@ impl Engine {
         };
         let previous = self.plan(previous)?;
         self.record_job_event(intent.job, "restoring_previous_profile");
-        if let Err(error) = self.load_closed(backend, intent, &previous).await {
+        if let Err(error) = self
+            .load_closed(backend, intent, &previous, "activate-previous")
+            .await
+        {
             self.record_job_event(intent.job, error);
             backend.suspend_admission().await?;
             if wait_for_workload(backend, intent).await?
@@ -357,13 +379,9 @@ impl Engine {
         backend: &dyn SwitchRecovery,
         intent: &SwitchIntent,
         plan: &Plan,
+        step: &'static str,
     ) -> Result<(), &'static str> {
         self.phase(intent.job, "loading")?;
-        let step = if plan.profile.id == intent.target {
-            "activate-target"
-        } else {
-            "activate-previous"
-        };
         backend
             .load_switch_step(
                 intent.job,
@@ -404,7 +422,9 @@ impl Engine {
 
     async fn unload(&self, intent: &SwitchIntent, profile: &str) -> Result<(), &'static str> {
         // A previous Stop may already be journaled when a reply is lost.
-        let step = if intent.previous.as_deref() == Some(profile) {
+        let step = if intent.previous.as_deref() == Some(profile)
+            && (!intent.is_restart() || !self.target_may_have_started(intent)?)
+        {
             "stop-previous"
         } else {
             "stop-failed-target"
@@ -418,6 +438,18 @@ impl Engine {
             75,
         )
         .await
+    }
+
+    fn target_may_have_started(&self, intent: &SwitchIntent) -> Result<bool, &'static str> {
+        // A restart reuses the profile ID. The durable loading phase is recorded
+        // only after the old workload has been removed, so old readiness alone
+        // cannot complete an interrupted restart.
+        if !intent.is_restart() {
+            return Ok(true);
+        }
+        self.store()
+            .and_then(|store| store.activation_started(intent.job))
+            .map_err(database_error)
     }
 
     async fn record_resolution(

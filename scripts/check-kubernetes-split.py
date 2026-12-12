@@ -289,7 +289,7 @@ def check_admission(cluster, template):
         for kind in ('deployments.apps', 'jobs.batch', 'persistentvolumeclaims'):
             grant = cluster.cli('auth', 'can-i', '--as', account, '-n', 'strix', 'create', kind, check=False)
             assert grant.stdout.strip() == 'no', grant.stdout
-    for item in ('deployment', 'import', 'verify'):
+    for item in ('deployment', 'import', 'verify', 'delete'):
         approved = template[item]
         command = ('--as', driver, 'create', '--dry-run=server', '-f', '-')
         result = cluster.cli(*command, data=json.dumps(approved), check=False)
@@ -465,12 +465,12 @@ def lifecycle(cluster, args, origin, tokens, model, profiles, console_port, gate
         return body(request(origin, client, '/api/v1/jobs', {'action': action, **fields},
                             secrets.token_hex(16)), 202)['job_id']
 
-    def wait_job(job_id):
+    def wait_job(job_id, phase='succeeded', error=None):
         def complete():
             log = body(request(origin, client, f'/api/v1/jobs/{job_id}/log'), 200)
             job = log['job']
             if job['phase'] in ('succeeded', 'failed', 'cancelled'):
-                assert job['phase'] == 'succeeded', log
+                assert job['phase'] == phase and job['error'] == error, log
                 return log
         return wait_for(complete, f'job {job_id}', timeout=115)
 
@@ -499,10 +499,29 @@ def lifecycle(cluster, args, origin, tokens, model, profiles, console_port, gate
     verify_alias(second)
     wait_job(queue('rollback'))
     verify_alias(first)
+    wait_job(queue('delete_model', model=model['reference']), 'failed', 'model_in_use')
+    verify_alias(first)
     wait_job(queue('stop'))
     assert cluster.cli('-n', 'strix', 'get', 'deploy/strix-node-1', check=False).returncode == 1
     print('PASS: browser import, verified activation, streaming, switch, rollback and Stop on the synthetic node',
           flush=True)
+    reference = model['reference']
+    claim_uid = cluster.get('-n', 'strix', 'pvc/models')['metadata']['uid']
+    managed = f'/var/local/strix-7b/models/models/{reference["id"]}'
+    source = f'/var/local/strix-7b/offline-source/{reference["id"]}/{reference["revision"]}/model.gguf'
+    sibling = f'{managed}/{"b" * 64}'
+    data = (ROOT / 'fixtures/model.bin').read_bytes()
+    cluster.node_exec('install', '-d', '-m', '0700', '-o', '65532', '-g', '65532', sibling)
+    cluster.node_exec('tee', sibling + '/model.gguf', data=data)
+    assert body(request(origin, client, '/api/v1/catalog'), 200)['model_deletion']
+    wait_job(queue('delete_model', model=reference))
+    cluster.node_exec('test', '!', '-e', f'{managed}/{reference["revision"]}')
+    assert cluster.node_exec('cat', sibling + '/model.gguf') == cluster.node_exec('cat', source) == data
+    assert cluster.get('-n', 'strix', 'pvc/models')['metadata']['uid'] == claim_uid
+    catalog = body(request(origin, client, '/api/v1/catalog'), 200)
+    assert not catalog['models'] and not catalog['profiles'] and not catalog['imports']
+    assert not cluster.get('-n', 'strix', 'jobs')['items']
+    print('PASS: Kubernetes model deletion rejected active use and reclaimed only the selected revision', flush=True)
 
 
 def main():

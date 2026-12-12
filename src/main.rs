@@ -338,8 +338,10 @@ fn router(app: Shared) -> Router {
         .route("/api/v1/hub/models", post(operation))
         .route("/api/v1/runtimes", post(operation))
         .route("/api/v1/runtime-setup/strata-qwen4", post(operation))
+        .route("/api/v1/runtime-setup/strata-inkling", post(operation))
         .route("/api/v1/runtime-setup/check", post(operation))
         .route("/api/v1/runtime-setup/save", post(operation))
+        .route("/api/v1/runtime-setup/tuning", post(operation))
         .route("/api/v1/preview", post(operation))
         .route("/api/v1/profiles", post(operation))
         .route("/api/v1/jobs", post(operation))
@@ -432,13 +434,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         return podman_artifact_worker::run(&arguments[2..]).await;
     }
-    if arguments
-        .get(1)
-        .is_some_and(|arg| arg == "import-worker" || arg == "verify-worker")
-    {
+    if arguments.get(1).is_some_and(|arg| {
+        arg == "import-worker" || arg == "verify-worker" || arg == "delete-model-worker"
+    }) {
         use tokio::io::AsyncReadExt;
         let [_, _, id, revision] = arguments.as_slice() else {
-            return Err("usage: strix-manager import-worker MODEL_ID REVISION".into());
+            return Err("artifact worker requires MODEL_ID REVISION".into());
         };
         let id = id.to_str().ok_or("invalid model identifier")?;
         let revision = revision.to_str().ok_or("invalid model revision")?;
@@ -449,19 +450,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .read_to_end(&mut approval)
             .await?;
         let (policy, model) = strix_manager::import_worker::select_model(&approval, id, revision)?;
+        if arguments[1] == "delete-model-worker" {
+            return Ok(strix_manager::artifacts::delete_model(
+                &policy,
+                &model,
+                Path::new("/var/lib/strix-models"),
+                nix::unistd::geteuid().as_raw(),
+            )?);
+        }
         let verify = arguments[1] == "verify-worker";
         let ca = if !verify
             && matches!(
                 model.source,
                 strix_manager::domain::Source::HuggingFace { .. }
             ) {
-            let mut ca = Vec::new();
-            tokio::fs::File::open("/run/strix-import/hub-ca.pem")
-                .await?
-                .take(4 * 1024 * 1024 + 1)
-                .read_to_end(&mut ca)
-                .await?;
-            Some(ca)
+            match tokio::fs::File::open("/run/strix-import/hub-ca.pem").await {
+                Ok(file) => {
+                    let mut ca = Vec::new();
+                    file.take(4 * 1024 * 1024 + 1).read_to_end(&mut ca).await?;
+                    Some(ca)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
         } else {
             None
         };

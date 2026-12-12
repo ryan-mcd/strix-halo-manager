@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Strix Manager runtime option controls v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "options"],
+  "properties": {
+    "schema": {"const": 1},
+    "options": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "adapters", "control", "label", "help", "group", "apply"],
+        "properties": {
+          "key": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"},
+          "adapters": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"}
+          },
+          "control": {"enum": ["range", "switch", "select"]},
+          "label": {"type": "string", "minLength": 1, "maxLength": 128},
+          "group": {"type": "string", "minLength": 1, "maxLength": 128},
+          "unit": {"type": "string", "minLength": 1, "maxLength": 32},
+          "help": {"type": "string", "minLength": 1, "maxLength": 512},
+          "apply": {"const": "restart"},
+          "requires": {"const": "draft"},
+          "capability": {"const": "runtime_tuning_v1"},
+          "parameter": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["min", "max", "default"],
+            "properties": {
+              "min": {"type": "integer", "minimum": 0, "maximum": 1000000},
+              "max": {"type": "integer", "minimum": 0, "maximum": 1000000},
+              "default": {"type": "integer", "minimum": 0, "maximum": 1000000}
+            }
+          },
+          "wire": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "flag": {"type": "string", "pattern": "^--[a-z][a-z0-9-]*$"},
+              "encoding": {"enum": ["auto_zero", "ngram"]},
+              "omit_zero": {"type": "boolean"}
+            }
+          },
+          "choices": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "label"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                "label": {"type": "string", "minLength": 1, "maxLength": 128},
+                "argument": {"type": ["string", "null"], "maxLength": 128}
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {"properties": {"control": {"const": "range"}}},
+            "then": {"not": {"required": ["choices"]}},
+            "else": {"required": ["choices"]}
+          },
+          {
+            "if": {"properties": {"control": {"const": "switch"}}},
+            "then": {
+              "properties": {
+                "choices": {
+                  "prefixItems": [
+                    {"properties": {"value": {"const": 0}}},
+                    {"properties": {"value": {"const": 1}}}
+                  ],
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

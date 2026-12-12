@@ -1,0 +1,45 @@
+[
+  {
+    "adapters": ["ai_box_gguf_v1", "llama_cpp_local_v1"],
+    "settings": {
+      "parallel": 1,
+      "batch_size": 512,
+      "micro_batch_size": 512,
+      "flash_attention": 2,
+      "cache_type_k": 0,
+      "cache_type_v": 0
+    }
+  },
+  {
+    "adapters": ["vllm_rocm_v1"],
+    "model": "smollm2-135m-instruct",
+    "settings": {
+      "batched_tokens": 2048,
+      "chunked_prefill": 1,
+      "prefix_caching": 1
+    }
+  },
+  {
+    "adapters": ["strata_qwen4_hip_v1"],
+    "model": "qwen4-35b-a3b-ud-q8-k-xl",
+    "settings": {
+      "prefill_chunk": 256,
+      "expert_cache_slots": 1024,
+      "vram_reserve_mib": 12288,
+      "strata_kv": 2,
+      "ple_io": 0,
+      "ram_keep_gib": 16,
+      "mtp": 1,
+      "mtp_draft_tokens": 3
+    }
+  },
+  {
+    "adapters": ["strata_inkling_hip_v1"],
+    "model": "inkling-2-mini-ud-q8_k_xl",
+    "settings": {
+      "parallel": 1,
+      "inkling_kv": 1,
+      "kv_offload": 0
+    }
+  }
+]

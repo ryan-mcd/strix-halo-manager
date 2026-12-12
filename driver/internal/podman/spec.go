@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ryan-mcd/strix-halo-manager/driver/internal/runtimeoptions"
 	"golang.org/x/sys/unix"
 )
 
@@ -38,6 +39,11 @@ func (p *plan) command() (string, []string, error) {
 		return "", nil, errors.New("unsupported approved runtime settings")
 	}
 	ctx, alias := strconv.FormatInt(context, 10), p.Profile.Alias
+	if _, hasMTP := p.Profile.Settings["mtp"]; hasMTP &&
+		p.Runtime.Adapter != "strata_hip_v1" && p.Runtime.Adapter != "strata_qwen4_hip_v1" &&
+		p.Runtime.Adapter != "strata_flash_next_hip_v1" {
+		return "", nil, errors.New("MTP setting is unsupported by the runtime")
+	}
 	switch p.Runtime.Adapter {
 	case "ai_box_gguf_v1", "llama_cpp_local_v1":
 		return p.ggufCommand(ctx, alias)
@@ -49,18 +55,37 @@ func (p *plan) command() (string, []string, error) {
 		if parallel < 1 || parallel > 16 || gpu < 5 || gpu > 95 {
 			return "", nil, errors.New("unsupported vLLM settings")
 		}
-		return "/opt/venv/bin/python", []string{"-c", vllmLauncher, "vllm_rocm_v1",
+		args, err := p.tune([]string{"-c", vllmLauncher, "vllm_rocm_v1",
 			"--model", "/models", "--tokenizer", "/models", "--served-model-name", alias,
 			"--host", "0.0.0.0", "--port", "8080", "--max-model-len", ctx,
 			"--max-num-seqs", strconv.FormatInt(parallel, 10), "--tensor-parallel-size", "1",
-			"--gpu-memory-utilization", fmt.Sprintf("0.%02d", gpu), "--load-format", "safetensors"}, nil
+			"--gpu-memory-utilization", fmt.Sprintf("0.%02d", gpu), "--load-format", "safetensors"}, false)
+		return "/opt/venv/bin/python", args, err
 	case "strata_hip_v1":
 		return p.strataCommand(ctx, alias)
+	case "strata_flash_next_hip_v1":
+		return p.strataFlashNextCommand(ctx, alias)
 	case "strata_qwen4_hip_v1":
 		return p.strataQwen4Command(ctx, alias)
+	case "strata_inkling_hip_v1":
+		const weights = "Inkling-2-Mini-UD-Q8_K_XL.gguf"
+		if context > 32_768 || p.Runtime.Target != "gfx1151" || p.Model.Format != "gguf" || p.Model.Source.Kind != "hugging_face" ||
+			p.Model.Source.Repo != "unsloth/Inkling-2-Mini-GGUF" || p.Model.Source.First != weights ||
+			len(p.Model.Files) != 1 || p.Model.Files[0].Path != weights || p.Model.Files[0].Role != "weights" ||
+			p.Profile.Settings["memory_gib"] < 36 || p.Profile.Settings["memory_gib"] > 124 {
+			return "", nil, errors.New("unsupported Inkling Strata settings")
+		}
+		args, err := p.tune([]string{
+			"/opt/strata/launch-inkling.py", "--credential-file", qwen4ProviderKey, alias, ctx,
+		}, false)
+		return "/opt/strata/control/python/bin/python3.12", args, err
 	default:
 		return "", nil, errors.New("unsupported Podman runtime adapter")
 	}
+}
+
+func (p *plan) tune(args []string, draft bool) ([]string, error) {
+	return runtimeoptions.Apply(p.Runtime.Adapter, p.Runtime.Capabilities, p.Profile.Settings, draft, args)
 }
 
 func (p *plan) ggufCommand(ctx, alias string) (string, []string, error) {
@@ -105,13 +130,21 @@ func (p *plan) ggufCommand(ctx, alias string) (string, []string, error) {
 		"--host", "0.0.0.0", "--port", "8080", "--ctx-size", ctx, "--parallel", "1",
 		"--n-gpu-layers", "999", "--flash-attn", "on", "--load-mode", "none",
 		"--api-key-file", providerKey, "--no-webui", "--no-slots"}
-	if draft := sidecars["draft"]; draft != "" {
-		args = append(args, "--spec-type", "draft-simple", "--model-draft", draft)
+	switch p.Profile.Settings["speculation"] {
+	case 1:
+		args = append(args, "--spec-type", "none")
+	case 2:
+		args = append(args, "--spec-type", "ngram-simple")
+	default:
+		if draft := sidecars["draft"]; draft != "" {
+			args = append(args, "--spec-type", "draft-simple", "--model-draft", draft)
+		}
 	}
 	if vision := sidecars["vision"]; vision != "" {
 		args = append(args, "--mmproj", vision)
 	}
-	return entry, args, nil
+	args, err := p.tune(args, false)
+	return entry, args, err
 }
 
 func (p *plan) snapshotLayout() bool {
@@ -174,13 +207,19 @@ func (p *plan) strataCommand(ctx, alias string) (string, []string, error) {
 	if names["embd.gguf"] {
 		args = append(args, "--embd-gguf", "/models/embd.gguf")
 	}
-	drafting := "off"
-	if draft {
-		if !names["draft/index.txt"] || !names["draft/experts.bin"] {
-			return "", nil, errors.New("incomplete Strata draft layout")
-		}
-		drafting = "mtp"
+	if draft && (!names["draft/index.txt"] || !names["draft/experts.bin"]) {
+		return "", nil, errors.New("incomplete Strata draft layout")
+	}
+	drafting, err := p.strataDrafting(draft)
+	if err != nil {
+		return "", nil, err
+	}
+	if drafting == "mtp" {
 		args = append(args, "--mtp", "/models/draft", "--spec", "4")
+	}
+	args, err = p.tune(args, drafting == "mtp")
+	if err != nil {
+		return "", nil, err
 	}
 	binDir := "/opt/strata/components/engine/0.1.72-linux-x86_64-hip-halo"
 	value, err := json.Marshal(map[string]any{"exe": binDir + "/strata", "args": args,
@@ -188,6 +227,54 @@ func (p *plan) strataCommand(ctx, alias string) (string, []string, error) {
 		"lib_dirs": []string{binDir}, "family": "qwen", "backend": "hip", "drafting": drafting,
 		"api_monitor": false, "parallel": parallel, "max_queue": 16, "queue_timeout": 30})
 	return "/opt/strata/terminal/python/bin/python3", []string{"-c", strataLauncher, string(value)}, err
+}
+
+func (p *plan) strataFlashNextCommand(ctx, alias string) (string, []string, error) {
+	parallel, memory, context := p.Profile.Settings["parallel"], p.Profile.Settings["memory_gib"], p.Profile.Settings["context"]
+	if p.Model.Format != "strata_flash_next_pack_v1" || p.Model.Source.Kind != "offline" ||
+		p.Runtime.Target != "gfx1151" || parallel < 1 || parallel > 8 ||
+		memory < 36 || memory > 124 || context < 512 || context > 131072 {
+		return "", nil, errors.New("unsupported Flash Next Strata settings")
+	}
+	required := map[string]string{
+		"Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf": "weights",
+		"Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf": "weights",
+		"Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf": "weights",
+		"pack/dense.bin": "weights", "pack/index.txt": "config", "pack/native_experts.txt": "config",
+		"pack/tokenizer/vocab.json": "tokenizer", "pack/tokenizer/merges.txt": "tokenizer",
+		"pack/tokenizer/token_type.json": "tokenizer", "pack/tokenizer/tokenizer.json": "tokenizer",
+		"pack/tokenizer/chat_template.jinja": "tokenizer",
+	}
+	draft := map[string]struct{}{"draft/dense.bin": {}, "draft/dense.txt": {}, "draft/experts.bin": {}}
+	hasDraft := false
+	for _, file := range p.Model.Files {
+		if role, expected := required[file.Path]; expected && role == file.Role {
+			delete(required, file.Path)
+			continue
+		}
+		if _, expected := draft[file.Path]; expected && file.Role == "draft" {
+			delete(draft, file.Path)
+			hasDraft = true
+			continue
+		}
+		switch {
+		case file.Path == "pack/hadamard.txt" && file.Role == "config":
+		case (file.Path == "draft/draft_vocab.bin" || file.Path == "draft/experts.txt") && file.Role == "draft":
+			hasDraft = true
+		default:
+			return "", nil, errors.New("unsupported Flash Next Strata layout")
+		}
+	}
+	if len(required) != 0 || hasDraft && len(draft) != 0 {
+		return "", nil, errors.New("incomplete Flash Next Strata layout")
+	}
+	drafting, err := p.strataDrafting(hasDraft)
+	if err != nil {
+		return "", nil, err
+	}
+	args, err := p.tune([]string{"/opt/strata/launch-flash-next.py", "--credential-file", qwen4ProviderKey,
+		alias, ctx, strconv.FormatInt(parallel, 10), drafting}, drafting == "mtp")
+	return "/opt/strata/control/python/bin/python3.12", args, err
 }
 
 func (p *plan) strataQwen4Command(ctx, alias string) (string, []string, error) {
@@ -204,10 +291,10 @@ func (p *plan) strataQwen4Command(ctx, alias string) (string, []string, error) {
 		"pack/tokenizer/token_type.json": "tokenizer", "pack/tokenizer/tokenizer.json": "tokenizer",
 		"pack/tokenizer/chat_template.jinja": "tokenizer",
 	}
-	drafting := "off"
+	hasDraft := false
 	for _, file := range p.Model.Files {
 		if file.Role == "draft" {
-			drafting = "mtp"
+			hasDraft = true
 			for _, name := range []string{"dense.bin", "dense.txt", "experts.bin", "experts.txt"} {
 				expected["draft/"+name] = "draft"
 			}
@@ -223,10 +310,34 @@ func (p *plan) strataQwen4Command(ctx, alias string) (string, []string, error) {
 	if len(expected) != 0 {
 		return "", nil, errors.New("incomplete Qwen4 Strata layout")
 	}
-	return "/opt/strata/control/python/bin/python3.12", []string{
+	drafting, err := p.strataDrafting(hasDraft)
+	if err != nil {
+		return "", nil, err
+	}
+	args, err := p.tune([]string{
 		"/opt/strata/launch-qwen4.py", "--credential-file", qwen4ProviderKey,
 		alias, ctx, strconv.FormatInt(parallel, 10), drafting,
-	}, nil
+	}, drafting == "mtp")
+	return "/opt/strata/control/python/bin/python3.12", args, err
+}
+
+func (p *plan) strataDrafting(hasDraft bool) (string, error) {
+	if value, declared := p.Profile.Settings["mtp"]; declared {
+		switch value {
+		case 0:
+			return "off", nil
+		case 1:
+			if !hasDraft {
+				return "", errors.New("MTP requires a Strata draft pack")
+			}
+		default:
+			return "", errors.New("invalid MTP value")
+		}
+	}
+	if hasDraft {
+		return "mtp", nil
+	}
+	return "off", nil
 }
 
 type mount struct {
@@ -296,9 +407,10 @@ func (c config) launchSpec(p *plan, nonce string) (spec, error) {
 	if err != nil {
 		return spec{}, err
 	}
-	qwen4 := p.Runtime.Adapter == "strata_qwen4_hip_v1"
+	packagedStrata := p.Runtime.Adapter == "strata_qwen4_hip_v1" || p.Runtime.Adapter == "strata_inkling_hip_v1" ||
+		p.Runtime.Adapter == "strata_flash_next_hip_v1"
 	credentialPath := providerKey
-	if qwen4 {
+	if packagedStrata {
 		// Distro-managed mounts can make /run/secrets read-only before crun binds a file there.
 		credentialPath = qwen4ProviderKey
 	}
@@ -319,14 +431,14 @@ func (c config) launchSpec(p *plan, nonce string) (spec, error) {
 			s.Mounts[i].Options = append(s.Mounts[i].Options, "z")
 		}
 	}
-	if qwen4 {
+	if packagedStrata {
 		// Container root maps to the unprivileged service account that owns the private store.
 		s.User = "0:0"
 		s.ResourceLimits = &resourceLimits{}
 		s.ResourceLimits.Memory.Limit = p.Profile.Settings["memory_gib"] * gib
-		if c.GPU.SELinuxType != "" {
-			s.SELinuxOptions = []string{"type:" + c.GPU.SELinuxType}
-		}
+	}
+	if c.GPU.SELinuxType != "" && (packagedStrata || p.Runtime.Adapter == "vllm_rocm_v1") {
+		s.SELinuxOptions = []string{"type:" + c.GPU.SELinuxType}
 	}
 	if n := c.PrivateNetwork; n != nil {
 		s.Labels[networkLabel] = n.ID

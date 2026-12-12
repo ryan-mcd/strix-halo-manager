@@ -3323,7 +3323,12 @@ pub fn workload(
         requests.insert(config.gpu_resource.clone(), json!(1));
         requests.insert("memory".into(), json!(format!("{memory_gib}Gi")));
         resources["requests"] = Value::Object(requests);
-        if plan.runtime.adapter == crate::domain::Adapter::StrataQwen4HipV1 {
+        if matches!(
+            plan.runtime.adapter,
+            crate::domain::Adapter::StrataQwen4HipV1
+                | crate::domain::Adapter::StrataInklingHipV1
+                | crate::domain::Adapter::StrataFlashNextHipV1
+        ) {
             resources["limits"]["memory"] = json!(format!("{memory_gib}Gi"));
         }
     }

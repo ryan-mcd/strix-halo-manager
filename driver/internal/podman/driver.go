@@ -44,6 +44,7 @@ type Driver struct {
 	driverToken   string
 	workerPath    string
 	activeImport  *runningImport
+	verifications int
 	operatorPlans []json.RawMessage
 	hubRuntime    *plan
 	hubRuntimes   map[string]bool
@@ -103,7 +104,9 @@ func (d *Driver) acquire(ctx context.Context) error {
 
 func (d *Driver) release() { <-d.lock }
 
-func (d *Driver) operationContext(ctx context.Context, op *pb.Operation) (context.Context, context.CancelFunc, error) {
+const operationTimeout = 30 * time.Minute
+
+func (d *Driver) operationContext(ctx context.Context, op *pb.Operation, timeout time.Duration) (context.Context, context.CancelFunc, error) {
 	if op == nil || !operationPattern.MatchString(op.GetId()) || op.GetDeadlineUnixMillis() <= 0 {
 		return nil, nil, status.Error(codes.InvalidArgument, "operation ID and deadline required")
 	}
@@ -113,7 +116,7 @@ func (d *Driver) operationContext(ctx context.Context, op *pb.Operation) (contex
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, nil, status.Error(codes.InvalidArgument, "gRPC deadline required")
 	}
-	deadline := minTime(time.UnixMilli(op.GetDeadlineUnixMillis()), time.Now().Add(1800*time.Second))
+	deadline := minTime(time.UnixMilli(op.GetDeadlineUnixMillis()), time.Now().Add(timeout))
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	return ctx, cancel, nil
 }
@@ -339,7 +342,7 @@ func result(id string, outcome pb.OperationOutcome, reason string, observed *pb.
 }
 
 func (d *Driver) CheckProfile(ctx context.Context, req *pb.ProfileRequest) (*pb.OperationResult, error) {
-	ctx, cancel, err := d.operationContext(ctx, req.GetOperation())
+	ctx, cancel, err := d.operationContext(ctx, req.GetOperation(), operationTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -429,7 +432,7 @@ func (d *Driver) preflight(ctx context.Context, p *plan) string {
 }
 
 func (d *Driver) Activate(ctx context.Context, req *pb.ProfileRequest) (*pb.OperationResult, error) {
-	ctx, cancel, err := d.operationContext(ctx, req.GetOperation())
+	ctx, cancel, err := d.operationContext(ctx, req.GetOperation(), operationTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -601,7 +604,7 @@ func (d *Driver) finishStop(c *current) error {
 }
 
 func (d *Driver) Stop(ctx context.Context, req *pb.StopRequest) (*pb.OperationResult, error) {
-	ctx, cancel, err := d.operationContext(ctx, req.GetOperation())
+	ctx, cancel, err := d.operationContext(ctx, req.GetOperation(), operationTimeout)
 	if err != nil {
 		return nil, err
 	}

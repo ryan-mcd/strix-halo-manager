@@ -23,6 +23,7 @@ pub enum DriverStep {
     Stop(v1::WorkloadIdentity),
     Import(v1::RevisionRef, String),
     Verify(v1::RevisionRef, String),
+    DeleteModel(v1::RevisionRef, String),
     Cancel(String, v1::RevisionRef, String),
 }
 
@@ -237,6 +238,18 @@ impl DriverClient {
             DriverStep::Verify(model, model_sha256) => {
                 client
                     .verify(self.request(
+                        v1::ArtifactRequest {
+                            operation,
+                            model: Some(model),
+                            model_sha256,
+                        },
+                        timeout,
+                    ))
+                    .await
+            }
+            DriverStep::DeleteModel(model, model_sha256) => {
+                client
+                    .delete_model(self.request(
                         v1::ArtifactRequest {
                             operation,
                             model: Some(model),

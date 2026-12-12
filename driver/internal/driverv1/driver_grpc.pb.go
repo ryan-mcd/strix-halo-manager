@@ -27,6 +27,7 @@ const (
 	PlatformDriver_Stop_FullMethodName              = "/strix.driver.v1.PlatformDriver/Stop"
 	PlatformDriver_Import_FullMethodName            = "/strix.driver.v1.PlatformDriver/Import"
 	PlatformDriver_Verify_FullMethodName            = "/strix.driver.v1.PlatformDriver/Verify"
+	PlatformDriver_DeleteModel_FullMethodName       = "/strix.driver.v1.PlatformDriver/DeleteModel"
 	PlatformDriver_CancelImport_FullMethodName      = "/strix.driver.v1.PlatformDriver/CancelImport"
 	PlatformDriver_SearchHub_FullMethodName         = "/strix.driver.v1.PlatformDriver/SearchHub"
 	PlatformDriver_ApproveHub_FullMethodName        = "/strix.driver.v1.PlatformDriver/ApproveHub"
@@ -49,6 +50,7 @@ type PlatformDriverClient interface {
 	Stop(ctx context.Context, in *StopRequest, opts ...grpc.CallOption) (*OperationResult, error)
 	Import(ctx context.Context, in *ArtifactRequest, opts ...grpc.CallOption) (*OperationResult, error)
 	Verify(ctx context.Context, in *ArtifactRequest, opts ...grpc.CallOption) (*OperationResult, error)
+	DeleteModel(ctx context.Context, in *ArtifactRequest, opts ...grpc.CallOption) (*OperationResult, error)
 	CancelImport(ctx context.Context, in *CancelImportRequest, opts ...grpc.CallOption) (*OperationResult, error)
 	SearchHub(ctx context.Context, in *HubSearchRequest, opts ...grpc.CallOption) (*HubRepository, error)
 	ApproveHub(ctx context.Context, in *HubApprovalRequest, opts ...grpc.CallOption) (*HubApproval, error)
@@ -142,6 +144,16 @@ func (c *platformDriverClient) Verify(ctx context.Context, in *ArtifactRequest, 
 	return out, nil
 }
 
+func (c *platformDriverClient) DeleteModel(ctx context.Context, in *ArtifactRequest, opts ...grpc.CallOption) (*OperationResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OperationResult)
+	err := c.cc.Invoke(ctx, PlatformDriver_DeleteModel_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *platformDriverClient) CancelImport(ctx context.Context, in *CancelImportRequest, opts ...grpc.CallOption) (*OperationResult, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(OperationResult)
@@ -189,6 +201,7 @@ type PlatformDriverServer interface {
 	Stop(context.Context, *StopRequest) (*OperationResult, error)
 	Import(context.Context, *ArtifactRequest) (*OperationResult, error)
 	Verify(context.Context, *ArtifactRequest) (*OperationResult, error)
+	DeleteModel(context.Context, *ArtifactRequest) (*OperationResult, error)
 	CancelImport(context.Context, *CancelImportRequest) (*OperationResult, error)
 	SearchHub(context.Context, *HubSearchRequest) (*HubRepository, error)
 	ApproveHub(context.Context, *HubApprovalRequest) (*HubApproval, error)
@@ -225,6 +238,9 @@ func (UnimplementedPlatformDriverServer) Import(context.Context, *ArtifactReques
 }
 func (UnimplementedPlatformDriverServer) Verify(context.Context, *ArtifactRequest) (*OperationResult, error) {
 	return nil, status.Error(codes.Unimplemented, "method Verify not implemented")
+}
+func (UnimplementedPlatformDriverServer) DeleteModel(context.Context, *ArtifactRequest) (*OperationResult, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteModel not implemented")
 }
 func (UnimplementedPlatformDriverServer) CancelImport(context.Context, *CancelImportRequest) (*OperationResult, error) {
 	return nil, status.Error(codes.Unimplemented, "method CancelImport not implemented")
@@ -400,6 +416,24 @@ func _PlatformDriver_Verify_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PlatformDriver_DeleteModel_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ArtifactRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PlatformDriverServer).DeleteModel(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PlatformDriver_DeleteModel_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PlatformDriverServer).DeleteModel(ctx, req.(*ArtifactRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _PlatformDriver_CancelImport_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CancelImportRequest)
 	if err := dec(in); err != nil {
@@ -492,6 +526,10 @@ var PlatformDriver_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Verify",
 			Handler:    _PlatformDriver_Verify_Handler,
+		},
+		{
+			MethodName: "DeleteModel",
+			Handler:    _PlatformDriver_DeleteModel_Handler,
 		},
 		{
 			MethodName: "CancelImport",

@@ -66,14 +66,24 @@
         </details>
       </section>
       <section id="runtimes" class="screen" hidden>
-        <div class="heading"><div><h1>Runtimes</h1><p>Configure a runtime and check its deployment approval.</p></div></div>
+        <div class="heading"><div><h1>Runtimes</h1><p>Configure a runtime and check its deployment approval.</p></div><a class="page-action" href="#customize">Customize</a></div>
         <div id="runtime-list" class="card-grid"></div>
         <div class="panel operator">
           <h2>Configure Strata Qwen4</h2>
           <p>Use the provider image digest from your build. This preset uses the prepared Unsloth Qwen4 35B A3B pack with MTP.</p>
           <form id="strata-preset">
             <label>Provider image at digest<input name="image" placeholder="registry/repository@sha256:…" maxlength="340" required></label>
+            <label class="tuning-switch"><input type="checkbox" name="tuning">Provider includes advanced tuning</label>
             <div class="actions"><button type="submit">Configure Strata</button></div>
+          </form>
+        </div>
+        <div class="panel operator">
+          <h2>Configure Strata Inkling 2 Mini</h2>
+          <p>Import the pinned Unsloth UD-Q8_K_XL GGUF for Strata HIP.</p>
+          <form id="strata-inkling-preset">
+            <label>Inkling provider OCI digest<input name="image" placeholder="registry/repository@sha256:…" maxlength="340" required></label>
+            <label class="tuning-switch"><input type="checkbox" name="tuning">Provider includes advanced tuning</label>
+            <div class="actions"><button type="submit">Configure Inkling 2 Mini</button></div>
           </form>
         </div>
         <div class="panel operator">
@@ -109,6 +119,30 @@
         <details class="panel operator"><summary>Register a runtime manifest</summary>
           <form id="runtime-form" class="manifest-form"><label for="runtime-manifest">Runtime manifest (JSON)</label><textarea id="runtime-manifest" name="manifest" maxlength="55000" required></textarea><button class="primary" type="submit">Register runtime</button></form>
         </details>
+      </section>
+      <section id="customize" class="screen" hidden>
+        <div class="heading"><div><h1>Customize runtime</h1><p>Apply an approved configuration to the serving workload.</p></div></div>
+        <div class="panel">
+          <div class="section-heading"><h2>Active configuration</h2><button id="restart-runtime" type="button" class="operator" disabled>Restart runtime</button></div>
+          <p class="muted" id="tuning-active"></p>
+          <dl class="details" id="tuning-active-values" hidden></dl>
+        </div>
+        <form class="panel operator" id="tuning-form">
+          <div class="fields">
+            <label>Profile<select name="profile"></select></label>
+            <label id="tuning-variant-label" hidden>Approved configuration<select name="variant"></select></label>
+          </div>
+          <div id="tuning-controls"></div>
+          <label id="tuning-name-label" hidden>New profile name<input name="draft_name" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" disabled></label>
+          <output id="tuning-summary" class="muted" aria-live="polite"></output>
+          <div class="actions">
+            <button type="submit" id="tuning-apply" class="primary" disabled>Apply and restart</button>
+            <button type="button" id="tuning-defaults" disabled>Restore defaults</button>
+            <button type="button" id="tuning-edit" disabled>Set new tuning values</button>
+            <button type="submit" id="tuning-export" class="primary" hidden disabled>Export tuning approval</button>
+          </div>
+          <output id="tuning-feedback" class="feedback" aria-live="polite"></output>
+        </form>
       </section>
       <section id="run" class="screen" hidden>
         <div class="heading"><div><h1>Run a model</h1><p>Validate settings, stage a profile and activate it.</p></div></div>

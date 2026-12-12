@@ -67,6 +67,7 @@ impl AdmissionGuard {
                 for action in [
                     crate::kube_import::WorkerAction::Import,
                     crate::kube_import::WorkerAction::Verify,
+                    crate::kube_import::WorkerAction::Delete,
                 ] {
                     let mut selected = import.clone();
                     selected.action = action;
@@ -626,6 +627,9 @@ mod tests {
         let mut verification = import.clone();
         verification.action = crate::kube_import::WorkerAction::Verify;
         let mut verification_job = import_job(&policy, &plan, &workload, &verification).unwrap();
+        let mut deletion = import.clone();
+        deletion.action = crate::kube_import::WorkerAction::Delete;
+        let mut deletion_job = import_job(&policy, &plan, &workload, &deletion).unwrap();
         let guard = AdmissionGuard::new(GuardConfig {
             manager_service_account: "strix-manager".into(),
             workload,
@@ -636,6 +640,14 @@ mod tests {
         assert!(!allowed(&without_import, &review(job.clone(), "CREATE")));
         assert!(allowed(&guard, &review(job.clone(), "CREATE")));
         assert!(allowed(&guard, &review(verification_job.clone(), "CREATE")));
+        assert!(allowed(&guard, &review(deletion_job.clone(), "CREATE")));
+        assert!(!allowed(
+            &without_import,
+            &review(deletion_job.clone(), "CREATE")
+        ));
+        deletion_job["spec"]["template"]["spec"]["containers"][0]["args"][2] =
+            json!("f".repeat(64));
+        assert!(!allowed(&guard, &review(deletion_job, "CREATE")));
         verification_job["spec"]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"]["readOnly"] =
             json!(false);
         assert!(!allowed(&guard, &review(verification_job, "CREATE")));

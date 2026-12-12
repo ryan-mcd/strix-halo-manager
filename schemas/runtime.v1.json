@@ -46,9 +46,12 @@
       "enum": [
         "mock_v1",
         "ai_box_gguf_v1",
+        "llama_cpp_local_v1",
         "vllm_rocm_v1",
         "strata_hip_v1",
+        "strata_flash_next_hip_v1",
         "strata_qwen4_hip_v1",
+        "strata_inkling_hip_v1",
         "open_ai_v1"
       ]
     },
@@ -65,6 +68,7 @@
           "hf_snapshot",
           "strata_pack",
           "strata_qwen4_pack_v1",
+          "strata_flash_next_pack_v1",
           "fixture"
         ]
       },
@@ -87,7 +91,7 @@
         "context"
       ],
       "minProperties": 1,
-      "maxProperties": 12,
+      "maxProperties": 24,
       "propertyNames": {
         "type": "string",
         "minLength": 1,

@@ -70,7 +70,10 @@ jobs:
             --entrypoint python3 python@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 \
             /inputs/check.py /inputs/strix-manager
       - run: python3 scripts/check-offline-staging.py
+      - run: python3 scripts/test_configure_runtime.py
       - run: python3 scripts/test_prepare_podman_smollm.py
+      - name: Verify the shared Strata build context
+        run: python3 scripts/test_stage_strata_provider.py
       - run: python3 scripts/test_strata_qwen4.py
       - run: python3 scripts/test_podman_strata_launcher.py
       - name: Check portable integration fixture syntax

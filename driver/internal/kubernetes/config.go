@@ -67,6 +67,7 @@ type templates struct {
 	RuntimeConfig *unstructured.Unstructured `json:"runtime_config"`
 	Import        *unstructured.Unstructured `json:"import"`
 	Verify        *unstructured.Unstructured `json:"verify"`
+	Delete        *unstructured.Unstructured `json:"delete"`
 
 	profile     pb.ProfileRef
 	model       pb.RevisionRef

@@ -20,7 +20,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /
-      - /runtimes/strata-qwen4
+      - /runtimes/strata
       - /runtimes/vllm
     schedule:
       interval: weekly

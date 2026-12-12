@@ -26,6 +26,7 @@ use tonic::Code;
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(180);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(1800);
+const PODMAN_IMPORT_TIMEOUT: Duration = Duration::from_hours(12);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Platform {
@@ -375,6 +376,13 @@ fn operation_error(response: &OperationResult) -> &'static str {
         "podman_workload_exists" => "podman_workload_exists",
         "artifact_verification_failed" => "artifact_verification_failed",
         "artifact_import_failed" => "artifact_import_failed",
+        "artifact_delete_failed" => "artifact_delete_failed",
+        "artifact_delete_cleanup_failed" => "artifact_delete_cleanup_failed",
+        "model_in_use" => "model_in_use",
+        "model_busy" => "model_busy",
+        "model_delete_unapproved" => "model_delete_unapproved",
+        "model_deletion_unavailable" => "model_deletion_unavailable",
+        "kubernetes_model_delete_worker_failed" => "kubernetes_model_delete_worker_failed",
         "kubernetes_worker_failed" => "kubernetes_worker_failed",
         "kubernetes_workload_exists" => "kubernetes_workload_exists",
         "kubernetes_write_rejected" => "kubernetes_write_rejected",
@@ -460,6 +468,35 @@ impl SwitchRecovery for PlatformDriver {
 }
 
 impl Orchestrator for PlatformDriver {
+    fn model_deletion_enabled(&self) -> bool {
+        true
+    }
+
+    fn delete_model_for_job(
+        &self,
+        job: i64,
+        model: Model,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            let revision = RevisionRef {
+                id: model.reference.id.clone(),
+                revision: model.reference.revision.clone(),
+            };
+            let digest = fingerprint(&model)?;
+            let response = self
+                .poll_artifact(
+                    &self.step_id(job, "delete-model"),
+                    DriverStep::DeleteModel(revision, digest),
+                    match self.platform {
+                        Platform::Podman => Duration::from_secs(120),
+                        Platform::Kubernetes => ARTIFACT_TIMEOUT,
+                    },
+                )
+                .await?;
+            ensure_success(response)
+        })
+    }
+
     fn simulated(&self) -> bool {
         false
     }
@@ -574,11 +611,15 @@ impl Orchestrator for PlatformDriver {
             };
             let digest = fingerprint(&model)?;
             let op = self.step_id(job, "import");
+            let timeout = match self.platform {
+                Platform::Podman => PODMAN_IMPORT_TIMEOUT,
+                Platform::Kubernetes => ARTIFACT_TIMEOUT,
+            };
             let attempt = || {
                 self.poll_artifact(
                     &op,
                     DriverStep::Import(revision.clone(), digest.clone()),
-                    ARTIFACT_TIMEOUT,
+                    timeout,
                 )
             };
             let import = attempt();

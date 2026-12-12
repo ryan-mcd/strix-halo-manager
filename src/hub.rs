@@ -337,6 +337,82 @@ impl HubClient {
         Ok(uri)
     }
 
+    async fn download_response(
+        &self,
+        mut uri: Uri,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<Body, &'static str> {
+        for redirects in 0..=5 {
+            if !self.allowed(&uri) {
+                return Err("invalid_hub_url");
+            }
+            let mut request = Request::get(uri.clone()).header("accept-encoding", "identity");
+            if offset > 0 {
+                request = request.header("range", format!("bytes={offset}-"));
+            }
+            let request = request.body(Body::empty()).map_err(|_| "invalid_hub_url")?;
+            let response =
+                tokio::time::timeout(Duration::from_secs(60), self.client.request(request))
+                    .await
+                    .map_err(|_| "hub_download_deadline")?
+                    .map_err(|_| "hub_download_failed")?;
+            let status = response.status();
+            if matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) && redirects < 5
+            {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or("invalid_hub_redirect")?;
+                uri = self.redirect(&uri, location)?;
+                continue;
+            }
+            if status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                )
+            {
+                return Err("hub_download_failed");
+            }
+            let headers = response.headers();
+            if offset == 0 {
+                if status != StatusCode::OK {
+                    return Err("hub_download_rejected");
+                }
+            } else {
+                let expected = format!("bytes {offset}-{}/{bytes}", bytes - 1);
+                if status != StatusCode::PARTIAL_CONTENT
+                    || headers
+                        .get("content-range")
+                        .and_then(|value| value.to_str().ok())
+                        != Some(expected.as_str())
+                {
+                    return Err("invalid_hub_download_range");
+                }
+            }
+            if headers
+                .get("content-encoding")
+                .is_some_and(|value| value.as_bytes() != b"identity")
+                || headers.get("content-length").is_some_and(|length| {
+                    length.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(bytes - offset)
+                })
+            {
+                return Err("artifact_size_or_type_mismatch");
+            }
+            return Ok(Body::new(response.into_body()));
+        }
+        Err("invalid_hub_redirect")
+    }
+
     /// Download exactly the approved files at the approved immutable commit.
     /// Files are streamed, verified and published without overwriting a revision.
     pub async fn import<'a>(
@@ -381,79 +457,71 @@ impl HubClient {
             };
         }
         for expected in &model.files {
-            let mut uri = self.initial(repo, commit, &expected.path)?;
-            let mut redirects = 0;
-            let response = loop {
-                if !self.allowed(&uri) {
-                    return Err("invalid_hub_url");
-                }
-                let request = Request::get(uri.clone())
-                    .header("accept-encoding", "identity")
-                    .body(Body::empty())
-                    .map_err(|_| "hub_download_failed")?;
-                let result = until_cancelled!(tokio::time::timeout(
-                    Duration::from_secs(60),
-                    self.client.request(request)
-                ));
-                let response = result
-                    .map_err(|_| "hub_download_deadline")?
-                    .map_err(|_| "hub_download_failed")?;
-                if response.status() == StatusCode::OK {
-                    break response;
-                }
-                if !matches!(
-                    response.status(),
-                    StatusCode::MOVED_PERMANENTLY
-                        | StatusCode::FOUND
-                        | StatusCode::SEE_OTHER
-                        | StatusCode::TEMPORARY_REDIRECT
-                        | StatusCode::PERMANENT_REDIRECT
-                ) || redirects >= 5
-                {
-                    return Err("hub_download_failed");
-                }
-                let location = response
-                    .headers()
-                    .get("location")
-                    .and_then(|value| value.to_str().ok())
-                    .ok_or("invalid_hub_redirect")?;
-                uri = self.redirect(&uri, location)?;
-                redirects += 1;
-            };
-            if response
-                .headers()
-                .get("content-encoding")
-                .is_some_and(|value| value.as_bytes() != b"identity")
-            {
-                return Err("hub_download_failed");
-            }
-            if let Some(length) = response.headers().get("content-length")
-                && length.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(expected.bytes)
-            {
-                return Err("artifact_size_or_type_mismatch");
-            }
+            let uri = self.initial(repo, commit, &expected.path)?;
             let mut output = tokio::fs::File::from_std(stage.file(&expected.path)?);
-            let mut stream = Body::new(response.into_body()).into_data_stream();
             let mut digest = Sha256::new();
             let mut total = 0u64;
-            while let Some(chunk) =
-                until_cancelled!(tokio::time::timeout(Duration::from_secs(60), stream.next()))
-                    .map_err(|_| "hub_download_deadline")?
-            {
-                let chunk = chunk.map_err(|_| "hub_download_failed")?;
-                if chunk.len() > 4 * 1024 * 1024 {
-                    return Err("hub_download_failed");
+            let mut progress = 0;
+            let mut retries = 0;
+            loop {
+                let transfer = async {
+                    let mut stream = self
+                        .download_response(uri.clone(), total, expected.bytes)
+                        .await?
+                        .into_data_stream();
+                    while let Some(chunk) =
+                        tokio::time::timeout(Duration::from_secs(60), stream.next())
+                            .await
+                            .map_err(|_| "hub_download_deadline")?
+                    {
+                        let chunk = chunk.map_err(|error| {
+                            eprintln!("Hugging Face response body interrupted: {error}");
+                            "hub_download_failed"
+                        })?;
+                        let end = total
+                            .checked_add(chunk.len() as u64)
+                            .ok_or("artifact_size_or_type_mismatch")?;
+                        if chunk.len() > 4 * 1024 * 1024 || end > expected.bytes {
+                            return Err("artifact_size_or_type_mismatch");
+                        }
+                        output
+                            .write_all(&chunk)
+                            .await
+                            .map_err(|_| "artifact_import_failed")?;
+                        digest.update(&chunk);
+                        total = end;
+                    }
+                    if total != expected.bytes {
+                        return Err("hub_download_failed");
+                    }
+                    Ok(())
+                };
+                let error = match until_cancelled!(transfer) {
+                    Ok(()) => break,
+                    Err(error @ ("hub_download_failed" | "hub_download_deadline"))
+                        if total < expected.bytes =>
+                    {
+                        error
+                    }
+                    Err(error) => return Err(error),
+                };
+                // Allow repeated recoveries on long transfers while bounding retries
+                // on an endpoint that stalls or returns only a few bytes at a time.
+                if total - progress >= 1024 * 1024 {
+                    retries = 0;
+                    progress = total;
                 }
-                total = total
-                    .checked_add(chunk.len() as u64)
-                    .ok_or("artifact_size_or_type_mismatch")?;
-                if total > expected.bytes {
-                    return Err("artifact_size_or_type_mismatch");
+                if retries == 4 {
+                    return Err(error);
                 }
-                digest.update(&chunk);
-                until_cancelled!(output.write_all(&chunk)).map_err(|_| "artifact_import_failed")?;
+                eprintln!(
+                    "Retrying Hugging Face download for {} at byte {total}: {error}",
+                    expected.path
+                );
+                until_cancelled!(tokio::time::sleep(Duration::from_secs(1 << retries)));
+                retries += 1;
             }
-            if total != expected.bytes || hex::encode(digest.finalize()) != expected.digest {
+            if hex::encode(digest.finalize()) != expected.digest {
                 return Err("artifact_digest_or_metadata_mismatch");
             }
             until_cancelled!(output.sync_all()).map_err(|_| "artifact_import_failed")?;
@@ -782,47 +850,55 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let acceptor = acceptor();
         let server = tokio::spawn(async move {
-            for (expected, status, extra, body) in [
+            let first = format!(
+                "/org/repo/resolve/{}/model-00001-of-00002.gguf",
+                "a".repeat(40)
+            );
+            let second = format!(
+                "/org/repo/resolve/{}/model-00002-of-00002.gguf",
+                "a".repeat(40)
+            );
+            let weights = &include_bytes!("../fixtures/model.bin")[..];
+            let (prefix, suffix) = weights.split_at(19);
+            let range = format!(
+                "Content-Range: bytes 19-{}/{}\r\n",
+                weights.len() - 1,
+                weights.len()
+            );
+            for (expected, request_range, status, extra, length, body) in [
                 (
-                    format!(
-                        "/org/repo/resolve/{}/model-00001-of-00002.gguf",
-                        "a".repeat(40)
-                    ),
+                    first.as_str(),
+                    None,
                     "302 Found",
                     "Location: /blob\r\n",
+                    0,
+                    &b""[..],
+                ),
+                ("/blob", None, "200 OK", "", weights.len(), prefix),
+                (
+                    first.as_str(),
+                    Some("range: bytes=19-"),
+                    "302 Found",
+                    "Location: /resumed\r\n",
+                    0,
                     &b""[..],
                 ),
                 (
-                    "/blob".into(),
-                    "200 OK",
-                    "",
-                    &include_bytes!("../fixtures/model.bin")[..],
+                    "/resumed",
+                    Some("range: bytes=19-"),
+                    "206 Partial Content",
+                    &range,
+                    suffix.len(),
+                    suffix,
                 ),
+                (second.as_str(), None, "200 OK", "", weights.len(), weights),
+                (first.as_str(), None, "200 OK", "", weights.len(), weights),
                 (
-                    format!(
-                        "/org/repo/resolve/{}/model-00002-of-00002.gguf",
-                        "a".repeat(40)
-                    ),
+                    second.as_str(),
+                    None,
                     "200 OK",
                     "",
-                    &include_bytes!("../fixtures/model.bin")[..],
-                ),
-                (
-                    format!(
-                        "/org/repo/resolve/{}/model-00001-of-00002.gguf",
-                        "a".repeat(40)
-                    ),
-                    "200 OK",
-                    "",
-                    &include_bytes!("../fixtures/model.bin")[..],
-                ),
-                (
-                    format!(
-                        "/org/repo/resolve/{}/model-00002-of-00002.gguf",
-                        "a".repeat(40)
-                    ),
-                    "200 OK",
-                    "",
+                    weights.len(),
                     &[b'x'; include_bytes!("../fixtures/model.bin").len()][..],
                 ),
             ] {
@@ -834,9 +910,15 @@ mod tests {
                 }
                 let header = String::from_utf8(header).unwrap();
                 assert!(header.starts_with(&format!("GET {expected} HTTP/1.1\r\n")));
-                assert!(!header.to_ascii_lowercase().contains("authorization:"));
-                stream.write_all(format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                let header = header.to_ascii_lowercase();
+                assert_eq!(
+                    header.lines().find(|line| line.starts_with("range:")),
+                    request_range
+                );
+                assert!(!header.contains("authorization:"));
+                stream.write_all(format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                 stream.write_all(body).await.unwrap();
+                stream.shutdown().await.unwrap();
             }
         });
         let mut plan = plan();

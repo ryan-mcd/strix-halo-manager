@@ -16,7 +16,7 @@ type Fetch func(context.Context, string, int64) ([]byte, error)
 // Probe verifies the adapter's health and its sole advertised model alias.
 func Probe(ctx context.Context, fetch Fetch, adapter, alias string) string {
 	switch adapter {
-	case "strata_hip_v1", "strata_qwen4_hip_v1":
+	case "strata_hip_v1", "strata_flash_next_hip_v1", "strata_qwen4_hip_v1", "strata_inkling_hip_v1":
 		body, err := fetch(ctx, "/metrics/prometheus", 1<<20)
 		if err != nil || !strataHealthy(body) {
 			return "provider_unhealthy"
@@ -70,7 +70,7 @@ func Metrics(ctx context.Context, fetch Fetch, adapter string) [4]*uint64 {
 	names := [4]string{"llamacpp:requests_processing", "llamacpp:requests_deferred",
 		"llamacpp:prompt_tokens_total", "llamacpp:tokens_predicted_total"}
 	switch adapter {
-	case "strata_hip_v1", "strata_qwen4_hip_v1":
+	case "strata_hip_v1", "strata_flash_next_hip_v1", "strata_qwen4_hip_v1", "strata_inkling_hip_v1":
 		path = "/metrics/prometheus"
 	case "vllm_rocm_v1":
 		names = [4]string{"vllm:num_requests_running", "vllm:num_requests_waiting",

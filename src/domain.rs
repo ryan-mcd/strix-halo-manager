@@ -63,6 +63,7 @@ pub enum Format {
     Gguf,
     HfSnapshot,
     StrataPack,
+    StrataFlashNextPackV1,
     StrataQwen4PackV1,
     Fixture,
 }
@@ -194,16 +195,21 @@ pub enum Adapter {
     LlamaCppLocalV1,
     VllmRocmV1,
     StrataHipV1,
+    StrataFlashNextHipV1,
     StrataQwen4HipV1,
+    StrataInklingHipV1,
     OpenAiV1,
 }
 
 impl Adapter {
     pub fn host_format(self) -> Option<Format> {
         match self {
-            Self::AiBoxGgufV1 | Self::LlamaCppLocalV1 => Some(Format::Gguf),
+            Self::AiBoxGgufV1 | Self::LlamaCppLocalV1 | Self::StrataInklingHipV1 => {
+                Some(Format::Gguf)
+            }
             Self::VllmRocmV1 => Some(Format::HfSnapshot),
             Self::StrataHipV1 => Some(Format::StrataPack),
+            Self::StrataFlashNextHipV1 => Some(Format::StrataFlashNextPackV1),
             Self::StrataQwen4HipV1 => Some(Format::StrataQwen4PackV1),
             _ => None,
         }
@@ -245,7 +251,7 @@ impl Runtime {
             && (1..=4).contains(&self.formats.len())
             && self.capabilities.len() <= 16
             && self.capabilities.iter().all(|value| id(value))
-            && (1..=12).contains(&self.parameters.len())
+            && (1..=24).contains(&self.parameters.len())
             && self
                 .parameters
                 .get("context")
@@ -269,6 +275,16 @@ pub struct Profile {
     pub runtime: Revision,
     pub alias: String,
     pub settings: Options,
+}
+
+pub(crate) fn strata_mtp(settings: &Options, has_draft: bool) -> Result<bool, &'static str> {
+    match settings.get("mtp") {
+        None => Ok(has_draft),
+        Some(0) => Ok(false),
+        Some(1) if has_draft => Ok(true),
+        Some(1) => Err("mtp_draft_required"),
+        _ => Err("invalid_settings"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -306,6 +322,19 @@ pub fn preview(
             return Err("invalid_settings");
         }
     }
+    if profile.settings.contains_key("mtp") {
+        if !matches!(
+            runtime.adapter,
+            Adapter::StrataHipV1 | Adapter::StrataQwen4HipV1 | Adapter::StrataFlashNextHipV1
+        ) {
+            return Err("invalid_settings");
+        }
+        strata_mtp(
+            &profile.settings,
+            model.files.iter().any(|file| file.role == FileRole::Draft),
+        )?;
+    }
+    crate::runtime_options::validate(runtime, &profile.settings)?;
     if !runtime.formats.contains(&model.format)
         || runtime
             .adapter
@@ -363,8 +392,10 @@ pub fn preview(
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Import { model: Revision },
+    DeleteModel { model: Revision },
     Stage { profile: String },
     Activate { profile: String },
+    Restart { profile: String },
     Stop,
     Rollback,
     Benchmark,

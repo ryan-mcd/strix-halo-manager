@@ -156,7 +156,7 @@ func (j journal) receiptFor(operation string) (*receipt, error) {
 		return nil, errors.New("invalid operation receipt")
 	}
 	switch value.Method {
-	case "import", "verify", "cancel-import":
+	case "import", "verify", "cancel-import", "delete-model":
 		validOutcome := value.Outcome == inProgress || value.Outcome == success || value.Outcome == rejected || value.Outcome == cancelled
 		if !digestPattern.MatchString(value.Revision) || value.Container != "" || value.Activation != "" || !validOutcome {
 			break

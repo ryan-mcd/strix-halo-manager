@@ -1833,6 +1833,7 @@ mod tests {
                 Catalog {
                     models: vec![model.clone()],
                     runtimes: vec![runtime.clone()],
+                    tuning_profiles: vec![],
                 },
             )
             .unwrap();
@@ -1985,6 +1986,7 @@ mod tests {
             Catalog {
                 models: vec![model.clone()],
                 runtimes: vec![runtime.clone()],
+                tuning_profiles: vec![],
             },
         )
         .unwrap();
@@ -2111,6 +2113,7 @@ mod tests {
                 Catalog {
                     models: vec![model.clone()],
                     runtimes: vec![runtime.clone()],
+                    tuning_profiles: vec![],
                 },
             )
             .unwrap();

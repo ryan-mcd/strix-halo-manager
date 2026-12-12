@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+const importTimeout = 12 * time.Hour
 
 type runningImport struct {
 	id   string
@@ -81,7 +85,7 @@ func (d *Driver) finishArtifact(r receipt, outcome pb.OperationOutcome, reason s
 }
 
 func (d *Driver) Import(ctx context.Context, req *pb.ArtifactRequest) (*pb.OperationResult, error) {
-	ctx, cancel, err := d.operationContext(ctx, req.GetOperation())
+	ctx, cancel, err := d.operationContext(ctx, req.GetOperation(), importTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -179,11 +183,12 @@ func (d *Driver) runImport(ctx context.Context, initial receipt, p *plan) (*pb.O
 		// Leave the bound receipt retryable after transport and process loss.
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
+	log.Printf("model import %s failed: %v", id, workerErr)
 	return d.finishArtifact(*r, rejected, "artifact_import_failed"), nil
 }
 
 func (d *Driver) Verify(ctx context.Context, req *pb.ArtifactRequest) (*pb.OperationResult, error) {
-	ctx, cancel, err := d.operationContext(ctx, req.GetOperation())
+	ctx, cancel, err := d.operationContext(ctx, req.GetOperation(), operationTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -198,25 +203,148 @@ func (d *Driver) Verify(ctx context.Context, req *pb.ArtifactRequest) (*pb.Opera
 		return artifactError(id, "unapproved_model"), nil
 	}
 	r, reason := d.artifactReceipt(id, "verify", "", p)
-	d.release()
 	if reason != "" {
+		d.release()
 		return artifactError(id, reason), nil
 	}
+	d.verifications++
+	d.release()
 	// Verification reads the immutable publication, so the gateway monitor
 	// can still observe any serving workload during a large file scan.
 	verifyErr := d.config.verifyFiles(ctx, p)
-	if err := d.acquire(ctx); err != nil {
+	if err := d.acquire(context.WithoutCancel(ctx)); err != nil {
 		return nil, err
 	}
 	defer d.release()
+	d.verifications--
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	if verifyErr != nil {
 		return d.finishArtifact(r, rejected, "artifact_verification_failed"), nil
 	}
 	return d.finishArtifact(r, success, ""), nil
 }
 
+func (d *Driver) DeleteModel(ctx context.Context, req *pb.ArtifactRequest) (*pb.OperationResult, error) {
+	ctx, cancel, err := d.operationContext(ctx, req.GetOperation(), operationTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	if err := d.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer d.release()
+	id := req.GetOperation().GetId()
+	p := d.artifactPlan(req.GetModel(), req.GetModelSha256())
+	if p == nil {
+		ref := reference{ID: req.GetModel().GetId(), Revision: req.GetModel().GetRevision()}
+		if ref.valid() {
+			// A catalog-only revision can be removed by the controller, but
+			// an unapproved directory still requires an administrator.
+			path := filepath.Join(d.config.Artifacts, "models", ref.ID, ref.Revision)
+			if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+				return artifactError(id, "artifact_delete_failed"), nil
+			}
+		}
+		return artifactError(id, "unapproved_model"), nil
+	}
+	r, reason := d.artifactReceipt(id, "delete-model", "", p)
+	if reason != "" {
+		return artifactError(id, reason), nil
+	}
+	if r.Outcome != inProgress {
+		return result(id, r.Outcome, r.Reason, nil), nil
+	}
+	if d.activeImport != nil || d.verifications != 0 {
+		return d.finishArtifact(r, rejected, "model_busy"), nil
+	}
+	view := d.reconcile(ctx)
+	if view.plan == nil && view.status != inactive {
+		return artifactError(id, view.reason), nil
+	}
+	if view.plan != nil && view.plan.Model.Reference == p.Model.Reference {
+		return d.finishArtifact(r, rejected, "model_in_use"), nil
+	}
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	if reason := d.config.removeModel(p); reason != "" {
+		return d.finishArtifact(r, rejected, reason), nil
+	}
+	return d.finishArtifact(r, success, ""), nil
+}
+
+// A removed revision is unpublished with one rename. A retry can finish
+// cleaning up that same revision if the process stops during file removal.
+func (c config) removeModel(p *plan) string {
+	if !canonicalPath(c.Artifacts) {
+		return "artifact_delete_failed"
+	}
+	root, err := os.OpenRoot(c.Artifacts)
+	if err != nil {
+		return "artifact_delete_failed"
+	}
+	defer root.Close()
+	trustedDir := func(path string) (bool, error) {
+		info, err := root.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || !info.IsDir() || stat.Uid != c.ArtifactOwner || info.Mode().Perm()&0o022 != 0 {
+			return false, errors.New("untrusted artifact directory")
+		}
+		return true, nil
+	}
+	ref := p.Model.Reference
+	parent := filepath.Join("models", ref.ID)
+	for _, path := range []string{".", "models", parent} {
+		exists, err := trustedDir(path)
+		if err != nil {
+			return "artifact_delete_failed"
+		}
+		if !exists {
+			return ""
+		}
+	}
+	published := filepath.Join(parent, ref.Revision)
+	retired := filepath.Join(parent, ".delete-"+ref.Revision)
+	exists, err := trustedDir(published)
+	if err != nil {
+		return "artifact_delete_failed"
+	}
+	if pending, err := trustedDir(retired); err != nil || (pending && root.RemoveAll(retired) != nil) {
+		if exists {
+			return "artifact_delete_failed"
+		}
+		return "artifact_delete_cleanup_failed"
+	}
+	if exists {
+		if root.Rename(published, retired) != nil {
+			return "artifact_delete_failed"
+		}
+		if root.RemoveAll(retired) != nil {
+			return "artifact_delete_cleanup_failed"
+		}
+	}
+	dir, err := root.Open(parent)
+	if err != nil {
+		return "artifact_delete_cleanup_failed"
+	}
+	defer dir.Close()
+	if dir.Sync() != nil {
+		return "artifact_delete_cleanup_failed"
+	}
+	return ""
+}
+
 func (d *Driver) CancelImport(ctx context.Context, req *pb.CancelImportRequest) (*pb.OperationResult, error) {
-	ctx, cancel, err := d.operationContext(ctx, req.GetOperation())
+	ctx, cancel, err := d.operationContext(ctx, req.GetOperation(), operationTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +431,7 @@ func (d *Driver) runWorker(ctx context.Context, input []byte, args ...string) ([
 	cmd := exec.CommandContext(ctx, d.workerPath, append([]string{"podman-artifact-worker"}, args...)...)
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Stdin = bytes.NewReader(input)
+	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 8 * time.Second

@@ -127,7 +127,10 @@ impl ProviderProbe {
             Adapter::VllmRocmV1 => {
                 self.get("/health", 64 * 1024).await?;
             }
-            Adapter::StrataHipV1 | Adapter::StrataQwen4HipV1 => {
+            Adapter::StrataHipV1
+            | Adapter::StrataFlashNextHipV1
+            | Adapter::StrataQwen4HipV1
+            | Adapter::StrataInklingHipV1 => {
                 let body = self.get("/metrics/prometheus", 1024 * 1024).await?;
                 verify_strata_health(&body)?;
             }
@@ -153,7 +156,10 @@ impl ProviderProbe {
     ) -> Result<ProviderMetrics, &'static str> {
         let path = match adapter {
             Adapter::AiBoxGgufV1 | Adapter::LlamaCppLocalV1 | Adapter::VllmRocmV1 => "/metrics",
-            Adapter::StrataHipV1 | Adapter::StrataQwen4HipV1 => "/metrics/prometheus",
+            Adapter::StrataHipV1
+            | Adapter::StrataFlashNextHipV1
+            | Adapter::StrataQwen4HipV1
+            | Adapter::StrataInklingHipV1 => "/metrics/prometheus",
             _ => return Err("unsupported_runtime_adapter"),
         };
         let body = self.get(path, 1024 * 1024).await?;
@@ -199,7 +205,9 @@ impl ProviderProbe {
                     | Adapter::LlamaCppLocalV1
                     | Adapter::VllmRocmV1
                     | Adapter::StrataHipV1
+                    | Adapter::StrataFlashNextHipV1
                     | Adapter::StrataQwen4HipV1
+                    | Adapter::StrataInklingHipV1
             )
         {
             return Err("invalid_benchmark_request");
@@ -377,7 +385,9 @@ fn parse_metrics(adapter: Adapter, body: &[u8]) -> Result<ProviderMetrics, &'sta
         Adapter::AiBoxGgufV1
         | Adapter::LlamaCppLocalV1
         | Adapter::StrataHipV1
-        | Adapter::StrataQwen4HipV1 => [
+        | Adapter::StrataFlashNextHipV1
+        | Adapter::StrataQwen4HipV1
+        | Adapter::StrataInklingHipV1 => [
             "llamacpp:requests_processing",
             "llamacpp:requests_deferred",
             "llamacpp:prompt_tokens_total",

@@ -1,0 +1,34 @@
+# Runtime options and browser customization plan
+
+## 1. Describe the options each runtime can apply
+
+Ship a versioned `runtime-options.v1` schema for control definitions. Keep the current runtime manifest and profile setting formats. The manifest supplies the approved numeric bounds and defaults. The new definitions supply the control type, label, unit, help, allowed choices or step, prerequisites, and whether changing the setting requires a restart. Match definitions to reviewed adapters and launcher revisions so an image only shows settings it implements. The effective range is the intersection of the definition, runtime manifest, and installation approval. [Runtime manifest](../schemas/runtime.v1.json) · [Profile manifest](../schemas/profile.v1.json) · [Current launch arguments](../src/orchestration.rs)
+
+Use sliders with a synchronized number field for stepped ranges, a switch for a two-state option, and a select for named choices. Continue to store integer values in profiles. For example, expose a supported Strata `mtp` setting as **Off** (`0`) or **On** (`1`). For profiles with no `mtp` setting, preserve the existing behavior of enabling MTP when the compatible draft pack is present. Keep model and runtime revisions immutable. Publish changed parameter declarations under new runtime references and retain the original references for existing profiles and rollback.
+
+| Runtime | First controls | Further options to check against the pinned launchers |
+| --- | --- | --- |
+| llama.cpp | Context and the declared memory budget, with the budget identified as a host admission estimate where applicable | Inference slots, prompt batch and microbatch, flash attention, KV cache type, and GPU offload |
+| vLLM ROCm | Context, inference slots, and GPU memory target | Batched token budget and options required by the image's model-specific configuration |
+| Strata HIP and Strata Qwen4 HIP | Context, inference slots, MTP on or off, and memory budget where declared | Prefill chunk size, KV cache type, expert cache, and speculative token count for the applicable engine |
+| Strata Inkling HIP | Context and memory limit | Inkling-specific options after confirming launcher support and the required artifacts |
+
+Treat a host admission budget, a container memory limit, and a GPU allocation target as distinct controls. For MTP, validate the full draft layout through the existing artifact checks, allow Off with a verified draft pack still installed, and reject On without that pack. Keep the Inkling profile's current drafting behavior. Bind every editable key to a reviewed argument, structured engine configuration value, or resource setting. Reject unknown settings, invalid combinations, and values that the adapter cannot apply. Mirror validation across the Podman command builder and the Rust workload generator used for Kubernetes. [Podman command builder](../driver/internal/podman/spec.go) · [Strata Qwen4 launcher](../runtimes/strata/launchers/launch-qwen4.py) · [Strata Inkling launcher](../runtimes/strata/launchers/launch-inkling.py)
+
+## 2. Keep operator tuning within the deployment's approval
+
+The current drivers approve an exact model, runtime and profile combination. Kubernetes also generates workload templates from that approval and independently checks them in admission. For the first release, let the administrator approve a small set of exact tuning profiles per model and runtime as part of deployment setup. Keep the model revision, image digest and serving alias pinned across those profiles. Use the existing configuration merger and template generator, with their existing profile and size limits, and review a short list of useful combinations. [Deployment configuration merger](../scripts/configure-runtime.py) · [Kubernetes admission](../src/kube_admission.rs)
+
+Expose these combinations to the customization page through the controller and verify each exact selection against the driver before applying it. A slider's selectable stops and a switch's choices come from the approved combinations. When two settings depend on each other, explain which combinations are available and require the operator to choose one explicitly. An operator can switch among the approved combinations entirely in the web app. A new combination outside the installed approval uses the existing approval export flow.
+
+## 3. Add the customization page and safe apply flow
+
+Add **Customize** to the Runtimes workflow and let operators open it for a saved profile. Show the active settings alongside the draft, the defaults for this model and runtime, and the pending changes. Use the schema for accessible, keyboard-operated controls and explain the expected effect on latency, throughput, or memory. Show which settings will take effect on restart, and give viewers read-only access to the applied values.
+
+Use **Apply and restart** to save the selected immutable profile and start the existing switch workflow. Confirm possible interruption, show the job in Recent jobs, and update active settings only after the new workload reports the expected model and readiness. Keep the last working profile available for rollback. Also provide **Restart runtime** for the current settings. The existing Activate action can short-circuit for a healthy active profile, so this needs an explicit restart operation that checks the expected active profile, drains the gateway, recreates the workload, and records the result. Reuse the existing lifecycle ownership and recovery checks on both platforms. [Current activation flow](../src/engine.rs) · [Current browser controls](../web/app.js)
+
+## 4. Research defaults and verify the browser workflow
+
+Review kyuz0's actual runtime image configuration files and the linked Strix Halo guide for the Framework Desktop. Record the image digest or source commit, hardware and memory assumptions, model and quantization, and separate recommendations for prompt processing and generation. Use the pinned launcher and runtime help to confirm the settings can reach the process. Choose defaults by adapter and model where the evidence supports them, and record the measured workloads and tradeoffs. [Strix Halo guide to review](https://github.com/hogeheer499-commits/strix-halo-guide)
+
+Verify from a clean browser session on Framework Desktop or equivalent `gfx1151` hardware. Change a numeric setting, apply it, and check readiness and inference. For Strata Qwen4, run the same prompt with MTP On and Off and check the engine's resolved configuration and draft-token counters. Verify same-settings restart by observing a new workload identity. Inspect the resulting launch arguments, engine configuration, or resource settings independently of the UI to confirm the values reached the runtime. Check viewer permissions, rejected unsupported settings, rollback after a failed load, and at least one same-settings restart and approved switch through Kubernetes as well as Podman.

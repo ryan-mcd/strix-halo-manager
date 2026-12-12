@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "reference": {
+    "id": "inkling-2-mini-ud-q8_k_xl",
+    "revision": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"
+  },
+  "name": "Inkling 2 Mini UD-Q8_K_XL",
+  "architecture": "Inkling 2 Mini",
+  "format": "gguf",
+  "quantization": "UD-Q8_K_XL",
+  "tokenizer": "Inkling 2 Mini o200k",
+  "source": {
+    "kind": "hugging_face",
+    "repo": "unsloth/Inkling-2-Mini-GGUF",
+    "commit": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "first": "Inkling-2-Mini-UD-Q8_K_XL.gguf"
+  },
+  "files": [
+    {
+      "path": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+      "bytes": 22867452896,
+      "digest": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68",
+      "role": "weights"
+    }
+  ],
+  "compatibility": []
+}

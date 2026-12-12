@@ -1,5 +1,7 @@
 # Runtime adapters
 
+The repository groups runtime build sources by container image. Strata's Qwen4, Inkling, and Flash Next launchers live alongside their shared build recipe. The vLLM remediation image has its own recipe. [Strata build sources](../runtimes/strata) · [vLLM build sources](../runtimes/vllm)
+
 ## Prepare Strata Qwen4 for the split deployment
 
 The Strata Qwen4 provider runs the Unsloth Qwen4 35B A3B UD-Q8_K_XL pack with MTP on Strix Halo. Start with the provider image and model files, then produce the catalog, approval, and profile used by the Podman or Kubernetes deployment. Use an unprivileged account and allow disk space for the downloads, Strata's prepared files, and the verified offline bundle. [Hardware acceptance on Podman and Kubernetes](evidence/strata-runtime-setup-2026-12-11.md)
@@ -13,13 +15,13 @@ mkdir -p target
 work=$(mktemp -d "$PWD/target/strix-qwen4.XXXXXXXX")
 ```
 
-Use the `strix-halo-manager-strata-qwen4` image from the same test-image workflow run as the manager and driver. Set `provider` to its complete `repository@sha256:digest` reference. To build the provider locally, run the commands below. The staging script verifies the two upstream archives, and the image build runs the provider's mock smoke check. [Test images and digests](../README.md#download-the-test-images)
+Use the `strix-halo-manager-strata` image from the same test-image workflow run as the manager and driver. Qwen4, Inkling, and Flash Next use the same provider digest. Set `provider` to its complete `repository@sha256:digest` reference. To build locally, run the commands below. The staging script verifies the upstream archives and tokenizer assets, and the image build runs the packaged API smoke check. [Test images and digests](../README.md#download-the-test-images)
 
 ```sh
-bash scripts/stage-strata-qwen4-provider.sh "$work/provider"
-podman build -t localhost/strix-strata-qwen4:local "$work/provider"
-digest=$(podman image inspect --format '{{.Digest}}' localhost/strix-strata-qwen4:local)
-provider="localhost/strix-strata-qwen4@$digest"
+bash scripts/stage-strata-provider.sh "$work/provider"
+podman build -t localhost/strix-strata:local "$work/provider"
+digest=$(podman image inspect --format '{{.Digest}}' localhost/strix-strata:local)
+provider="localhost/strix-strata@$digest"
 ```
 
 Kubernetes plans must use the digest available to the target nodes.
@@ -32,7 +34,7 @@ On a Linux Strix Halo host, you can use Strata's pinned Control archive to prepa
 
 ```sh
 if [ ! -f "$work/provider/control.tar.gz" ]; then
-  bash scripts/stage-strata-qwen4-provider.sh "$work/provider"
+  bash scripts/stage-strata-provider.sh "$work/provider"
 fi
 mkdir -p "$work/control" "$work/config" "$work/cache" "$work/state"
 tar -xzf "$work/provider/control.tar.gz" -C "$work/control"
@@ -120,6 +122,45 @@ kubectl -n strix rollout status deployment/strix-controller
 ```
 
 Return to **Runtimes** to save the approved profile. Verify import and inference through the gateway. [Verify a served model](quick-start.md#run-and-verify-a-model)
+
+## Customize and restart a running profile
+
+Open **Runtimes → Customize** or choose **Customize** beside a saved profile in **Run a model**. Select the model and runtime's profile, then use its sliders and switches or choose an **Approved configuration**. Each slider moves between the values in the installation's approved profiles. The current settings stay visible under **Active configuration** while you edit. **Apply and restart** activates the selected configuration. **Restart runtime** recreates the current workload with the same settings. Confirm the restart and watch **Overview → Recent jobs** for its outcome.
+
+Use **Set new tuning values** to edit settings outside the approved combinations. The page shows controls for the selected runtime and uses number fields and menus for precise values. Enter a new profile name and click **Export tuning approval**. The administrator loads that JSON with the platform's approval procedure above. Then select the newly approved profile in **Customize** and click **Apply and restart**. The existing profile remains available for rollback. Controls such as batch size describe when zero or **Engine default** delegates the value to the engine. [Tuning options and launcher flags](../driver/internal/runtimeoptions/options.json)
+
+For the expanded Strata Qwen4 and Inkling settings, select **Provider includes advanced tuning** when configuring the shared provider digest in **Runtimes**. Existing provider revisions can continue to serve their approved profiles. [Shared provider build](#get-the-provider-image)
+
+Administrators can include multiple exact profiles for the same model, runtime revision, and alias in the input to `configure-runtime.py`. The merger publishes those choices to the console and installs the corresponding driver approvals. For a supplied Strata plan with a compatible draft pack, add `--strata-mtp-variants` to the merger command to prepare both **On** and **Off** configurations. The generated tuning profiles keep the approved image and use a new runtime revision when adding the MTP parameter. Review the generated configurations before loading them with the Podman or Kubernetes procedures above. Select either generated `-mtp-on` or `-mtp-off` profile in **Customize** to open its MTP switch. [Configuration merger](../scripts/configure-runtime.py)
+
+## Framework Desktop defaults
+
+Add `--framework-desktop` to either installation command above with the reviewed model and runtime plans as input. The merger adds a `-framework-desktop` profile for each supported pair it can fill in. It carries forward the reviewed context, memory limits, and explicit tuning values. Strata Qwen4 and Inkling require a provider image that advertises `runtime_tuning_v1`. Add `--strata-mtp-variants` as well to publish both MTP settings for a verified Qwen4 draft pack.
+
+After the deployment loads the generated configuration, open **Runtimes → Customize**, select the Framework Desktop profile, and choose **Restore defaults** to load its starting values. **Apply and restart** starts the selected profile. **Restart runtime** starts a fresh workload with the active profile. Podman reads the settings from mounted JSON files. Kubernetes reads the same settings from ConfigMaps used by the catalog, driver, and admission controller. [Preset values](../deploy/framework-desktop-tuning.json) · [Research and verification](evidence/framework-desktop-runtime-tuning.md)
+
+## Qwen3.8 Flash Next UD-IQ2_XS on the shared Strata provider
+
+Download the three `UD-IQ2_XS` GGUF shards from the pinned Unsloth revision into one directory. They total about 76 GB and include the PLE table. Use the shared provider digest from the build above. Bundle preparation checks the original bytes against the publisher's SHA-256 values and runs the pinned Strata pack tool offline. Allow room for the bundle and the imported copy. [Pinned Unsloth files](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/d96201194f103c906994f283f504209dc8d2a10c/UD-IQ2_XS)
+
+```sh
+python3 scripts/prepare-strata-flash-next.py \
+  --gguf-dir "$weights" --provider "$provider" --output "$work/flash-next"
+```
+
+Use the resulting `approval.json` and `offline/` directory with the Podman or Kubernetes installation procedure above. In **Runtimes**, choose **Load approval JSON** to inspect the plan. After installing its approval, open **Library** and choose **Verify and import**. Select `qwen38-flash-next-ud-iq2-xs` in **Customize**, then use **Apply and restart**. New setting combinations are available through **Set new tuning values** and the approval export. When switching models on Kubernetes, drain the current workload first if the new model still needs importing into the shared model claim.
+
+| Control | Starting value | Effect |
+| --- | --- | --- |
+| Context and inference slots | 2,048 tokens and one slot | Larger context or more concurrent requests raises memory requirements. |
+| Container memory and GPU reserve | 84 GiB and 8,192 MiB | Bounds the provider's memory and reserves GPU-visible memory for other work on the shared pool. |
+| Prefill chunk | Automatic | A fixed token count changes how much prompt work runs in one batch. |
+| KV cache precision | INT8 | The engine also accepts FP16, Q4_0, and K8V4. |
+| Expert cache | Automatic | A fixed slot count changes how many experts can stay resident on the GPU. |
+| PLE read mode | Direct | Mapped and RAM-resident modes change how the PLE table is read. RAM residency needs room for the 28.8 GB table and a locked-memory limit that can accommodate it. |
+| Multi-token prediction | Off with the supplied bundle | The native IQ pack uses a four-token verify window for prompt lookup. A separately verified Flash Next draft pack enables MTP and a draft length of two to eight tokens. |
+
+The pinned binary also accepts `--kv-resident` and `--kv-grow` for KV placement, `--ple-row-cache` and `--ple-inflight` for SSD-backed PLE, `--pool-workers` and `--pool-affinity` for CPU expert work, and `--expert-cache-per-layer` for distributing expert slots. `--prompt-cache` and `--short-read` change how it handles repeated or short prompts. Flash Next also has a DFlash2 mode that takes a separate draft model pack. [Runtime definition](../fixtures/strata-flash-next.runtime.json) · [Option definitions](../driver/internal/runtimeoptions/options.json)
 
 ## Legacy uCore runtime adapters
 

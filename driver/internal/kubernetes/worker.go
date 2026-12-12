@@ -17,6 +17,8 @@ func workerTemplate(t *templates, action string) *unstructured.Unstructured {
 	switch action {
 	case "import":
 		return t.Import
+	case "delete-model":
+		return t.Delete
 	default:
 		return t.Verify
 	}
@@ -36,10 +38,13 @@ func (d *Driver) inspectWorker(ctx context.Context) (*unstructured.Unstructured,
 		return nil, nil, err
 	}
 	op := d.state.Operations[record.Operation]
-	if op == nil || (op.Action != "import" && op.Action != "verify" && op.Action != "activate") {
+	if op == nil || (op.Action != "import" && op.Action != "verify" && op.Action != "activate" && op.Action != "delete-model") {
 		return nil, nil, errChanged
 	}
 	template := workerTemplate(t, op.Action)
+	if template == nil {
+		return nil, nil, errChanged
+	}
 	job, err := d.inspectResource(ctx, jobs, record, template)
 	return job, template, err
 }
@@ -75,7 +80,16 @@ func (d *Driver) advanceWorker(ctx context.Context, id string, op *operation,
 		if err := d.requireIdle(ctx); err != nil {
 			return uncertain, err
 		}
-		if err := d.storage(ctx, id, t, true, false); err != nil {
+		deleting := op.Action == "delete-model"
+		// A managed claim that has never been created has no data to remove.
+		// Still check the API for an unexpected claim with the same name.
+		if deleting && t.Claim != nil && d.state.Claim == nil {
+			if _, err := d.inspectResource(ctx, claims, nil, t.Claim); err != nil {
+				return uncertain, err
+			}
+			return success, nil
+		}
+		if err := d.storage(ctx, id, t, !deleting, deleting); err != nil {
 			return uncertain, err
 		}
 		// The worker is charged against the installation's one active
@@ -127,6 +141,10 @@ func (d *Driver) Verify(ctx context.Context, req *pb.ArtifactRequest) (*pb.Opera
 	return d.artifactOperation(ctx, req, "verify")
 }
 
+func (d *Driver) DeleteModel(ctx context.Context, req *pb.ArtifactRequest) (*pb.OperationResult, error) {
+	return d.artifactOperation(ctx, req, "delete-model")
+}
+
 func (d *Driver) artifactOperation(ctx context.Context, req *pb.ArtifactRequest, action string) (*pb.OperationResult, error) {
 	ctx, end, err := d.begin(ctx, req.GetOperation())
 	if err != nil {
@@ -136,7 +154,13 @@ func (d *Driver) artifactOperation(ctx context.Context, req *pb.ArtifactRequest,
 	id := req.GetOperation().GetId()
 	t := d.artifact(req.GetModel(), req.GetModelSha256())
 	if t == nil {
+		if action == "delete-model" {
+			return result(id, rejected, "model_delete_unapproved", nil), nil
+		}
 		return result(id, rejected, "unapproved_model", nil), nil
+	}
+	if workerTemplate(t, action) == nil {
+		return result(id, rejected, "model_deletion_unavailable", nil), nil
 	}
 	op, err := d.bind(id, action, artifactTarget(t))
 	if err != nil {
@@ -151,7 +175,7 @@ func (d *Driver) pollArtifact(ctx context.Context, id string, op *operation, t *
 	}
 	outcome, err := d.advanceWorker(ctx, id, op, t, op.Cancel)
 	if err != nil {
-		if err == errDenied {
+		if err == errDenied || (op.Action == "delete-model" && err == errBusy) {
 			return d.finish(id, op, rejected, err.Error(), nil)
 		}
 		return problem(id, err, nil)
@@ -162,6 +186,9 @@ func (d *Driver) pollArtifact(ctx context.Context, id string, op *operation, t *
 	case cancelled:
 		return d.finish(id, op, cancelled, "host_import_cancelled", nil)
 	case rejected:
+		if op.Action == "delete-model" {
+			return d.finish(id, op, rejected, "kubernetes_model_delete_worker_failed", nil)
+		}
 		return d.finish(id, op, rejected, "kubernetes_worker_failed", nil)
 	default:
 		return result(id, inProgress, "kubernetes_worker_pending", nil)

@@ -1,0 +1,6 @@
+control.tar.gz	5b240a63b304ef15f5d02eb7997ff4a3a58aaa01675b412de74243d9f169eaa8	https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-control-0.1.78-linux-x86_64.tar.gz
+qwen4-hip.tar.gz	15a72613dab8e0f1fc2f5d87419933feb55c82fe94e4f101ad9dd0f98f7d4255	https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-halo.tar.gz
+inkling-hip.tar.gz	cb05d5dcb4dafd8051b1a728e3c6e48f44074afec74a39833575897936eb3af8	https://github.com/Niko1221/Strata/releases/download/v0.2.25/strata-inkling-0.1.73-linux-x86_64-hip-halo.tar.gz
+flash-next-hip.tar.gz	0f23bf7e320f691dd4f4ddeaebee827f9d7fa456da57318da94502a2ebb18454	https://github.com/Niko1221/Strata/releases/download/v0.2.25/strata-engine-0.1.73-linux-x86_64-hip-halo.tar.gz
+tokenizer.json	7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6	https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/tokenizer.json
+chat_template.jinja	53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc	https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/chat_template.jinja

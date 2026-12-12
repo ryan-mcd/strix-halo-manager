@@ -1,0 +1,27 @@
+FROM docker.io/library/ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
+
+FROM base AS unpack
+COPY control.tar.gz qwen4-hip.tar.gz inkling-hip.tar.gz flash-next-hip.tar.gz tokenizer.json chat_template.jinja SHA256SUMS /tmp/strata/
+RUN cd /tmp/strata && sha256sum -c SHA256SUMS \
+ && mkdir -p /opt/strata/control /opt/strata/qwen4 /opt/strata/inkling /opt/strata/flash-next /opt/strata/tokenizer \
+ && tar -xzf control.tar.gz --no-same-owner -C /opt/strata/control \
+ && tar -xzf qwen4-hip.tar.gz --no-same-owner -C /opt/strata/qwen4 \
+ && tar -xzf inkling-hip.tar.gz --no-same-owner -C /opt/strata/inkling \
+ && tar -xzf flash-next-hip.tar.gz --no-same-owner -C /opt/strata/flash-next \
+ && /opt/strata/control/python/bin/python3.12 /opt/strata/control/tools/inkling_tokenizer.py \
+    --hf-json /tmp/strata/tokenizer.json --template /tmp/strata/chat_template.jinja --out /opt/strata/tokenizer
+
+FROM base
+COPY --from=unpack /opt/strata /opt/strata
+COPY launchers/launch-qwen4.py launchers/launch-inkling.py launchers/launch-flash-next.py /opt/strata/
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+USER 65532:65532
+RUN test "$(cat /opt/strata/control/VERSION)" = 0.1.78 \
+ && test "$(LD_LIBRARY_PATH=/opt/strata/qwen4 /opt/strata/qwen4/strata --geometry)" = q4_lite \
+ && test -x /opt/strata/inkling/strata-inkling \
+ && test -x /opt/strata/flash-next/strata \
+ && test -r /opt/strata/tokenizer/vocab.json \
+ && /opt/strata/control/python/bin/python3.12 /opt/strata/control/serve/server.py --help > /dev/null
+RUN --mount=type=bind,source=probe-strata-image.py,target=/tmp/probe-strata-image.py \
+    /opt/strata/control/python/bin/python3.12 /tmp/probe-strata-image.py --unified
+ENTRYPOINT ["/opt/strata/control/python/bin/python3.12"]

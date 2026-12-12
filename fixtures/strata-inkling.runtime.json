@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "reference": {
+    "id": "strata-inkling-halo",
+    "revision": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "name": "Strata Inkling HIP",
+  "version": "Control 0.1.78 and Inkling HIP 0.1.73",
+  "image": "example.invalid/strix-strata-inkling@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "adapter": "strata_inkling_hip_v1",
+  "target": "gfx1151",
+  "formats": ["gguf"],
+  "capabilities": ["chat", "api_metrics"],
+  "parameters": {
+    "context": {
+      "label": "context",
+      "min": 512,
+      "max": 32768,
+      "default": 2048
+    },
+    "memory_gib": {
+      "label": "memory_gib",
+      "min": 36,
+      "max": 124,
+      "default": 48
+    }
+  }
+}

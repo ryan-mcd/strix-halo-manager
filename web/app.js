@@ -7,8 +7,10 @@ let status;
 let catalog;
 let events;
 let pendingRefresh;
+let catalogJobVersion;
 let visibleJob;
-const pages = new Set(["overview", "library", "runtimes", "run", "compare"]);
+let visibleVerificationTooltip;
+const pages = new Set(["overview", "library", "runtimes", "customize", "run", "compare"]);
 const errors = {
   invalid_credentials: "The access token was rejected.",
   unsupported_format: "This runtime cannot read the model’s artifact format.",
@@ -22,6 +24,16 @@ const errors = {
   hub_metadata_failed: "Could not retrieve public model information from Hugging Face.",
   invalid_hub_repository: "Enter a repository as owner/name.",
   hub_file_unavailable: "The selected file is no longer available at that revision.",
+  delete_model: "Delete model",
+  model_deleting: "This revision has a pending deletion job.",
+  model_in_use: "Stop the active model before deleting this revision.",
+  model_busy: "Retry after the driver finishes its import or verification.",
+  model_deletion_unavailable: "This deployment does not support model deletion in the console.",
+  artifact_delete_failed: "The driver could not delete the model files. See the driver log for details.",
+  artifact_delete_cleanup_failed: "The revision was unpublished, but some files could not be removed. Retry deletion to finish cleanup.",
+  kubernetes_workload_exists: "Stop the workload and wait for the model volume to become idle.",
+  kubernetes_model_delete_worker_failed: "The Kubernetes job could not finish deleting the model. Retry deletion or verify the files again.",
+  model_delete_unapproved: "The Kubernetes driver needs an approval for this exact model revision before it can delete its files.",
   host_profile_unapproved: "The host administrator must approve this exact profile before activation.",
   import_required: "Verify the model artifacts in Library before staging this profile.",
   host_drain_failed_or_external_change: "The host could not confirm a safe drain. Check the gateway and serving account.",
@@ -47,6 +59,11 @@ const errors = {
   invalid_provider_image: "Enter the provider repository followed by @sha256: and its 64-character digest.",
   immutable_revision: "The catalog already has different content for this revision or profile name.",
   invalid_settings: "Use settings within the selected runtime’s allowed ranges.",
+  unsupported_tuning_option: "This provider revision does not support the selected tuning option.",
+  quantized_value_cache_requires_flash_attention: "Set Flash Attention to On when using quantized value cache.",
+  micro_batch_exceeds_batch: "Microbatch size must fit within batch size.",
+  mtp_draft_required: "Turning on MTP requires the model’s compatible draft pack.",
+  restart_profile_changed: "The selected profile is no longer the ready workload. Refresh its status and try again.",
   operation_failed: "The request could not be completed."
 };
 
@@ -67,6 +84,49 @@ function action(label, run, primary = false) {
   });
   return button;
 }
+
+function showVerificationTooltip(tooltip) {
+  if (visibleVerificationTooltip) visibleVerificationTooltip.hidden = true;
+  if (tooltip) tooltip.hidden = false;
+  visibleVerificationTooltip = tooltip;
+}
+
+function verificationControl(button, id, explanation) {
+  const control = node("span", undefined, "verification-control");
+  const help = node("button", "?", "verification-help");
+  help.type = "button";
+  help.setAttribute("aria-label", "What does verification check?");
+  const tooltip = node("span", explanation, "verification-tooltip");
+  tooltip.id = id;
+  tooltip.hidden = true;
+  tooltip.setAttribute("role", "tooltip");
+  button.setAttribute("aria-describedby", id);
+  help.setAttribute("aria-describedby", id);
+  control.append(button, help, tooltip);
+  const show = () => showVerificationTooltip(tooltip);
+  const hide = () => {
+    if (visibleVerificationTooltip === tooltip) showVerificationTooltip();
+  };
+  control.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") show(); });
+  control.addEventListener("pointerleave", (event) => {
+    if (event.pointerType !== "touch" && !control.querySelector(":focus-visible")) hide();
+  });
+  control.addEventListener("focusin", (event) => { if (event.target.matches(":focus-visible")) show(); });
+  control.addEventListener("focusout", (event) => {
+    if (!control.contains(event.relatedTarget) && !control.matches(":hover")) hide();
+  });
+  help.addEventListener("click", show);
+  return control;
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && visibleVerificationTooltip) showVerificationTooltip();
+});
+document.addEventListener("pointerdown", (event) => {
+  if (visibleVerificationTooltip && !visibleVerificationTooltip.parentElement.contains(event.target)) {
+    showVerificationTooltip();
+  }
+});
 
 function explain(code) { return errors[code] || String(code || "Unavailable").replaceAll("_", " "); }
 function ref(value) { return value ? value.id + "@" + value.revision : ""; }
@@ -111,7 +171,7 @@ async function submitJob(kind, details = {}) {
   const result = await request(endpoints + "/jobs", {action: kind, ...details}, random);
   feedback("Job " + result.job_id + " queued.", result.job_id);
   await refreshStatus();
-  if (kind === "import") await refreshCatalog();
+  if (kind === "import" || kind === "delete_model") await refreshCatalog();
 }
 
 function stat(label, value, card = false) {
@@ -125,10 +185,11 @@ function displayPage() {
   const page = pages.has(hash) ? hash : "overview";
   for (const id of pages) byId(id).hidden = id !== page;
   for (const link of document.querySelectorAll("nav a")) {
-    if (link.hash === "#" + page) link.setAttribute("aria-current", "page");
+    if (link.hash === "#" + page || (page === "customize" && link.hash === "#runtimes")) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
   if (page === "overview") chart();
+  if (page === "customize") renderTuning();
   if (hash === "jobs") byId("jobs").scrollIntoView();
 }
 
@@ -231,7 +292,7 @@ function updateStatus() {
   byId("failure").hidden = !deployment.last_failure;
   byId("failure-message").textContent = explain(deployment.last_failure);
   const failureJob = jobs.find((job) => deployment.last_failure && job.error === deployment.last_failure &&
-    ["activate", "stop", "rollback"].includes(job.action.action));
+    ["activate", "restart", "stop", "rollback"].includes(job.action.action));
   byId("failure-log").hidden = !failureJob;
   byId("failure-log").onclick = failureJob ? () => openJobLog(failureJob.id) : null;
   byId("metrics").replaceChildren(
@@ -274,6 +335,7 @@ function updateStatus() {
   const reported = jobs.find((job) => job.id === visibleJob);
   if (reported) feedback("Job " + reported.id + " · " + (reported.error ? explain(reported.error) : explain(reported.phase)), reported.id);
   updateBenchmarks(status.benchmarks);
+  if (catalog) updateTuningStatus();
   chart();
 }
 
@@ -351,7 +413,10 @@ byId("hub-form").addEventListener("submit", async (event) => {
     output.textContent = "Choose a file. The download is pinned and verified; model compatibility is not guaranteed.";
   } catch (error) { if (sequence === hubSearchSequence) output.textContent = explain(error.message); }
 });
-byId("hub-add").addEventListener("click", async (event) => {
+const hubAdd = byId("hub-add");
+byId("hub-results").append(verificationControl(hubAdd, "hub-verification-tooltip",
+  "Strix pins the selected Hugging Face revision, then checks each downloaded file’s size and SHA-256 checksum against the values published by Hugging Face. It checks every shard of a split model."));
+hubAdd.addEventListener("click", async (event) => {
   if (!hubSelection) return;
   const button = event.currentTarget;
   button.disabled = true;
@@ -480,12 +545,15 @@ function downloadApproval(plan) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-byId("strata-preset").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  try {
-    openRuntimePlan(await request(endpoints + "/runtime-setup/strata-qwen4", {image: event.currentTarget.elements.image.value.trim()}));
-  } catch (error) { byId("runtime-feedback").textContent = explain(error.message); }
-});
+for (const [formId, preset] of [["strata-preset", "strata-qwen4"], ["strata-inkling-preset", "strata-inkling"]]) {
+  byId(formId).addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const fields = event.currentTarget.elements;
+      openRuntimePlan(await request(endpoints + "/runtime-setup/" + preset, {image: fields.image.value.trim(), tuning: fields.tuning.checked}));
+    } catch (error) { byId("runtime-feedback").textContent = explain(error.message); }
+  });
+}
 
 runtimePairForm.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -538,6 +606,265 @@ runtimePlanForm.addEventListener("submit", async (event) => {
   }
 });
 
+const tuningForm = byId("tuning-form");
+const tuningFeedback = byId("tuning-feedback");
+let tuningDraft;
+let tuningEditor;
+let tuningBusy = false;
+
+function tuningProfiles() {
+  const published = [...(catalog?.tuning_profiles || []), ...(catalog?.profiles || [])];
+  return [...new Map(published.map((profile) => [profile.id, profile])).values()];
+}
+
+function tuningContext() {
+  const profiles = tuningProfiles();
+  const base = profiles.find((profile) => profile.id === tuningForm.elements.profile.value);
+  const model = catalog?.models.find((model) => ref(model.reference) === ref(base?.model));
+  const runtime = catalog?.runtimes.find(({manifest}) => ref(manifest.reference) === ref(base?.runtime))?.manifest;
+  const candidates = base ? (catalog.tuning_profiles || []).filter((profile) => ref(profile.model) === ref(base.model) &&
+    ref(profile.runtime) === ref(base.runtime) && profile.alias === base.alias) : [];
+  if (base && candidates.length === 0) candidates.push(base);
+  const selected = candidates.find((profile) => Object.entries(profile.settings).every(([key, value]) => tuningDraft?.[key] === value));
+  return {base, model, runtime, candidates, selected};
+}
+
+function runtimeOptions(runtime) {
+  if (!runtime || catalog?.runtime_options?.schema !== 1) return [];
+  return catalog.runtime_options.options.filter(({adapters, key}) => adapters.includes(runtime.adapter) &&
+    Object.hasOwn(runtime.parameters, key));
+}
+
+function tuningValue(definition, value) {
+  const choice = definition?.choices?.find((item) => item.value === value);
+  return choice?.label ?? number(value, definition?.unit === "%" ? "%" : definition?.unit ? " " + definition.unit : "");
+}
+
+function updateTuningStatus() {
+  const active = status?.active_profile;
+  const runtime = catalog.runtimes.find(({manifest}) => ref(manifest.reference) === ref(active?.runtime))?.manifest;
+  const definitions = new Map(runtimeOptions(runtime).map((definition) => [definition.key, definition]));
+  const values = byId("tuning-active-values");
+  byId("tuning-active").textContent = active ? `${active.id} · ${runtime?.name || active.runtime.id}` : "No active profile.";
+  values.hidden = !active;
+  values.replaceChildren(...Object.entries(active?.settings || {}).map(([key, value]) => {
+    const definition = definitions.get(key);
+    return stat(definition?.label || runtime?.parameters[key]?.label || key, tuningValue(definition, value));
+  }));
+
+  const pending = status?.jobs.some((job) => ["activate", "restart", "stop", "rollback"].includes(job.action.action) &&
+    !["succeeded", "failed", "cancelled"].includes(job.phase));
+  const operator = status?.role === "operator";
+  const ready = byId("ready").classList.contains("ok");
+  byId("restart-runtime").disabled = !operator || tuningBusy || pending || !ready || !active;
+
+  const {base, model, runtime: chosenRuntime, selected} = tuningContext();
+  const imported = model && catalog.imports.includes(ref(model.reference));
+  const alreadyActive = ready && selected && selected.id === active?.id;
+  const summary = tuningEditor ? "Export these values for deployment approval. Once approved, select the new profile here and apply it." :
+    !base ? "Save a runtime profile or ask your administrator to install approved configurations." :
+    !imported ? "Verify and import this model in Library before applying a configuration." :
+    !selected ? "Choose an approved combination of settings." :
+    alreadyActive ? "This configuration is active." : `Apply will start ${selected.id} with these settings.`;
+  byId("tuning-summary").textContent = summary;
+  byId("tuning-apply").hidden = !!tuningEditor;
+  byId("tuning-apply").disabled = !!tuningEditor || !operator || tuningBusy || pending || !chosenRuntime || !imported || !selected || alreadyActive;
+  byId("tuning-defaults").disabled = !operator || !chosenRuntime || tuningBusy;
+  byId("tuning-edit").textContent = tuningEditor ? "Cancel editing" : "Set new tuning values";
+  byId("tuning-edit").disabled = !operator || !base || tuningBusy;
+  byId("tuning-export").hidden = !tuningEditor;
+  byId("tuning-export").disabled = !operator || !tuningEditor || tuningBusy;
+  byId("tuning-name-label").hidden = !tuningEditor;
+  tuningForm.elements.draft_name.disabled = !tuningEditor;
+  tuningForm.elements.draft_name.required = !!tuningEditor;
+  tuningForm.elements.variant.value = selected?.id || "";
+}
+
+function tuningControl(definition, parameter, model, candidates) {
+  const {key, label, control, help, requires} = definition;
+  const stops = candidates ? [...new Set(candidates.map((profile) => profile.settings[key]))].sort((a, b) => a - b) : null;
+  const allowed = (value) => stops ? stops.includes(value) : value >= parameter.min && value <= parameter.max;
+  const needsDraft = requires === "draft" && !model.files.some((file) => file.role === "draft");
+  const disabled = (stops ? stops.length < 2 : parameter.min === parameter.max) || needsDraft;
+  const field = node("fieldset", undefined, "tuning-control");
+  const details = node("p", help, "muted");
+  details.id = "tuning-help-" + key;
+  field.append(node("legend", label));
+  const listen = (input, read) => {
+    input.setAttribute("aria-describedby", details.id);
+    input.addEventListener("input", () => {
+      tuningDraft[key] = read();
+      updateTuningStatus();
+    });
+  };
+  if (control === "range") {
+    const row = node("div", undefined, "tuning-range");
+    const slider = node("input");
+    const input = node("input");
+    // Slider indices represent the approved stops, which can be unevenly spaced.
+    const setSlider = (stop) => {
+      slider.value = stop;
+      slider.setAttribute("aria-valuetext", tuningValue(definition, stops ? stops[stop] : stop));
+    };
+    Object.assign(slider, {type:"range", min:stops ? 0 : parameter.min, max:stops ? stops.length - 1 : parameter.max, step:1, disabled});
+    Object.assign(input, {type:"number", min:parameter.min, max:parameter.max, step:1, disabled, value:tuningDraft[key] ?? "", required:true});
+    slider.setAttribute("aria-label", label + " slider");
+    input.setAttribute("aria-label", label + (definition.unit ? " (" + definition.unit + ")" : ""));
+    setSlider(stops ? Math.max(0, stops.indexOf(tuningDraft[key])) : tuningDraft[key] ?? parameter.default);
+    listen(slider, () => {
+      setSlider(slider.valueAsNumber);
+      input.value = stops ? stops[slider.valueAsNumber] : slider.valueAsNumber;
+      return input.valueAsNumber;
+    });
+    listen(input, () => {
+      if (allowed(input.valueAsNumber)) setSlider(stops ? stops.indexOf(input.valueAsNumber) : input.valueAsNumber);
+      return Number.isNaN(input.valueAsNumber) ? null : input.valueAsNumber;
+    });
+    row.append(slider, input);
+    field.append(row);
+  } else if (control === "switch") {
+    const caption = node("label", undefined, "tuning-switch");
+    const input = node("input");
+    const text = node("span", tuningValue(definition, tuningDraft[key]));
+    Object.assign(input, {type:"checkbox", disabled, checked:tuningDraft[key] === 1});
+    input.setAttribute("role", "switch");
+    input.setAttribute("aria-label", label);
+    listen(input, () => {
+      text.textContent = tuningValue(definition, Number(input.checked));
+      return Number(input.checked);
+    });
+    caption.append(input, text);
+    field.append(caption);
+  } else {
+    const select = node("select");
+    select.setAttribute("aria-label", label);
+    select.replaceChildren(...definition.choices.filter(({value}) => allowed(value)).map(({label, value}) => option(label, value)));
+    select.value = tuningDraft[key];
+    select.disabled = disabled;
+    listen(select, () => Number(select.value));
+    field.append(select);
+  }
+  const defaultValue = needsDraft ? "Requires a compatible draft pack." : "Default " + tuningValue(definition, parameter.default);
+  field.append(node("p", defaultValue, "muted"), details);
+  return field;
+}
+
+function renderTuning() {
+  if (!catalog || !status) return;
+  const select = tuningForm.elements.profile;
+  const oldProfile = select.value;
+  setConfigOptions(select, tuningProfiles().map((profile) => option(profile.id, profile.id)));
+  if (!select.value) select.value = status.active_profile?.id || "";
+  const {base, model, runtime, candidates} = tuningContext();
+  if (oldProfile !== select.value) tuningEditor = undefined;
+  if (!tuningDraft || oldProfile !== select.value) tuningDraft = {...base?.settings};
+  const container = byId("tuning-controls");
+  container.replaceChildren();
+  const displayed = tuningEditor?.runtime || runtime;
+  const groups = new Map();
+  if (model && displayed) {
+    for (const definition of runtimeOptions(displayed)) {
+      if (!groups.has(definition.group)) groups.set(definition.group, []);
+      groups.get(definition.group).push(tuningControl(definition, displayed.parameters[definition.key], model, tuningEditor ? null : candidates));
+    }
+    for (const [label, controls] of groups) {
+      const section = node("section", undefined, "tuning-group");
+      const grid = node("div", undefined, "tuning-controls");
+      grid.append(...controls);
+      section.append(node("h3", label), grid);
+      container.append(section);
+    }
+  }
+  byId("tuning-variant-label").hidden = !!tuningEditor || candidates.length < 2;
+  setConfigOptions(tuningForm.elements.variant, candidates.map((profile) => option(profile.id, profile.id)));
+  updateTuningStatus();
+}
+
+tuningForm.elements.profile.addEventListener("change", () => {
+  tuningFeedback.textContent = "";
+  tuningEditor = undefined;
+  tuningDraft = undefined;
+  renderTuning();
+});
+tuningForm.elements.variant.addEventListener("change", () => {
+  const variant = tuningContext().candidates.find((profile) => profile.id === tuningForm.elements.variant.value);
+  if (variant) tuningDraft = {...variant.settings};
+  renderTuning();
+});
+byId("tuning-defaults").addEventListener("click", () => {
+  const runtime = tuningEditor?.runtime || tuningContext().runtime;
+  if (!runtime) return;
+  tuningDraft = Object.fromEntries(Object.entries(runtime.parameters).map(([key, parameter]) => [key, parameter.default]));
+  renderTuning();
+});
+byId("tuning-edit").addEventListener("click", async () => {
+  tuningFeedback.textContent = "";
+  if (tuningEditor) {
+    tuningEditor = undefined;
+    tuningDraft = undefined;
+    renderTuning();
+    return;
+  }
+  const {base, selected} = tuningContext();
+  if (!base) return;
+  tuningBusy = true;
+  updateTuningStatus();
+  try {
+    const plan = await request(endpoints + "/runtime-setup/tuning", {base:selected || base});
+    if (tuningContext().base?.id !== base.id) return;
+    tuningEditor = plan;
+    tuningDraft = {...plan.profile.settings};
+    tuningForm.elements.draft_name.value = plan.profile.id;
+    renderTuning();
+  } catch (error) { tuningFeedback.textContent = explain(error.message); }
+  finally { tuningBusy = false; updateTuningStatus(); }
+});
+tuningForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const {base,model, runtime, selected} = tuningContext();
+  if (tuningEditor) {
+    if (!base || tuningBusy) return;
+    tuningBusy = true;
+    tuningFeedback.textContent = "";
+    updateTuningStatus();
+    try {
+      const plan = await request(endpoints + "/runtime-setup/tuning", {
+        base, name:tuningForm.elements.draft_name.value, settings:tuningDraft
+      });
+      downloadApproval(plan);
+      tuningFeedback.textContent = "Tuning approval exported.";
+    } catch (error) { tuningFeedback.textContent = explain(error.message); }
+    finally { tuningBusy = false; updateTuningStatus(); }
+    return;
+  }
+  if (byId("tuning-apply").disabled || !selected) return;
+  if (status.active_profile && !window.confirm("Apply this configuration and restart inference? Active requests will be drained first.")) return;
+  tuningBusy = true;
+  updateTuningStatus();
+  const plan = {model, runtime, profile:selected};
+  try {
+    const check = await request(endpoints + "/runtime-setup/check", plan);
+    if (!check.runtime_configured || check.driver_approved !== true) throw new Error("unapproved_plan");
+    if (!check.model_verified) throw new Error("import_required");
+    if (!check.profile_saved) {
+      await request(endpoints + "/profiles", selected);
+    }
+    await submitJob("activate", {profile:selected.id});
+    await refreshCatalog();
+  } catch (error) { feedback(explain(error.message)); }
+  finally { tuningBusy = false; updateTuningStatus(); }
+});
+byId("restart-runtime").addEventListener("click", async () => {
+  const profile = status.active_profile;
+  if (byId("restart-runtime").disabled || !profile ||
+      !window.confirm("Restart " + profile.id + " with its current settings? Active requests will be drained first.")) return;
+  tuningBusy = true;
+  updateTuningStatus();
+  try { await submitJob("restart", {profile:profile.id}); }
+  catch (error) { feedback(explain(error.message)); }
+  finally { tuningBusy = false; updateTuningStatus(); }
+});
+
 function updateCatalog() {
   const operator = status?.role === "operator";
   byId("hub-panel").hidden = !operator || !catalog.hub_discovery;
@@ -553,8 +880,23 @@ function updateCatalog() {
     card.append(head,details);
     if (operator) {
       const buttons = node("div",undefined,"actions");
-      buttons.append(action(imported ? "Verify again" : "Verify and import",() => submitJob("import",{model:entry.reference}),true),
+      const verify = action(imported ? "Verify again" : "Verify and import", () => submitJob("import", {model:entry.reference}), true);
+      const explanation = imported
+        ? "Strix rechecks each file’s size and SHA-256 checksum against the model manifest."
+        : entry.source.kind === "hugging_face"
+          ? "Strix downloads the files for this pinned revision and compares each file’s size and SHA-256 checksum with the model manifest."
+          : "Strix compares each staged file’s size and SHA-256 checksum with the model manifest before importing it.";
+      buttons.append(verificationControl(verify, "verify-" + ref(entry.reference), explanation),
         action("Use model",() => { profileForm.elements.model.value = ref(entry.reference); updatePairing(); location.hash = "run"; }));
+      if (catalog.model_deletion) {
+        const remove = action("Delete model", async () => {
+          if (window.confirm("Delete " + entry.name + " and its local files? Saved profiles for this revision will also be removed.")) {
+            await submitJob("delete_model", {model:entry.reference});
+          }
+        });
+        remove.classList.add("danger");
+        buttons.append(remove);
+      }
       card.append(buttons);
     }
     return card;
@@ -567,7 +909,14 @@ function updateCatalog() {
     row.append(text);
     if (operator) {
       const buttons = node("div",undefined,"actions");
-      buttons.append(action("Stage",() => submitJob("stage",{profile:profile.id})),
+      buttons.append(action("Customize",() => {
+        renderTuning();
+        tuningForm.elements.profile.value = profile.id;
+        tuningEditor = undefined;
+        tuningDraft = undefined;
+        renderTuning();
+        location.hash = "customize";
+      }), action("Stage",() => submitJob("stage",{profile:profile.id})),
         action("Activate",() => submitJob("activate",{profile:profile.id}),true));
       row.append(buttons);
     }
@@ -582,10 +931,25 @@ function updateCatalog() {
   }
   settings();
   renderRuntimeCatalog();
+  if (location.hash === "#customize") renderTuning();
 }
 
-async function refreshCatalog() { catalog = await request(endpoints + "/catalog"); updateCatalog(); }
-async function refreshStatus() { status = await request(endpoints + "/status"); updateStatus(); }
+function catalogJobs() {
+  return status?.jobs.map((job) => job.id + job.phase).join();
+}
+
+async function refreshCatalog() {
+  const observedJobs = catalogJobs();
+  catalog = await request(endpoints + "/catalog");
+  catalogJobVersion = observedJobs;
+  updateCatalog();
+}
+
+async function refreshStatus() {
+  status = await request(endpoints + "/status");
+  updateStatus();
+  if (catalog && catalogJobVersion !== catalogJobs()) await refreshCatalog();
+}
 
 function signedOut() {
   events?.close();
@@ -596,6 +960,11 @@ function signedOut() {
   runtimePlanForm.hidden = true;
   byId("runtime-feedback").textContent = "";
   setRuntimeCheck(null);
+  tuningForm.reset();
+  tuningFeedback.textContent = "";
+  tuningEditor = undefined;
+  tuningDraft = undefined;
+  catalogJobVersion = undefined;
   byId("app").hidden = true;
   byId("login").hidden = false;
   byId("token").value = "";
@@ -615,9 +984,7 @@ async function connect() {
     pendingRefresh = setTimeout(async () => {
       pendingRefresh = null;
       try {
-        const previous = status.jobs.map((job) => job.id + job.phase).join();
         await refreshStatus();
-        if (status.jobs.map((job) => job.id + job.phase).join() !== previous) await refreshCatalog();
       } catch (error) {
         if (error.message === "sign_in_required") signedOut();
         else feedback(explain(error.message));

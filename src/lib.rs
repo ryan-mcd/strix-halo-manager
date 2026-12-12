@@ -16,6 +16,7 @@ pub mod orchestration;
 pub mod podman;
 pub mod podman_backend;
 pub mod provider;
+pub mod runtime_options;
 pub mod store;
 pub mod telemetry;
 pub mod transport_tls;

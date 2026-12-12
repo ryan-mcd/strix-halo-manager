@@ -11,6 +11,88 @@ import (
 	pb "github.com/ryan-mcd/strix-halo-manager/driver/internal/driverv1"
 )
 
+func TestImportOperationDeadline(t *testing.T) {
+	d := Driver{config: config{Installation: "fixture"}}
+	for _, tt := range []struct {
+		name                            string
+		requested, transport, max, want time.Duration
+	}{
+		{"request can exceed 30 minutes", 6 * time.Hour, 24 * time.Hour, importTimeout, 6 * time.Hour},
+		{"transport can end sooner", 12 * time.Hour, time.Hour, importTimeout, time.Hour},
+		{"server caps the import", 24 * time.Hour, 24 * time.Hour, importTimeout, 12 * time.Hour},
+		{"server caps other operations", 24 * time.Hour, 24 * time.Hour, operationTimeout, 30 * time.Minute},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Millisecond)
+			op := &pb.Operation{Id: "import", InstallationId: "fixture", DeadlineUnixMillis: now.Add(tt.requested).UnixMilli()}
+			parent, stop := context.WithDeadline(t.Context(), now.Add(tt.transport))
+			defer stop()
+			ctx, cancel, err := d.operationContext(parent, op, tt.max)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			earliest := now.Add(tt.want)
+			latest := time.Now().Add(tt.want)
+			if deadline, _ := ctx.Deadline(); deadline.Before(earliest) || deadline.After(latest) {
+				t.Fatalf("deadline %v outside [%v, %v]", deadline, earliest, latest)
+			}
+		})
+	}
+}
+
+func TestRemoveModelRevision(t *testing.T) {
+	c := config{Artifacts: t.TempDir(), ArtifactOwner: uint32(os.Getuid())}
+	p := &plan{}
+	rev := strings.Repeat("a", 64)
+	p.Model.Reference = reference{ID: "fixture", Revision: rev}
+	target := c.modelDir(p)
+	parent := filepath.Dir(target)
+	sibling := filepath.Join(parent, strings.Repeat("b", 64))
+	offline := t.TempDir()
+	for _, path := range []string{target, sibling, offline} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "model.gguf"), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(offline, filepath.Join(target, "external")); err != nil {
+		t.Fatal(err)
+	}
+	if reason := c.removeModel(p); reason != "" {
+		t.Fatal(reason)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("published revision remains: %v", err)
+	}
+	for _, path := range []string{sibling, offline} {
+		if _, err := os.Stat(filepath.Join(path, "model.gguf")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retired := filepath.Join(parent, ".delete-"+rev)
+	if err := os.Mkdir(retired, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if reason := c.removeModel(p); reason != "" {
+		t.Fatal(reason)
+	}
+	if _, err := os.Stat(retired); !os.IsNotExist(err) {
+		t.Fatalf("interrupted deletion was not cleaned up: %v", err)
+	}
+	if err := os.Symlink(sibling, target); err != nil {
+		t.Fatal(err)
+	}
+	if reason := c.removeModel(p); reason != "artifact_delete_failed" {
+		t.Fatalf("deletion through a symlink returned %q", reason)
+	}
+	if _, err := os.Stat(filepath.Join(sibling, "model.gguf")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCancelImportBeforeAndDuringStaging(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {

@@ -89,6 +89,10 @@ impl Store {
         if recover {
             let tx = db.transaction()?;
             let timestamp = now();
+            tx.execute(
+                "UPDATE jobs SET phase='queued', updated=?1 WHERE phase='deleting'",
+                [timestamp],
+            )?;
             if retry_imports {
                 tx.execute(
                     "INSERT INTO audit(timestamp,role,event,job)
@@ -204,7 +208,30 @@ impl Store {
     }
 
     pub fn save_model(&mut self, model: &Model) -> Result<bool> {
-        self.save("model", &model.reference.key(), model)
+        let tx = self.0.transaction()?;
+        let saved = Self::save_model_entry(&tx, model)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn seed_model(&mut self, model: &Model) -> Result<bool> {
+        let key = model.reference.key();
+        if self.get::<bool>("deleted-model", &key)?.is_some() {
+            return Ok(true);
+        }
+        self.save("model", &key, model)
+    }
+
+    fn save_model_entry(tx: &Transaction<'_>, model: &Model) -> Result<bool> {
+        let key = model.reference.key();
+        if !Self::save_entry(tx, "model", &key, model)? {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM catalog WHERE kind='deleted-model' AND key=?1",
+            [key],
+        )?;
+        Ok(true)
     }
     pub fn save_runtime(&mut self, runtime: &Runtime) -> Result<bool> {
         self.save("runtime", &runtime.reference.key(), runtime)
@@ -214,7 +241,7 @@ impl Store {
     }
     pub fn save_approved_plan(&mut self, plan: &ApprovedPlan) -> Result<bool> {
         let tx = self.0.transaction()?;
-        if !Self::save_entry(&tx, "model", &plan.model.reference.key(), &plan.model)?
+        if !Self::save_model_entry(&tx, &plan.model)?
             || !Self::save_entry(&tx, "runtime", &plan.runtime.reference.key(), &plan.runtime)?
             || !Self::save_entry(&tx, "profile", &plan.profile.id, &plan.profile)?
         {
@@ -240,6 +267,61 @@ impl Store {
     }
     pub fn profiles(&self) -> Result<Vec<Profile>> {
         self.list("profile")
+    }
+
+    pub fn model_deletion_pending(&self, model: &Revision) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE phase IN ('queued','deleting')
+             AND json_extract(action,'$.action')='delete_model'
+             AND json_extract(action,'$.model.id')=?1 AND json_extract(action,'$.model.revision')=?2)",
+            params![model.id, model.revision],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn model_in_use(&self, model: &Revision) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM catalog, deployment WHERE kind='profile'
+             AND key IN (active, desired) AND json_extract(data,'$.model.id')=?1
+             AND json_extract(data,'$.model.revision')=?2)",
+            params![model.id, model.revision],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn delete_model(&mut self, model: &Revision) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let key = model.key();
+        tx.execute(
+            "INSERT OR IGNORE INTO catalog(kind,key,data) VALUES ('deleted-model',?1,'true')",
+            [&key],
+        )?;
+        tx.execute("DELETE FROM catalog WHERE kind='model' AND key=?1", [&key])?;
+        tx.execute("DELETE FROM imports WHERE model=?1", [&key])?;
+        tx.execute(
+            "WITH removed(key) AS (
+                SELECT key FROM catalog WHERE kind='profile' AND json_extract(data,'$.model.id')=?1
+                      AND json_extract(data,'$.model.revision')=?2
+            )
+            UPDATE deployment SET
+                active=CASE WHEN active IN removed THEN NULL ELSE active END,
+                desired=CASE WHEN desired IN removed THEN NULL ELSE desired END,
+                last_good=CASE WHEN last_good IN removed
+                               THEN CASE WHEN previous_good NOT IN removed THEN previous_good END
+                               ELSE last_good END,
+                previous_good=CASE WHEN last_good IN removed OR previous_good IN removed
+                                   THEN NULL ELSE previous_good END
+            WHERE singleton=1",
+            params![model.id, model.revision],
+        )?;
+        tx.execute(
+            "DELETE FROM catalog WHERE kind='profile' AND json_extract(data,'$.model.id')=?1
+             AND json_extract(data,'$.model.revision')=?2",
+            params![model.id, model.revision],
+        )?;
+        audit(&tx, "system", "model_deleted", None)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn enqueue(&mut self, key: &str, action: &Action) -> Result<Enqueue> {
@@ -281,6 +363,7 @@ impl Store {
         if let Some(job) = &job {
             let phase = match job.action {
                 Action::Import { .. } => "fetching",
+                Action::DeleteModel { .. } => "deleting",
                 Action::Benchmark => "benchmarking",
                 _ => "preparing",
             };
@@ -374,6 +457,14 @@ impl Store {
             .query_row("SELECT cancel FROM jobs WHERE id=?1", [id], |row| {
                 row.get(0)
             })?)
+    }
+
+    pub(crate) fn activation_started(&self, id: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT phase IN ('loading','readiness') FROM jobs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn phase(&mut self, id: i64, phase: &str, error: Option<&str>) -> Result<()> {
@@ -525,6 +616,12 @@ impl Store {
             "INSERT OR IGNORE INTO imports(model, verified_at) VALUES (?1, ?2)",
             params![model.key(), now()],
         )?;
+        Ok(())
+    }
+
+    pub fn forget_import(&mut self, model: &Revision) -> Result<()> {
+        self.0
+            .execute("DELETE FROM imports WHERE model=?1", [model.key()])?;
         Ok(())
     }
 

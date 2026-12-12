@@ -41,12 +41,22 @@ func TestQwen4StrataApproval(t *testing.T) {
 	if spec.Mounts[1].Destination != "/run/strix-api-key" || !slices.Contains(spec.Mounts[1].Options, "ro") {
 		t.Fatalf("unexpected Qwen4 credential mount: %+v", spec.Mounts[1])
 	}
+	p.Profile.Settings["mtp"] = 0
+	_, args, err = p.command()
+	if err != nil || args[len(args)-1] != "off" {
+		t.Fatalf("explicit MTP off with a complete pack: %v %v", args, err)
+	}
 	files := p.Model.Files
 	p.Model.Files = slices.DeleteFunc(slices.Clone(files), func(f artifact) bool { return f.Path == "draft/experts.txt" })
 	if _, _, err := p.command(); err == nil {
 		t.Fatal("accepted partial MTP pack")
 	}
 	p.Model.Files = slices.DeleteFunc(slices.Clone(files), func(f artifact) bool { return f.Role == "draft" })
+	p.Profile.Settings["mtp"] = 1
+	if _, _, err := p.command(); err == nil {
+		t.Fatal("accepted MTP on without a draft pack")
+	}
+	delete(p.Profile.Settings, "mtp")
 	_, args, err = p.command()
 	if err != nil || args[len(args)-1] != "off" {
 		t.Fatalf("unexpected Qwen4 launch without MTP: %v %v", args, err)
@@ -58,6 +68,72 @@ func TestQwen4StrataApproval(t *testing.T) {
 	p.Runtime.Adapter = "strata_hip_v1"
 	if _, _, err := p.command(); err == nil {
 		t.Fatal("accepted Qwen4 pack for Flash Next engine")
+	}
+}
+
+func TestFlashNextStrataApproval(t *testing.T) {
+	var p plan
+	for name, destination := range map[string]any{
+		"strata-qwen4.model.json":        &p.Model,
+		"strata-flash-next.runtime.json": &p.Runtime,
+	} {
+		data, err := os.ReadFile("../../../fixtures/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, destination); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.Model.Format = "strata_flash_next_pack_v1"
+	p.Model.Files = slices.DeleteFunc(p.Model.Files, func(file artifact) bool {
+		return !strings.HasPrefix(file.Path, "pack/")
+	})
+	for _, path := range []string{
+		"Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
+		"Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf",
+		"Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf",
+	} {
+		p.Model.Files = append(p.Model.Files, artifact{Path: path, Role: "weights"})
+	}
+	p.Profile.Alias = "flash-next-test"
+	p.Profile.Settings = make(map[string]int64, len(p.Runtime.Parameters))
+	for name, bounds := range p.Runtime.Parameters {
+		p.Profile.Settings[name] = bounds.Default
+	}
+	p.Profile.Settings["prefill_chunk"] = 512
+	entry, args, err := p.command()
+	if err != nil || entry != "/opt/strata/control/python/bin/python3.12" || len(args) < 7 || !slices.Equal(args[:7],
+		[]string{"/opt/strata/launch-flash-next.py", "--credential-file", "/run/strix-api-key", "flash-next-test", "2048", "1", "off"}) {
+		t.Fatalf("unexpected Flash Next launch: %s %v %v", entry, args, err)
+	}
+	i := slices.Index(args, "--prefill")
+	if i == -1 || i+1 >= len(args) || args[i+1] != "512" {
+		t.Fatalf("prefill tuning did not reach the Flash Next launcher: %v", args)
+	}
+	p.Profile.Settings["mtp"] = 1
+	if _, _, err := p.command(); err == nil {
+		t.Fatal("accepted MTP without a draft pack")
+	}
+	withDraft := p
+	withDraft.Model.Files = append(slices.Clone(p.Model.Files),
+		artifact{Path: "draft/dense.bin", Role: "draft"},
+		artifact{Path: "draft/dense.txt", Role: "draft"},
+		artifact{Path: "draft/experts.bin", Role: "draft"},
+	)
+	p.Profile.Settings["mtp_draft_tokens"] = 1
+	if _, _, err := withDraft.command(); err == nil {
+		t.Fatal("accepted a one-token verify window for a native IQ pack")
+	}
+	p.Profile.Settings["mtp_draft_tokens"] = 2
+	if _, draftArgs, err := withDraft.command(); err != nil || !slices.Contains(draftArgs, "mtp") {
+		t.Fatalf("rejected the complete Flash Next draft pack: %v %v", draftArgs, err)
+	}
+	delete(p.Profile.Settings, "mtp_draft_tokens")
+	delete(p.Profile.Settings, "mtp")
+	p.Model.Files = p.Model.Files[:len(p.Model.Files)-1]
+	if _, _, err := p.command(); err == nil {
+		t.Fatal("accepted Flash Next without the PLE shard")
 	}
 }
 
@@ -104,6 +180,27 @@ func TestMemoryAdmissionEstimate(t *testing.T) {
 		if available != nil {
 			t.Fatalf("accepted invalid memory sample %q", untrusted)
 		}
+	}
+}
+
+func TestVllmUsesConfiguredROCmLabel(t *testing.T) {
+	var p plan
+	for name, destination := range map[string]any{"model": &p.Model, "runtime": &p.Runtime, "profile": &p.Profile} {
+		data, err := os.ReadFile("../../../deploy/vllm." + name + ".example.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, destination); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := config{
+		Provider: netip.MustParseAddrPort("127.0.0.1:18080"),
+		GPU:      gpuConfig{Kind: "cdi", Name: "amd.com/gpu=0", SELinuxType: confinedROCmType},
+	}
+	spec, err := c.launchSpec(&p, "test")
+	if err != nil || !slices.Equal(spec.SELinuxOptions, []string{"type:" + confinedROCmType}) || !spec.NoNewPrivileges {
+		t.Fatalf("unexpected vLLM workload constraints: %v %v", spec.SELinuxOptions, err)
 	}
 }
 

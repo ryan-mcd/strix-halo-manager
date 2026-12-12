@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "reference": {
+    "id": "strata-flash-next-halo",
+    "revision": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "name": "Strata Flash Next HIP",
+  "version": "Control 0.1.78 and Flash Next HIP 0.1.73",
+  "image": "example.invalid/strix-strata@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "adapter": "strata_flash_next_hip_v1",
+  "target": "gfx1151",
+  "formats": ["strata_flash_next_pack_v1"],
+  "capabilities": ["chat", "api_metrics", "prepared_pack", "runtime_tuning_v1"],
+  "parameters": {
+    "context": {"label": "Context (tokens)", "min": 512, "max": 131072, "default": 2048},
+    "memory_gib": {"label": "Memory limit (GiB)", "min": 36, "max": 124, "default": 84},
+    "parallel": {"label": "Inference slots", "min": 1, "max": 8, "default": 1},
+    "prefill_chunk": {"label": "Prefill chunk (tokens)", "min": 0, "max": 32768, "default": 0},
+    "strata_kv": {"label": "KV cache precision", "min": 0, "max": 4, "default": 2},
+    "expert_cache_slots": {"label": "Expert cache (slots)", "min": 0, "max": 24576, "default": 0},
+    "vram_reserve_mib": {"label": "GPU memory reserve (MiB)", "min": 0, "max": 65536, "default": 8192},
+    "ple_io": {"label": "PLE read mode", "min": 0, "max": 2, "default": 0}
+  }
+}

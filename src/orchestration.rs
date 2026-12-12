@@ -113,6 +113,9 @@ pub fn runtime_command(
             .map(|file| format!("/models/{}", file.path))
     };
     let strings = |args: &[&str]| args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let tune = |args: &mut Vec<_>| {
+        crate::runtime_options::apply_args(&plan.runtime, &plan.model, &plan.profile.settings, args)
+    };
     match plan.runtime.adapter {
         Adapter::AiBoxGgufV1 | Adapter::LlamaCppLocalV1 => {
             let weights = model_path(FileRole::Weights).ok_or("invalid_model")?;
@@ -141,17 +144,24 @@ pub fn runtime_command(
                 "--no-webui",
                 "--no-slots",
             ]);
-            if let Some(path) = model_path(FileRole::Draft) {
-                args.extend(strings(&[
-                    "--spec-type",
-                    "draft-simple",
-                    "--model-draft",
-                    &path,
-                ]));
+            match plan.profile.settings.get("speculation") {
+                Some(1) => args.extend(strings(&["--spec-type", "none"])),
+                Some(2) => args.extend(strings(&["--spec-type", "ngram-simple"])),
+                _ => {
+                    if let Some(path) = model_path(FileRole::Draft) {
+                        args.extend(strings(&[
+                            "--spec-type",
+                            "draft-simple",
+                            "--model-draft",
+                            &path,
+                        ]));
+                    }
+                }
             }
             if let Some(path) = model_path(FileRole::Vision) {
                 args.extend(strings(&["--mmproj", &path]));
             }
+            tune(&mut args)?;
             Ok(RuntimeCommand {
                 entrypoint: strings(&[if plan.runtime.adapter == Adapter::LlamaCppLocalV1 {
                     "/usr/local/bin/llama-server"
@@ -189,6 +199,7 @@ pub fn runtime_command(
                 "--load-format",
                 "safetensors",
             ]));
+            tune(&mut args)?;
             Ok(RuntimeCommand {
                 entrypoint: strings(&["/opt/venv/bin/python"]),
                 args,
@@ -215,14 +226,16 @@ pub fn runtime_command(
             if plan.model.files.iter().any(|file| file.path == "embd.gguf") {
                 args.extend(strings(&["--embd-gguf", "/models/embd.gguf"]));
             }
-            let draft = plan
+            let has_draft = plan
                 .model
                 .files
                 .iter()
                 .any(|file| file.role == FileRole::Draft);
+            let draft = domain::strata_mtp(&plan.profile.settings, has_draft)?;
             if draft {
                 args.extend(strings(&["--mtp", "/models/draft", "--spec", "4"]));
             }
+            tune(&mut args)?;
             let config = json!({"exe": engine, "args": args, "cwd": "/tmp", "tokenizer": "/models/pack/tokenizer", "model_name": alias, "lib_dirs": ["/opt/strata/components/engine/0.1.72-linux-x86_64-hip-halo"], "family": "qwen", "backend": "hip", "drafting": if draft {"mtp"} else {"off"}, "api_monitor": false, "parallel": parallel, "max_queue": 16, "queue_timeout": 30});
             Ok(RuntimeCommand {
                 entrypoint: strings(&["/opt/strata/terminal/python/bin/python3"]),
@@ -230,22 +243,71 @@ pub fn runtime_command(
                 strata_config: Some(config),
             })
         }
-        Adapter::StrataQwen4HipV1 => {
+        Adapter::StrataFlashNextHipV1 => {
             let parallel = setting("parallel", 1, 8)?.to_string();
             setting("memory_gib", 36, 124)?;
-            let draft = crate::artifacts::qwen4_strata_draft(&plan.model)?;
+            setting("context", 512, 131_072)?;
             if plan.runtime.target != "gfx1151" {
                 return Err("unsupported_runtime_settings");
             }
+            let draft = domain::strata_mtp(
+                &plan.profile.settings,
+                crate::artifacts::flash_next_strata_draft(&plan.model)?,
+            )?;
+            let mut args = strings(&[
+                "/opt/strata/launch-flash-next.py",
+                &alias,
+                &context,
+                &parallel,
+                if draft { "mtp" } else { "off" },
+            ]);
+            tune(&mut args)?;
             Ok(RuntimeCommand {
                 entrypoint: strings(&["/opt/strata/control/python/bin/python3.12"]),
-                args: strings(&[
-                    "/opt/strata/launch-qwen4.py",
-                    &alias,
-                    &context,
-                    &parallel,
-                    if draft { "mtp" } else { "off" },
-                ]),
+                args,
+                strata_config: None,
+            })
+        }
+        Adapter::StrataQwen4HipV1 => {
+            let parallel = setting("parallel", 1, 8)?.to_string();
+            setting("memory_gib", 36, 124)?;
+            let has_draft = crate::artifacts::qwen4_strata_draft(&plan.model)?;
+            let draft = domain::strata_mtp(&plan.profile.settings, has_draft)?;
+            if plan.runtime.target != "gfx1151" {
+                return Err("unsupported_runtime_settings");
+            }
+            let mut args = strings(&[
+                "/opt/strata/launch-qwen4.py",
+                &alias,
+                &context,
+                &parallel,
+                if draft { "mtp" } else { "off" },
+            ]);
+            tune(&mut args)?;
+            Ok(RuntimeCommand {
+                entrypoint: strings(&["/opt/strata/control/python/bin/python3.12"]),
+                args,
+                strata_config: None,
+            })
+        }
+        Adapter::StrataInklingHipV1 => {
+            const WEIGHTS: &str = "Inkling-2-Mini-UD-Q8_K_XL.gguf";
+            setting("context", 512, 32_768)?;
+            setting("memory_gib", 36, 124)?;
+            if plan.runtime.target != "gfx1151"
+                || plan.model.format != domain::Format::Gguf
+                || !matches!(&plan.model.source, domain::Source::HuggingFace { repo, first, .. }
+                    if repo == "unsloth/Inkling-2-Mini-GGUF" && first == WEIGHTS)
+                || !matches!(plan.model.files.as_slice(), [file]
+                    if file.path == WEIGHTS && file.role == FileRole::Weights)
+            {
+                return Err("unsupported_runtime_settings");
+            }
+            let mut args = strings(&["/opt/strata/launch-inkling.py", &alias, &context]);
+            tune(&mut args)?;
+            Ok(RuntimeCommand {
+                entrypoint: strings(&["/opt/strata/control/python/bin/python3.12"]),
+                args,
                 strata_config: None,
             })
         }
@@ -368,6 +430,61 @@ mod tests {
     }
 
     #[test]
+    fn flash_next_requires_every_shard_and_routes_tuning_to_its_hip_launcher() {
+        use crate::domain::{ArtifactFile, FileRole};
+
+        let mut plan = fixture_plan();
+        plan.model =
+            serde_json::from_str(include_str!("../fixtures/strata-qwen4.model.json")).unwrap();
+        plan.model.format = Format::StrataFlashNextPackV1;
+        plan.model
+            .files
+            .retain(|file| file.path.starts_with("pack/"));
+        for shard in 1..=3 {
+            plan.model.files.push(ArtifactFile {
+                path: format!("Qwen3.8-Flash-Next-UD-IQ2_XS-{shard:05}-of-00003.gguf"),
+                bytes: 1,
+                digest: "a".repeat(64),
+                role: FileRole::Weights,
+            });
+        }
+        plan.runtime =
+            serde_json::from_str(include_str!("../fixtures/strata-flash-next.runtime.json"))
+                .unwrap();
+        plan.profile.model = plan.model.reference.clone();
+        plan.profile.runtime = plan.runtime.reference.clone();
+        plan.profile.settings = plan
+            .runtime
+            .parameters
+            .iter()
+            .map(|(key, parameter)| (key.clone(), parameter.default))
+            .collect();
+        plan.profile.settings.insert("prefill_chunk".into(), 512);
+
+        let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+        let command = runtime_command(&policy, &plan).unwrap();
+        assert_eq!(
+            command.entrypoint,
+            ["/opt/strata/control/python/bin/python3.12"]
+        );
+        assert_eq!(command.args[0], "/opt/strata/launch-flash-next.py");
+        assert_eq!(command.args[4], "off");
+        assert!(
+            command
+                .args
+                .windows(2)
+                .any(|args| args == ["--prefill", "512"])
+        );
+        assert!(command.strata_config.is_none());
+
+        plan.model.files.pop();
+        assert_eq!(
+            crate::artifacts::flash_next_strata_draft(&plan.model),
+            Err("unsupported_strata_flash_next_layout")
+        );
+    }
+
+    #[test]
     fn runtime_commands_are_approval_gated_and_adapter_specific() {
         let mut plan = fixture_plan();
         plan.model.format = Format::Gguf;
@@ -466,6 +583,33 @@ mod tests {
         assert_eq!(command.args[0], "/opt/strata/launch-qwen4.py");
         assert_eq!(command.args.last().unwrap(), "mtp");
         assert!(command.strata_config.is_none());
+
+        let mut tuned = plan.clone();
+        tuned.runtime.parameters.insert(
+            "mtp".into(),
+            Parameter {
+                label: "MTP".into(),
+                min: 0,
+                max: 1,
+                default: 1,
+            },
+        );
+        tuned.profile.settings.insert("mtp".into(), 0);
+        let tuning_policy = ApprovalPolicy::new(vec![tuned.clone()]).unwrap();
+        assert_eq!(
+            runtime_command(&tuning_policy, &tuned)
+                .unwrap()
+                .args
+                .last()
+                .unwrap(),
+            "off"
+        );
+        tuned.profile.settings.insert("mtp".into(), 1);
+        tuned
+            .model
+            .files
+            .retain(|file| file.role != crate::domain::FileRole::Draft);
+        assert!(ApprovalPolicy::new(vec![tuned]).is_err());
 
         let root = std::env::temp_dir().join(format!("strix-qwen4-{}", crate::random().unwrap()));
         std::fs::create_dir(&root).unwrap();

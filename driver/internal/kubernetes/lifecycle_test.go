@@ -41,6 +41,35 @@ func (f *testDriver) activateToReady(id, profile string) *pb.WorkloadIdentity {
 	return view.GetWorkload()
 }
 
+func TestDeleteModelRequiresIdleClaimAndRecoversWorker(t *testing.T) {
+	f := newTestDriver(t, true)
+	assertResult(t, f.artifactCall(f.client.DeleteModel, "delete-missing"), success, "")
+	if f.api.callsOf("POST/jobs") != 0 || f.api.callsOf("POST/persistentvolumeclaims") != 0 {
+		t.Fatal("deletion provisioned storage for a missing revision")
+	}
+	f.importModel()
+	active := f.activateToReady("serve-model", "profile-a")
+	previous := f.api.callsOf("POST/jobs")
+	assertResult(t, f.artifactCall(f.client.DeleteModel, "delete-active"), rejected, "kubernetes_workload_exists")
+	if f.api.callsOf("POST/jobs") != previous {
+		t.Fatal("deletion started a worker while the claim was in use")
+	}
+	assertResult(t, f.stopCall("stop-for-delete", active), inProgress, "")
+	assertResult(t, f.stopCall("stop-for-delete", active), success, "")
+
+	f.api.mutate(func() { f.api.drop["POST/jobs"] = true })
+	assertResult(t, f.artifactCall(f.client.DeleteModel, "delete-model"), uncertain, "kubernetes_create_outcome_uncertain")
+	f.restart()
+	assertResult(t, f.artifactCall(f.client.DeleteModel, "delete-model"), inProgress, "")
+	f.api.completeJob()
+	assertResult(t, f.artifactCall(f.client.DeleteModel, "delete-model"), inProgress, "")
+	assertResult(t, f.artifactCall(f.client.DeleteModel, "delete-model"), success, "")
+	assertResult(t, f.artifactCall(f.client.DeleteModel, "delete-model"), success, "")
+	if f.api.callsOf("POST/jobs") != previous+1 || f.api.callsOf("DELETE/persistentvolumeclaims") != 0 {
+		t.Fatal("deletion duplicated the worker or removed a claim")
+	}
+}
+
 func TestKubernetesLifecycle(t *testing.T) {
 	f := newTestDriver(t, false)
 	ctx, cancel := f.ctx()

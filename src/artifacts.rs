@@ -157,6 +157,70 @@ impl ImportStage {
     }
 }
 
+/// Unpublish one approved revision before reclaiming its files. The driver
+/// keeps the claim idle, and the administrator owns the private storage tree.
+pub fn delete_model(
+    policy: &ApprovalPolicy,
+    model: &Model,
+    store: &Path,
+    owner_uid: u32,
+) -> Result<(), &'static str> {
+    policy.authorize_model(model)?;
+    if !model.valid()
+        || nix::unistd::geteuid().as_raw() != owner_uid
+        || !store.is_absolute()
+        || store.canonicalize().ok().as_deref() != Some(store)
+    {
+        return Err("invalid_artifact_root");
+    }
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let root = File::from(open(store, flags, Mode::empty()).map_err(|_| "artifact_open_failed")?);
+    private_metadata(&root, owner_uid)?;
+    let directory = |parent: &File, name: &str| match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => {
+            let dir = File::from(fd);
+            private_metadata(&dir, owner_uid)?;
+            Ok(Some(dir))
+        }
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(_) => Err("artifact_open_failed"),
+    };
+    let Some(models) = directory(&root, "models")? else {
+        return Ok(());
+    };
+    let Some(parent) = directory(&models, &model.reference.id)? else {
+        return Ok(());
+    };
+    let revision = &model.reference.revision;
+    let pending = format!(".delete-{revision}");
+    let pending_path = store
+        .join("models")
+        .join(&model.reference.id)
+        .join(&pending);
+    let remove_pending =
+        || std::fs::remove_dir_all(&pending_path).map_err(|_| "artifact_delete_cleanup_failed");
+    if directory(&parent, &pending)?.is_some() {
+        remove_pending()?;
+    }
+    if directory(&parent, revision)?.is_some() {
+        rustix::fs::renameat_with(
+            &parent,
+            revision.as_str(),
+            &parent,
+            pending.as_str(),
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| "artifact_delete_failed")?;
+        parent
+            .sync_all()
+            .map_err(|_| "artifact_delete_cleanup_failed")?;
+        remove_pending()?;
+    }
+    parent
+        .sync_all()
+        .map_err(|_| "artifact_delete_cleanup_failed")
+}
+
 /// Copy an approved offline model into a private staging directory, verify it,
 /// and publish it without replacing an existing revision. The source and store
 /// roots are administrator configuration, never browser-provided paths.
@@ -378,6 +442,62 @@ pub(crate) fn qwen4_strata_draft(model: &Model) -> Result<bool, &'static str> {
     Ok(draft)
 }
 
+pub(crate) fn flash_next_strata_draft(model: &Model) -> Result<bool, &'static str> {
+    const REQUIRED: &[(&str, FileRole)] = &[
+        (
+            "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
+            FileRole::Weights,
+        ),
+        (
+            "Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf",
+            FileRole::Weights,
+        ),
+        (
+            "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf",
+            FileRole::Weights,
+        ),
+        ("pack/dense.bin", FileRole::Weights),
+        ("pack/index.txt", FileRole::Config),
+        ("pack/native_experts.txt", FileRole::Config),
+        ("pack/tokenizer/vocab.json", FileRole::Tokenizer),
+        ("pack/tokenizer/merges.txt", FileRole::Tokenizer),
+        ("pack/tokenizer/token_type.json", FileRole::Tokenizer),
+        ("pack/tokenizer/tokenizer.json", FileRole::Tokenizer),
+        ("pack/tokenizer/chat_template.jinja", FileRole::Tokenizer),
+    ];
+    const DRAFT: &[&str] = &["draft/dense.bin", "draft/dense.txt", "draft/experts.bin"];
+    let draft = model.files.iter().any(|file| file.role == FileRole::Draft);
+    let has = |path: &str, role: &FileRole| {
+        model
+            .files
+            .iter()
+            .any(|file| file.path == path && &file.role == role)
+    };
+    let allowed = |file: &crate::domain::ArtifactFile| {
+        REQUIRED
+            .iter()
+            .any(|(path, role)| *path == file.path && role == &file.role)
+            || matches!(
+                (file.path.as_str(), &file.role),
+                ("pack/hadamard.txt", FileRole::Config)
+                    | (
+                        "draft/draft_vocab.bin" | "draft/experts.txt",
+                        FileRole::Draft
+                    )
+            )
+            || (file.role == FileRole::Draft && DRAFT.contains(&file.path.as_str()))
+    };
+    if model.format != Format::StrataFlashNextPackV1
+        || model.source != Source::Offline
+        || !REQUIRED.iter().all(|(path, role)| has(path, role))
+        || (draft && !DRAFT.iter().all(|path| has(path, &FileRole::Draft)))
+        || !model.files.iter().all(allowed)
+    {
+        return Err("unsupported_strata_flash_next_layout");
+    }
+    Ok(draft)
+}
+
 fn validate_layout(model: &Model) -> Result<(), &'static str> {
     let names: BTreeSet<_> = model.files.iter().map(|file| file.path.as_str()).collect();
     match model.format {
@@ -461,6 +581,9 @@ fn validate_layout(model: &Model) -> Result<(), &'static str> {
             {
                 return Err("unsupported_strata_layout");
             }
+        }
+        Format::StrataFlashNextPackV1 => {
+            flash_next_strata_draft(model)?;
         }
         Format::StrataQwen4PackV1 => {
             qwen4_strata_draft(model)?;
