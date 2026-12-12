@@ -8,6 +8,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from oci_manifest import manifest_name
+
 
 def descriptor(data, kind):
     return {'mediaType': kind, 'digest': 'sha256:' + hashlib.sha256(data).hexdigest(), 'size': len(data)}
@@ -53,6 +55,23 @@ with tempfile.TemporaryDirectory() as directory:
     image(archive, [first, second])
     assert extract().returncode == 0
     assert result.read_bytes() == b'new' and result.stat().st_mode & 0o111
+    layout = root / 'layout'
+    with tarfile.open(archive) as source:
+        source.extractall(layout, filter='data')
+        assert manifest_name(layout) == manifest_name(source)
+    index = layout / 'index.json'
+    entries = json.loads(index.read_text())
+    entries['manifests'].append({**entries['manifests'][0],
+                                 'annotations': {'org.opencontainers.image.ref.name': 'test'}})
+    index.write_text(json.dumps(entries))
+    assert manifest_name(layout, reference='test')['digest'] == entries['manifests'][0]['digest']
+    (layout / 'blobs/sha256' / hashlib.sha256(second).hexdigest()).write_bytes(b'corrupt')
+    try:
+        manifest_name(layout, reference='test')
+    except ValueError as error:
+        assert 'OCI object failed verification' in str(error)
+    else:
+        raise AssertionError('accepted a corrupt OCI layout layer')
     image(archive, [first, layer('.wh.strix-manager', b'')])
     assert extract().returncode != 0 and not result.exists()
     image(archive, [first, layer('.wh..wh..opq', b'')])

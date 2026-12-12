@@ -25,7 +25,7 @@ func TestQwen4StrataApproval(t *testing.T) {
 	p.Profile.Alias = "qwen4-handoff"
 	p.Profile.Settings = map[string]int64{"context": 2048, "parallel": 1, "memory_gib": 36}
 	exe, args, err := p.command()
-	if err != nil || exe != "/opt/strata/control/python/bin/python3.12" || !slices.Equal(args,
+	if err != nil || exe != "/opt/strata/control/python/bin/python3" || !slices.Equal(args,
 		[]string{"/opt/strata/launch-qwen4.py", "--credential-file", "/run/strix-api-key", "qwen4-handoff", "2048", "1", "mtp"}) {
 		t.Fatalf("unexpected Qwen4 launch: %s %v %v", exe, args, err)
 	}
@@ -90,9 +90,9 @@ func TestFlashNextStrataApproval(t *testing.T) {
 		return !strings.HasPrefix(file.Path, "pack/")
 	})
 	for _, path := range []string{
-		"Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
-		"Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf",
-		"Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf",
+		"Flash-Next-Finetune-IQ2-00001-of-00003.gguf",
+		"Flash-Next-Finetune-IQ2-00002-of-00003.gguf",
+		"Flash-Next-Finetune-IQ2-00003-of-00003.gguf",
 	} {
 		p.Model.Files = append(p.Model.Files, artifact{Path: path, Role: "weights"})
 	}
@@ -103,13 +103,17 @@ func TestFlashNextStrataApproval(t *testing.T) {
 	}
 	p.Profile.Settings["prefill_chunk"] = 512
 	entry, args, err := p.command()
-	if err != nil || entry != "/opt/strata/control/python/bin/python3.12" || len(args) < 7 || !slices.Equal(args[:7],
+	if err != nil || entry != "/opt/strata/control/python/bin/python3" || len(args) < 7 || !slices.Equal(args[:7],
 		[]string{"/opt/strata/launch-flash-next.py", "--credential-file", "/run/strix-api-key", "flash-next-test", "2048", "1", "off"}) {
 		t.Fatalf("unexpected Flash Next launch: %s %v %v", entry, args, err)
 	}
 	i := slices.Index(args, "--prefill")
 	if i == -1 || i+1 >= len(args) || args[i+1] != "512" {
 		t.Fatalf("prefill tuning did not reach the Flash Next launcher: %v", args)
+	}
+	i = slices.Index(args, "--weights")
+	if i == -1 || i+1 >= len(args) || args[i+1] != "Flash-Next-Finetune-IQ2-00001-of-00003.gguf" {
+		t.Fatalf("approved GGUF basename did not reach the Flash Next launcher: %v", args)
 	}
 	p.Profile.Settings["mtp"] = 1
 	if _, _, err := p.command(); err == nil {
@@ -201,6 +205,14 @@ func TestVllmUsesConfiguredROCmLabel(t *testing.T) {
 	spec, err := c.launchSpec(&p, "test")
 	if err != nil || !slices.Equal(spec.SELinuxOptions, []string{"type:" + confinedROCmType}) || !spec.NoNewPrivileges {
 		t.Fatalf("unexpected vLLM workload constraints: %v %v", spec.SELinuxOptions, err)
+	}
+	if !slices.Equal(spec.Entrypoint, []string{"/opt/venv/bin/python"}) {
+		t.Fatalf("unexpected legacy vLLM interpreter: %v", spec.Entrypoint)
+	}
+	p.Runtime.Capabilities = append(p.Runtime.Capabilities, "vllm_python314")
+	spec, err = c.launchSpec(&p, "test")
+	if err != nil || !slices.Equal(spec.Entrypoint, []string{"/usr/bin/python3.14"}) {
+		t.Fatalf("unexpected project vLLM interpreter: %v %v", spec.Entrypoint, err)
 	}
 }
 

@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import json
+from pathlib import Path
+import re
 import tarfile
 
 
@@ -10,26 +12,33 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def manifest_name(archive, console=True, builder=False):
+def manifest_name(archive, console=True, builder=False, reference=None):
+    def open_member(name):
+        if isinstance(archive, Path):
+            return (archive / name).open('rb')
+        return archive.extractfile(name)
+
     def read(name):
-        with archive.extractfile(name) as stream:
+        with open_member(name) as stream:
             return stream.read()
 
     index = json.loads(read('index.json'))
     [descriptor] = [d for d in index['manifests']
-                    if d['mediaType'] == 'application/vnd.oci.image.manifest.v1+json']
+                    if d['mediaType'] == 'application/vnd.oci.image.manifest.v1+json'
+                    and (reference is None or d.get('annotations', {}).get('org.opencontainers.image.ref.name') == reference)]
     def verify(ref, keep=False):
         algorithm, value = ref['digest'].split(':', 1)
-        if algorithm != 'sha256':
+        if algorithm != 'sha256' or not re.fullmatch('[a-f0-9]{64}', value):
             raise ValueError("unsupported digest")
-        with archive.extractfile(f'blobs/{algorithm}/{value}') as stream:
+        with open_member(f'blobs/{algorithm}/{value}') as stream:
             if keep:
                 payload = stream.read()
                 size, actual = len(payload), digest(payload)
             else:
-                size = archive.getmember(f'blobs/{algorithm}/{value}').size
+                size = 0
                 hasher = hashlib.sha256()
                 while chunk := stream.read(65536):
+                    size += len(chunk)
                     hasher.update(chunk)
                 actual = "sha256:" + hasher.hexdigest()
                 payload = None
@@ -54,10 +63,16 @@ def manifest_name(archive, console=True, builder=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('archive')
+    parser.add_argument('archive', type=Path, help='OCI archive or layout directory')
+    parser.add_argument('--ref', help='select the named image from the OCI index')
     kind = parser.add_mutually_exclusive_group()
     kind.add_argument('--runtime', action='store_true', help='verify a heavyweight runtime without the console size limit')
     kind.add_argument('--builder', action='store_true', help='verify a build-stage image without console user or size requirements')
     args = parser.parse_args()
-    with tarfile.open(args.archive, 'r:*') as source:
-        print(json.dumps(manifest_name(source, console=not (args.runtime or args.builder), builder=args.builder), indent=2))
+    options = {'console': not (args.runtime or args.builder), 'builder': args.builder, 'reference': args.ref}
+    if args.archive.is_dir():
+        report = manifest_name(args.archive, **options)
+    else:
+        with tarfile.open(args.archive, 'r:*') as source:
+            report = manifest_name(source, **options)
+    print(json.dumps(report, indent=2))

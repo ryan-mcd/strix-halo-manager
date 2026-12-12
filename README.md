@@ -38,13 +38,14 @@ Use `--demo` on both commands for a split simulation. The controller also accept
 
 ## Download the test images
 
-The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. After the Gitleaks check, it builds the Linux AMD64 manager, Podman driver, Kubernetes driver and Strata Qwen4 provider OCI archives. It verifies the packaged executables and runs the console API smoke test. Successful pushes to `main` publish the four test images to GitHub Container Registry.
+The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. After the Gitleaks check, it builds the Linux AMD64 manager, Podman driver, Kubernetes driver, shared Strata provider, and project vLLM image. It verifies the packaged executables and runs the console API smoke test. Successful pushes to `main` publish the test images to GitHub Container Registry.
 
 ```sh
 podman pull ghcr.io/ryan-mcd/strix-halo-manager:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-podman-driver:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-kubernetes-driver:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-strata:test
+podman pull ghcr.io/ryan-mcd/strix-halo-manager-vllm:test
 podman tag ghcr.io/ryan-mcd/strix-halo-manager:test localhost/strix-manager:test
 ```
 
@@ -64,6 +65,14 @@ podman load -i strix-strata.oci.tar        # Shared Strata provider on Strix Hal
 ```
 
 These are unsigned test builds. For deployment configuration, follow the [rootless Podman setup](docs/podman-poc.md) or the [Kubernetes split setup](docs/platform-drivers.md#kubernetes-deployment-and-acceptance).
+
+For vLLM, use the separate `strix-vllm-<commit>` artifact with the manager and drivers from the same commit. Its `approval.json` pins the default vLLM profile to the project-built GHCR image from that run. To use its local OCI layout instead, extract the artifact and load the image before installing `approval-local.json`. [vLLM runtime setup](docs/runtimes.md#vllm)
+
+```sh
+sha256sum -c SHA256SUMS
+image=$(podman pull --quiet "oci:$PWD/image:test")
+podman tag "$image" localhost/strix-manager/vllm-rocm:test
+```
 
 For the Qwen4 provider, prepare the pinned model pack, configure the runtime in the web console, and install the reviewed plan on Podman or Kubernetes. [Strata Qwen4 runtime setup](docs/runtimes.md#prepare-strata-qwen4-for-the-split-deployment) · [Hardware verification](docs/evidence/strata-qwen4-2026-12-10.md)
 

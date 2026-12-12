@@ -442,20 +442,8 @@ pub(crate) fn qwen4_strata_draft(model: &Model) -> Result<bool, &'static str> {
     Ok(draft)
 }
 
-pub(crate) fn flash_next_strata_draft(model: &Model) -> Result<bool, &'static str> {
+pub(crate) fn flash_next_strata_layout(model: &Model) -> Result<(&str, bool), &'static str> {
     const REQUIRED: &[(&str, FileRole)] = &[
-        (
-            "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf",
-            FileRole::Weights,
-        ),
-        (
-            "Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf",
-            FileRole::Weights,
-        ),
-        (
-            "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf",
-            FileRole::Weights,
-        ),
         ("pack/dense.bin", FileRole::Weights),
         ("pack/index.txt", FileRole::Config),
         ("pack/native_experts.txt", FileRole::Config),
@@ -466,6 +454,17 @@ pub(crate) fn flash_next_strata_draft(model: &Model) -> Result<bool, &'static st
         ("pack/tokenizer/chat_template.jinja", FileRole::Tokenizer),
     ];
     const DRAFT: &[&str] = &["draft/dense.bin", "draft/dense.txt", "draft/experts.bin"];
+    let mut ggufs: Vec<_> = model
+        .files
+        .iter()
+        .filter_map(|file| {
+            (file.role == FileRole::Weights
+                && !file.path.contains('/')
+                && file.path.ends_with(".gguf"))
+            .then_some(file.path.as_str())
+        })
+        .collect();
+    ggufs.sort_unstable();
     let draft = model.files.iter().any(|file| file.role == FileRole::Draft);
     let has = |path: &str, role: &FileRole| {
         model
@@ -474,9 +473,10 @@ pub(crate) fn flash_next_strata_draft(model: &Model) -> Result<bool, &'static st
             .any(|file| file.path == path && &file.role == role)
     };
     let allowed = |file: &crate::domain::ArtifactFile| {
-        REQUIRED
-            .iter()
-            .any(|(path, role)| *path == file.path && role == &file.role)
+        ggufs.binary_search(&file.path.as_str()).is_ok()
+            || REQUIRED
+                .iter()
+                .any(|(path, role)| *path == file.path && role == &file.role)
             || matches!(
                 (file.path.as_str(), &file.role),
                 ("pack/hadamard.txt", FileRole::Config)
@@ -489,13 +489,14 @@ pub(crate) fn flash_next_strata_draft(model: &Model) -> Result<bool, &'static st
     };
     if model.format != Format::StrataFlashNextPackV1
         || model.source != Source::Offline
+        || !crate::hub::complete_gguf_paths(&ggufs)
         || !REQUIRED.iter().all(|(path, role)| has(path, role))
         || (draft && !DRAFT.iter().all(|path| has(path, &FileRole::Draft)))
         || !model.files.iter().all(allowed)
     {
         return Err("unsupported_strata_flash_next_layout");
     }
-    Ok(draft)
+    Ok((ggufs[0], draft))
 }
 
 fn validate_layout(model: &Model) -> Result<(), &'static str> {
@@ -583,7 +584,7 @@ fn validate_layout(model: &Model) -> Result<(), &'static str> {
             }
         }
         Format::StrataFlashNextPackV1 => {
-            flash_next_strata_draft(model)?;
+            flash_next_strata_layout(model)?;
         }
         Format::StrataQwen4PackV1 => {
             qwen4_strata_draft(model)?;

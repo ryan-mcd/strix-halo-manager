@@ -6,7 +6,7 @@ mkdir -p "$output"
 output="$(cd "$output" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
-recipe="$root/runtimes/vllm"
+recipe="$root/runtimes/vllm/remediation"
 base="$(awk '$1 == "FROM" { print $2; exit }' "$recipe/Containerfile")"
 engine="${STRIX_CONTAINER_ENGINE:-docker}"
 mount_options=rw

@@ -8,6 +8,34 @@ import sys
 import tempfile
 from pathlib import Path
 
+DEFAULT_WEIGHTS = 'Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf'
+
+
+def native_paths(filename):
+    sys.path.insert(0, '/opt/strata/control/tools')
+    from gguf_reader import GGUFFile
+
+    weights = Path('/models') / filename
+    split = re.fullmatch(r'(.+)-00001-of-([0-9]{5})\.gguf', filename)
+    paths = [weights]
+    if split:
+        prefix, total = split.groups()
+        if not 2 <= int(total) <= 128:
+            raise ValueError('unsupported Flash Next shard count')
+        paths = [weights.with_name(f'{prefix}-{index:05d}-of-{total}.gguf')
+                 for index in range(1, int(total) + 1)]
+    elif '-of-' in filename:
+        raise ValueError('expected the first Flash Next GGUF shard')
+
+    headers = [GGUFFile(path) for path in paths]
+    if headers[0].metadata.get('general.architecture') != 'qwen4exp':
+        raise ValueError('expected a Flash Next qwen4exp GGUF')
+    ple = [path for path, header in zip(paths, headers)
+           if any(tensor.name == 'per_layer_token_embd.weight' for tensor in header.tensors)]
+    if len(ple) != 1:
+        raise ValueError('expected exactly one Flash Next PLE table')
+    return str(weights), str(ple[0])
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -17,6 +45,7 @@ def main():
     parser.add_argument('context', type=int, choices=range(512, 131_073), metavar='512..131072')
     parser.add_argument('parallel', type=int, choices=range(1, 9))
     parser.add_argument('drafting', choices=('off', 'mtp'))
+    parser.add_argument('--weights', default=DEFAULT_WEIGHTS)
     parser.add_argument('--prefill', default='auto')
     parser.add_argument('--expert-cache', default='auto')
     parser.add_argument('--kv', choices=('fp16', 'int8', 'q4_0', 'k8v4'))
@@ -26,6 +55,8 @@ def main():
     profile = parser.parse_args()
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', profile.alias):
         parser.error('invalid model alias')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.gguf', profile.weights):
+        parser.error('expected an approved GGUF basename')
     for name, value, limit in (
         ('prefill', profile.prefill, 32768), ('expert cache', profile.expert_cache, 24576),
     ):
@@ -40,10 +71,13 @@ def main():
     os.environ['STRATA_API_KEY'] = token
 
     engine = '/opt/strata/flash-next'
-    shards = '/models/Qwen3.8-Flash-Next-UD-IQ2_XS'
+    try:
+        weights, ple = native_paths(profile.weights)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     args = [
-        '--pack', '/models/pack', '--native', f'{shards}-00001-of-00003.gguf',
-        '--ple-gguf', f'{shards}-00003-of-00003.gguf',
+        '--pack', '/models/pack', '--native', weights,
+        '--ple-gguf', ple,
         '--expert-profile', '/opt/strata/control/data/expert-profile.bin',
         '--max-context', str(profile.context), '--prefill', profile.prefill,
         '--expert-cache', profile.expert_cache, '--ple-io', profile.ple_io,

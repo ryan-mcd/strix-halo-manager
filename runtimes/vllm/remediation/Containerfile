@@ -1,0 +1,19 @@
+FROM docker.io/kyuz0/vllm-therock-gfx1151@sha256:f8a7433d662b37b200ca19996d4013288071341ad514e66de69ea4871cfa3966
+
+ARG OPENCV_SHA256
+USER 0
+RUN sed -i -e 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && \
+    apt-get -S 20261202T180000Z update && \
+    apt-get -S 20261202T180000Z install -y --no-install-recommends \
+        apt=2.8.4ubuntu0.1 libapt-pkg6.0t64=2.8.4ubuntu0.1 linux-libc-dev=6.8.0-151.151 && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN --network=none --mount=type=bind,source=inputs,target=/inputs,readonly \
+    --mount=type=bind,source=patch-environment.py,target=/patch-environment.py,readonly \
+    /opt/venv/bin/python /patch-environment.py "$OPENCV_SHA256"
+
+RUN --network=none /opt/venv/bin/python -c 'import cv2, torch, vllm; assert torch.version.hip'
+
+LABEL org.opencontainers.image.title="Strix Manager vLLM single-host qualification image"
+USER 65532:65532
+ENTRYPOINT ["/opt/venv/bin/python", "-m", "vllm.entrypoints.openai.api_server"]

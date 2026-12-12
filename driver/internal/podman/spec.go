@@ -60,7 +60,11 @@ func (p *plan) command() (string, []string, error) {
 			"--host", "0.0.0.0", "--port", "8080", "--max-model-len", ctx,
 			"--max-num-seqs", strconv.FormatInt(parallel, 10), "--tensor-parallel-size", "1",
 			"--gpu-memory-utilization", fmt.Sprintf("0.%02d", gpu), "--load-format", "safetensors"}, false)
-		return "/opt/venv/bin/python", args, err
+		entry := "/opt/venv/bin/python"
+		if slices.Contains(p.Runtime.Capabilities, "vllm_python314") {
+			entry = "/usr/bin/python3.14"
+		}
+		return entry, args, err
 	case "strata_hip_v1":
 		return p.strataCommand(ctx, alias)
 	case "strata_flash_next_hip_v1":
@@ -68,17 +72,25 @@ func (p *plan) command() (string, []string, error) {
 	case "strata_qwen4_hip_v1":
 		return p.strataQwen4Command(ctx, alias)
 	case "strata_inkling_hip_v1":
-		const weights = "Inkling-2-Mini-UD-Q8_K_XL.gguf"
-		if context > 32_768 || p.Runtime.Target != "gfx1151" || p.Model.Format != "gguf" || p.Model.Source.Kind != "hugging_face" ||
-			p.Model.Source.Repo != "unsloth/Inkling-2-Mini-GGUF" || p.Model.Source.First != weights ||
-			len(p.Model.Files) != 1 || p.Model.Files[0].Path != weights || p.Model.Files[0].Role != "weights" ||
+		if context > 32_768 || p.Runtime.Target != "gfx1151" || p.Model.Format != "gguf" ||
+			len(p.Model.Files) != 1 || p.Model.Files[0].Role != "weights" ||
 			p.Profile.Settings["memory_gib"] < 36 || p.Profile.Settings["memory_gib"] > 124 {
 			return "", nil, errors.New("unsupported Inkling Strata settings")
 		}
-		args, err := p.tune([]string{
+		weights := p.Model.Files[0].Path
+		if strings.Contains(weights, "/") || strings.Contains(weights, "-of-") || !strings.HasSuffix(weights, ".gguf") ||
+			p.Model.Source.Kind == "hugging_face" && p.Model.Source.First != weights {
+			return "", nil, errors.New("unsupported Inkling Strata layout")
+		}
+		args := []string{
 			"/opt/strata/launch-inkling.py", "--credential-file", qwen4ProviderKey, alias, ctx,
-		}, false)
-		return "/opt/strata/control/python/bin/python3.12", args, err
+		}
+		if weights != "Inkling-2-Mini-UD-Q8_K_XL.gguf" ||
+			p.Model.Files[0].Digest != "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68" {
+			args = append(args, "--weights", weights)
+		}
+		args, err := p.tune(args, false)
+		return "/opt/strata/control/python/bin/python3", args, err
 	default:
 		return "", nil, errors.New("unsupported Podman runtime adapter")
 	}
@@ -237,9 +249,6 @@ func (p *plan) strataFlashNextCommand(ctx, alias string) (string, []string, erro
 		return "", nil, errors.New("unsupported Flash Next Strata settings")
 	}
 	required := map[string]string{
-		"Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf": "weights",
-		"Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf": "weights",
-		"Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf": "weights",
 		"pack/dense.bin": "weights", "pack/index.txt": "config", "pack/native_experts.txt": "config",
 		"pack/tokenizer/vocab.json": "tokenizer", "pack/tokenizer/merges.txt": "tokenizer",
 		"pack/tokenizer/token_type.json": "tokenizer", "pack/tokenizer/tokenizer.json": "tokenizer",
@@ -247,6 +256,7 @@ func (p *plan) strataFlashNextCommand(ctx, alias string) (string, []string, erro
 	}
 	draft := map[string]struct{}{"draft/dense.bin": {}, "draft/dense.txt": {}, "draft/experts.bin": {}}
 	hasDraft := false
+	var ggufs []string
 	for _, file := range p.Model.Files {
 		if role, expected := required[file.Path]; expected && role == file.Role {
 			delete(required, file.Path)
@@ -258,6 +268,8 @@ func (p *plan) strataFlashNextCommand(ctx, alias string) (string, []string, erro
 			continue
 		}
 		switch {
+		case file.Role == "weights" && !strings.Contains(file.Path, "/") && strings.HasSuffix(file.Path, ".gguf"):
+			ggufs = append(ggufs, file.Path)
 		case file.Path == "pack/hadamard.txt" && file.Role == "config":
 		case (file.Path == "draft/draft_vocab.bin" || file.Path == "draft/experts.txt") && file.Role == "draft":
 			hasDraft = true
@@ -265,16 +277,34 @@ func (p *plan) strataFlashNextCommand(ctx, alias string) (string, []string, erro
 			return "", nil, errors.New("unsupported Flash Next Strata layout")
 		}
 	}
-	if len(required) != 0 || hasDraft && len(draft) != 0 {
+	if len(required) != 0 || hasDraft && len(draft) != 0 || len(ggufs) == 0 || len(ggufs) > 128 {
 		return "", nil, errors.New("incomplete Flash Next Strata layout")
+	}
+	slices.Sort(ggufs)
+	if len(ggufs) == 1 {
+		if strings.Contains(ggufs[0], "-of-") {
+			return "", nil, errors.New("incomplete Flash Next GGUF shards")
+		}
+	} else {
+		first := fmt.Sprintf("-00001-of-%05d.gguf", len(ggufs))
+		stem, ok := strings.CutSuffix(ggufs[0], first)
+		for index, name := range ggufs {
+			if !ok || stem == "" || name != fmt.Sprintf("%s-%05d-of-%05d.gguf", stem, index+1, len(ggufs)) {
+				return "", nil, errors.New("incomplete Flash Next GGUF shards")
+			}
+		}
 	}
 	drafting, err := p.strataDrafting(hasDraft)
 	if err != nil {
 		return "", nil, err
 	}
-	args, err := p.tune([]string{"/opt/strata/launch-flash-next.py", "--credential-file", qwen4ProviderKey,
-		alias, ctx, strconv.FormatInt(parallel, 10), drafting}, drafting == "mtp")
-	return "/opt/strata/control/python/bin/python3.12", args, err
+	args := []string{"/opt/strata/launch-flash-next.py", "--credential-file", qwen4ProviderKey,
+		alias, ctx, strconv.FormatInt(parallel, 10), drafting}
+	if ggufs[0] != "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf" {
+		args = append(args, "--weights", ggufs[0])
+	}
+	args, err = p.tune(args, drafting == "mtp")
+	return "/opt/strata/control/python/bin/python3", args, err
 }
 
 func (p *plan) strataQwen4Command(ctx, alias string) (string, []string, error) {
@@ -318,7 +348,7 @@ func (p *plan) strataQwen4Command(ctx, alias string) (string, []string, error) {
 		"/opt/strata/launch-qwen4.py", "--credential-file", qwen4ProviderKey,
 		alias, ctx, strconv.FormatInt(parallel, 10), drafting,
 	}, drafting == "mtp")
-	return "/opt/strata/control/python/bin/python3.12", args, err
+	return "/opt/strata/control/python/bin/python3", args, err
 }
 
 func (p *plan) strataDrafting(hasDraft bool) (string, error) {

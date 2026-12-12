@@ -22,5 +22,6 @@ updates:
       - /
       - /runtimes/strata
       - /runtimes/vllm
+      - /runtimes/vllm/remediation
     schedule:
       interval: weekly

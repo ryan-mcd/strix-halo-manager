@@ -102,3 +102,47 @@ jobs:
       - name: Remove builder
         if: always()
         run: docker buildx rm strix-test || true
+
+  vllm:
+    needs: secret-scan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - name: Build the project vLLM image and deployment defaults
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          umoci="$RUNNER_TEMP/umoci"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
+            https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.amd64 -o "$umoci"
+          printf '%s  %s\n' b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71 "$umoci" | sha256sum --check
+          chmod +x "$umoci"
+          PATH="$RUNNER_TEMP:$PATH" bash scripts/build-vllm-provider.sh out/vllm
+          digest="$(jq -er .digest out/vllm/manifest.json)"
+          version="$(cat out/vllm/version.txt)"
+          python3 scripts/render-vllm-approval.py --version "$version" "ghcr.io/${GITHUB_REPOSITORY,,}-vllm@$digest" > out/vllm/approval.json
+          python3 scripts/render-vllm-approval.py --version "$version" "localhost/strix-manager/vllm-rocm@$digest" > out/vllm/approval-local.json
+          (set -o pipefail; cd out/vllm && \
+            find image -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && \
+            sha256sum manifest.json version.txt approval.json approval-local.json >> SHA256SUMS)
+          echo "vLLM: $digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the project vLLM image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-vllm:test"
+          skopeo copy --preserve-digests oci:out/vllm/image:test "docker://$image"
+          test "$(jq -er .digest out/vllm/manifest.json)" = "$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://$image")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: strix-vllm-${{ github.sha }}
+          path: out/vllm/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

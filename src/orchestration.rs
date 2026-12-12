@@ -201,7 +201,18 @@ pub fn runtime_command(
             ]));
             tune(&mut args)?;
             Ok(RuntimeCommand {
-                entrypoint: strings(&["/opt/venv/bin/python"]),
+                entrypoint: strings(&[
+                    if plan
+                        .runtime
+                        .capabilities
+                        .iter()
+                        .any(|value| value == "vllm_python314")
+                    {
+                        "/usr/bin/python3.14"
+                    } else {
+                        "/opt/venv/bin/python"
+                    },
+                ]),
                 args,
                 strata_config: None,
             })
@@ -250,10 +261,8 @@ pub fn runtime_command(
             if plan.runtime.target != "gfx1151" {
                 return Err("unsupported_runtime_settings");
             }
-            let draft = domain::strata_mtp(
-                &plan.profile.settings,
-                crate::artifacts::flash_next_strata_draft(&plan.model)?,
-            )?;
+            let (weights, has_draft) = crate::artifacts::flash_next_strata_layout(&plan.model)?;
+            let draft = domain::strata_mtp(&plan.profile.settings, has_draft)?;
             let mut args = strings(&[
                 "/opt/strata/launch-flash-next.py",
                 &alias,
@@ -261,9 +270,12 @@ pub fn runtime_command(
                 &parallel,
                 if draft { "mtp" } else { "off" },
             ]);
+            if weights != "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf" {
+                args.extend(strings(&["--weights", weights]));
+            }
             tune(&mut args)?;
             Ok(RuntimeCommand {
-                entrypoint: strings(&["/opt/strata/control/python/bin/python3.12"]),
+                entrypoint: strings(&["/opt/strata/control/python/bin/python3"]),
                 args,
                 strata_config: None,
             })
@@ -285,28 +297,35 @@ pub fn runtime_command(
             ]);
             tune(&mut args)?;
             Ok(RuntimeCommand {
-                entrypoint: strings(&["/opt/strata/control/python/bin/python3.12"]),
+                entrypoint: strings(&["/opt/strata/control/python/bin/python3"]),
                 args,
                 strata_config: None,
             })
         }
         Adapter::StrataInklingHipV1 => {
-            const WEIGHTS: &str = "Inkling-2-Mini-UD-Q8_K_XL.gguf";
             setting("context", 512, 32_768)?;
             setting("memory_gib", 36, 124)?;
+            let [file] = plan.model.files.as_slice() else {
+                return Err("unsupported_runtime_settings");
+            };
             if plan.runtime.target != "gfx1151"
                 || plan.model.format != domain::Format::Gguf
-                || !matches!(&plan.model.source, domain::Source::HuggingFace { repo, first, .. }
-                    if repo == "unsloth/Inkling-2-Mini-GGUF" && first == WEIGHTS)
-                || !matches!(plan.model.files.as_slice(), [file]
-                    if file.path == WEIGHTS && file.role == FileRole::Weights)
+                || file.role != FileRole::Weights
+                || file.path.contains('/')
+                || !crate::hub::complete_gguf_paths(&[&file.path])
+                || matches!(&plan.model.source, domain::Source::HuggingFace { first, .. } if first != &file.path)
             {
                 return Err("unsupported_runtime_settings");
             }
             let mut args = strings(&["/opt/strata/launch-inkling.py", &alias, &context]);
+            if file.path != "Inkling-2-Mini-UD-Q8_K_XL.gguf"
+                || file.digest != "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"
+            {
+                args.extend(strings(&["--weights", &file.path]));
+            }
             tune(&mut args)?;
             Ok(RuntimeCommand {
-                entrypoint: strings(&["/opt/strata/control/python/bin/python3.12"]),
+                entrypoint: strings(&["/opt/strata/control/python/bin/python3"]),
                 args,
                 strata_config: None,
             })
@@ -430,6 +449,28 @@ mod tests {
     }
 
     #[test]
+    fn vllm_project_image_selects_python314() {
+        let mut plan = ApprovedPlan {
+            model: serde_json::from_str(include_str!("../deploy/vllm.model.example.json")).unwrap(),
+            runtime: serde_json::from_str(include_str!("../deploy/vllm.runtime.example.json"))
+                .unwrap(),
+            profile: serde_json::from_str(include_str!("../deploy/vllm.profile.example.json"))
+                .unwrap(),
+        };
+        for (capability, interpreter) in [
+            (None, "/opt/venv/bin/python"),
+            (Some("vllm_python314"), "/usr/bin/python3.14"),
+        ] {
+            if let Some(capability) = capability {
+                plan.runtime.capabilities.push(capability.into());
+            }
+            let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+            let command = runtime_command(&policy, &plan).unwrap();
+            assert_eq!(command.entrypoint, [interpreter]);
+        }
+    }
+
+    #[test]
     fn flash_next_requires_every_shard_and_routes_tuning_to_its_hip_launcher() {
         use crate::domain::{ArtifactFile, FileRole};
 
@@ -442,7 +483,7 @@ mod tests {
             .retain(|file| file.path.starts_with("pack/"));
         for shard in 1..=3 {
             plan.model.files.push(ArtifactFile {
-                path: format!("Qwen3.8-Flash-Next-UD-IQ2_XS-{shard:05}-of-00003.gguf"),
+                path: format!("Flash-Next-Finetune-IQ2-{shard:05}-of-00003.gguf"),
                 bytes: 1,
                 digest: "a".repeat(64),
                 role: FileRole::Weights,
@@ -465,10 +506,15 @@ mod tests {
         let command = runtime_command(&policy, &plan).unwrap();
         assert_eq!(
             command.entrypoint,
-            ["/opt/strata/control/python/bin/python3.12"]
+            ["/opt/strata/control/python/bin/python3"]
         );
         assert_eq!(command.args[0], "/opt/strata/launch-flash-next.py");
         assert_eq!(command.args[4], "off");
+        assert!(
+            command.args.windows(2).any(|args| {
+                args == ["--weights", "Flash-Next-Finetune-IQ2-00001-of-00003.gguf"]
+            })
+        );
         assert!(
             command
                 .args
@@ -479,7 +525,7 @@ mod tests {
 
         plan.model.files.pop();
         assert_eq!(
-            crate::artifacts::flash_next_strata_draft(&plan.model),
+            crate::artifacts::flash_next_strata_layout(&plan.model),
             Err("unsupported_strata_flash_next_layout")
         );
     }
@@ -578,7 +624,7 @@ mod tests {
         let command = runtime_command(&policy, &plan).unwrap();
         assert_eq!(
             command.entrypoint,
-            ["/opt/strata/control/python/bin/python3.12"]
+            ["/opt/strata/control/python/bin/python3"]
         );
         assert_eq!(command.args[0], "/opt/strata/launch-qwen4.py");
         assert_eq!(command.args.last().unwrap(), "mtp");

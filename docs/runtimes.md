@@ -43,7 +43,7 @@ STRATA_CONTROL_INSTALL=1 STRATA_INSTALL_DIR="$work/strata-install" \
   STRATA_COMPONENTS_DIR="$work/components" \
   XDG_CONFIG_HOME="$work/config" \
   XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state" \
-  "$work/control/python/bin/python3.12" "$work/control/setup.py" \
+  "$work/control/python/bin/python3" "$work/control/setup.py" \
   --setup --yes --no-start --backend hip --family qwen4-35b-a3b \
   --model UD-Q8_K_XL --context 2048 --mtp on --drafter mtp --data-dir "$prepared"
 ```
@@ -162,6 +162,18 @@ Use the resulting `approval.json` and `offline/` directory with the Podman or Ku
 
 The pinned binary also accepts `--kv-resident` and `--kv-grow` for KV placement, `--ple-row-cache` and `--ple-inflight` for SSD-backed PLE, `--pool-workers` and `--pool-affinity` for CPU expert work, and `--expert-cache-per-layer` for distributing expert slots. `--prompt-cache` and `--short-read` change how it handles repeated or short prompts. Flash Next also has a DFlash2 mode that takes a separate draft model pack. [Runtime definition](../fixtures/strata-flash-next.runtime.json) · [Option definitions](../driver/internal/runtimeoptions/options.json)
 
+## Choosing models for the shared Strata image
+
+Each launcher selects the engine for its architecture, reads the serving credential, and maps the approved files and runtime settings into the API server configuration. The launchers are shared across compatible checkpoints, including fine-tunes that use the same architecture and file format. Approve each model's exact files and digests, and qualify inference for its model and engine pairing.
+
+| Engine | What the approved bundle supplies |
+| --- | --- |
+| Qwen4 | The normalized Qwen4 pack with its tokenizer, PLE table and expert profile. The engine targets the Qwen4 Lite geometry. |
+| Inkling | One Inkling 2 GGUF. The pinned reference model can use the bundled tokenizer. Other approved checkpoints supply tokenizer metadata and their own chat template in the GGUF. |
+| Flash Next | A single GGUF or a complete, consistently named shard sequence and the matching native pack. The launcher locates the PLE table from the GGUF headers. The packaged engine and expert profile target Flash Next geometry. |
+
+The shared image uses Python 3.14 for serving and pack tooling. The separate upstream Control distribution retains its own interpreter for the installer example above.
+
 ## Legacy uCore runtime adapters
 
 The browser and broker use exact versioned model, runtime and profile manifests. The serving account renders one systemd/Quadlet slot named `ai-box-llama.service` for all three adapters. The existing unit name keeps the terminal tools and the boot target compatible. Bifrost remains the inference endpoint and talks to the authenticated backend on loopback port 8080. The serving API key stays in a serving-account secret mount. The fixed vLLM and Strata launchers read it at startup.
@@ -184,7 +196,13 @@ For an offline model with sidecars, use the `draft` role for one compatible stan
 
 The serving RPC selects only the approved files at the pinned Hub commit. It compares metadata and publisher LFS hashes, verifies an exact file inventory and every SHA-256 locally, and atomically publishes the verified directory. The adapter rejects pickle checkpoints, arbitrary Python modules, remote-code mappings, unchecked shard references and symlinks. The separate read-only model mount uses the pinned toolbox's `/opt/venv/bin/python`, vLLM's OpenAI module and safetensors-only mode. Compiler/cache files live in a serving-owned directory per runtime digest. HF and Transformers run offline when the server is active.
 
-Use Library to import [the pinned model](../deploy/vllm.model.example.json). Use the exact [approved profile](../deploy/vllm.profile.example.json) in Run a model. Values for context, parallelism and GPU-visible memory are typed and bounded. The fixed runtime service memory and the GPU-visible allocation share one physical pool. The example GPU percentage needs measurement on the target.
+Use the project-built Python 3.14 vLLM image and its digest-bound `approval.json` from the `strix-vllm-<commit>` CI artifact. For an isolated deployment using its local OCI layout, use `approval-local.json`. These approval files include the SmolLM2 reference model and the default vLLM runtime and profile. Install the approval, then use **Library** to import the model and **Run a model** to activate it. The pinned upstream image in the legacy examples remains available for existing configurations. [CI test images](../README.md#download-the-test-images)
+
+The default image uses vLLM's ROCm 10.1 base and runs as UID 65532. CI verifies and assembles the OCI layout without unpacking the GPU libraries. The earlier Kyuz0-based Python 3.12 remediation recipe remains available for legacy qualification. [Default build](../scripts/build-vllm-provider.sh) · [Legacy remediation](vllm-remediation.md)
+
+On the Framework Desktop, the local OCI build with manifest `sha256:8b97e9352c598afcc1e17c7960cae6ff9591dfe18f792df130231e456794e704` ran vLLM 0.35.0 on Python 3.14.10. Podman imported that same digest. The confined non-root container served an authenticated SmolLM2 chat completion on the Radeon 8060S with the engine's normal compilation settings.
+
+The same vLLM launcher serves other approved, compatible safetensors snapshots from the mounted model directory. Each snapshot supplies its configuration and tokenizer. Values for context, parallelism and GPU-visible memory are typed and bounded. The fixed runtime service memory and the GPU-visible allocation share one physical pool.
 
 vLLM's `/health` can return an empty HTTP 200. The broker also requires the exact served alias under authenticated `/v1/models`. Counters are read from `/metrics`. Overview computes latency means for TTFT, inter-token gaps and end-to-end latency from matching histogram count and sum deltas. Each mean includes its sample count and observation interval. The benchmark records streamed token usage and client-observed latency. Request-level prefill/decode speeds are unavailable unless the runtime supplies timing fields in that response. [Toolbox source at the image revision](https://github.com/kyuz0/amd-strix-halo-vllm-toolboxes/tree/d72470e180c14549b8f9fbbb4e84db31a76e18a9) · [vLLM metrics](https://docs.vllm.ai/en/latest/features/per_request_metrics/)
 

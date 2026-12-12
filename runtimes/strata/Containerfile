@@ -1,14 +1,23 @@
+FROM docker.io/library/python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS python
 FROM docker.io/library/ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
+COPY --from=python /usr/local/ /usr/local/
+COPY --from=python /usr/lib/x86_64-linux-gnu/libffi.so.8* /usr/lib/x86_64-linux-gnu/libgdbm.so.6* /usr/lib/x86_64-linux-gnu/libreadline.so.8* /usr/lib/x86_64-linux-gnu/libsqlite3.so.0* /usr/local/lib/
+RUN ldconfig
+ENV PYTHONPATH=/opt/strata/python-deps
 
 FROM base AS unpack
-COPY control.tar.gz qwen4-hip.tar.gz inkling-hip.tar.gz flash-next-hip.tar.gz tokenizer.json chat_template.jinja SHA256SUMS /tmp/strata/
+COPY control.tar.gz qwen4-hip.tar.gz inkling-hip.tar.gz flash-next-hip.tar.gz tokenizer.json chat_template.jinja *.whl SHA256SUMS /tmp/strata/
 RUN cd /tmp/strata && sha256sum -c SHA256SUMS \
  && mkdir -p /opt/strata/control /opt/strata/qwen4 /opt/strata/inkling /opt/strata/flash-next /opt/strata/tokenizer \
  && tar -xzf control.tar.gz --no-same-owner -C /opt/strata/control \
  && tar -xzf qwen4-hip.tar.gz --no-same-owner -C /opt/strata/qwen4 \
  && tar -xzf inkling-hip.tar.gz --no-same-owner -C /opt/strata/inkling \
  && tar -xzf flash-next-hip.tar.gz --no-same-owner -C /opt/strata/flash-next \
- && /opt/strata/control/python/bin/python3.12 /opt/strata/control/tools/inkling_tokenizer.py \
+ && python3 -m pip install --no-index --no-deps --no-cache-dir --target /opt/strata/python-deps /tmp/strata/*.whl \
+ && rm -rf /opt/strata/control/python \
+ && mkdir -p /opt/strata/control/python/bin \
+ && ln -s /usr/local/bin/python3 /opt/strata/control/python/bin/python3 \
+ && python3 /opt/strata/control/tools/inkling_tokenizer.py \
     --hf-json /tmp/strata/tokenizer.json --template /tmp/strata/chat_template.jinja --out /opt/strata/tokenizer
 
 FROM base
@@ -21,7 +30,8 @@ RUN test "$(cat /opt/strata/control/VERSION)" = 0.1.78 \
  && test -x /opt/strata/inkling/strata-inkling \
  && test -x /opt/strata/flash-next/strata \
  && test -r /opt/strata/tokenizer/vocab.json \
- && /opt/strata/control/python/bin/python3.12 /opt/strata/control/serve/server.py --help > /dev/null
+ && /opt/strata/control/python/bin/python3 -c 'import jinja2, numpy, regex, sys; assert sys.version_info[:2] == (3, 14)' \
+ && /opt/strata/control/python/bin/python3 /opt/strata/control/serve/server.py --help > /dev/null
 RUN --mount=type=bind,source=probe-strata-image.py,target=/tmp/probe-strata-image.py \
-    /opt/strata/control/python/bin/python3.12 /tmp/probe-strata-image.py --unified
-ENTRYPOINT ["/opt/strata/control/python/bin/python3.12"]
+    /opt/strata/control/python/bin/python3 /tmp/probe-strata-image.py --unified
+ENTRYPOINT ["/opt/strata/control/python/bin/python3"]

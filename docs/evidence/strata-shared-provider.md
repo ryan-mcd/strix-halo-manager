@@ -24,3 +24,9 @@ On the Framework Desktop's Radeon 8060S (`gfx1151`), Chromium selected **Verify 
 | Apply the default profile | `auto` | `322adbbb1f5c` | `dd25b481-c129-48e9-8472-2cc4eee9acb1` |
 | Apply the 512-token value | `512` | `1d43d77ee806` | `dbc652e4-6838-40ac-86f6-204c266a97ad` |
 | Restart the active runtime | `512` | `9e0c0d32221a` | `2e660321-9500-4d7f-a5d0-1849c6ed8c50` |
+
+## Python 3.14 and compatible filenames
+
+The Python 3.14.11 image passed the packaged API smoke test and authenticated GPU inference on the Framework Desktop under confined rootless Podman. Qwen4 ran with MTP enabled. Inkling used a renamed GGUF and extracted its tokenizer and chat template from that file. Flash Next used renamed shards and a freshly prepared native pack, located the PLE table from the shard headers, and ran with prefill set to 512. All three answered `42` for `17 + 25`. The renamed fixtures retained the original weights. [Launcher compatibility](../runtimes.md#choosing-models-for-the-shared-strata-image)
+
+An isolated Kubernetes Pod also served Inkling on Python 3.14.11. It used the AMD device plugin, the same non-root UID and GID as the managed provider, and a verified read-only GGUF. It extracted the checkpoint tokenizer, loaded the HIP library, and returned `42` through the authenticated API.

@@ -1,8 +1,10 @@
 # vLLM single-host remediation build
 
+This is the legacy Kyuz0-based build. The project's default vLLM image now uses the separate Python 3.14 ROCm provider built by CI. [Default vLLM runtime setup](runtimes.md#vllm)
+
 This build starts from the pinned gfx1151 toolbox used by the vLLM adapter. It installs the fixed Ubuntu APT packages and updated kernel headers from the December 2, 2026 signed Ubuntu snapshot. It builds OpenCV 5.1.0.95 with still-image modules and without FFmpeg or GStreamer. The newer published wheel still bundled FFmpeg 9.0.2, while two Critical findings list 9.1 as the fixed version. The build removes Ray and Mooncake, which provide distributed execution or remote transfers outside the console's single-host profile. It replaces the vulnerable setuptools-vendored copies of `jaraco.context` and `wheel` with fixed environment packages and updates `dnspython`. [Runtime security evidence](runtime-evidence.md) · [Ubuntu Snapshot Service](https://snapshot.ubuntu.com/) · [OpenCV wheel build instructions](https://github.com/opencv/opencv-python)
 
-Build on a machine with Docker Buildx or rootless Podman and Linux AMD64 execution. The script checks the published SHA-256 values for every source and wheel it downloads. The OpenCV compiler runs offline. The resulting local wheel's hash is checked again in the final image build and written alongside the archive. The image omits model weights. [Build script](../scripts/build-vllm-remediation.sh) · [Pinned build inputs](../runtimes/vllm/inputs.tsv) · [Containerfile](../runtimes/vllm/Containerfile)
+Build on a machine with Docker Buildx or rootless Podman and Linux AMD64 execution. The script checks the published SHA-256 values for every source and wheel it downloads. The OpenCV compiler runs offline. The resulting local wheel's hash is checked again in the final image build and written alongside the archive. The image omits model weights. [Build script](../scripts/build-vllm-remediation.sh) · [Pinned build inputs](../runtimes/vllm/remediation/inputs.tsv) · [Containerfile](../runtimes/vllm/remediation/Containerfile)
 
 ```sh
 bash scripts/build-vllm-remediation.sh out/vllm-remediation
@@ -11,7 +13,7 @@ cat out/vllm-remediation/manifest.json
 
 Set `STRIX_CONTAINER_ENGINE=podman` to use Podman on uCore.
 
-The candidate profile supports single-host text or qualified still-image workloads. The console uses the fixed vLLM launcher and safetensors loader with the serving account’s GPU access. The upstream package metadata still declares Mooncake, which produces one expected dependency-check finding. The baseline FlashAttention/Triton version mismatch also remains visible. Run a fresh scan and qualify the actual model and runtime on gfx1151 before admittance. [Dependency verification](../runtimes/vllm/patch-environment.py)
+The candidate profile supports single-host text or qualified still-image workloads. The console uses the fixed vLLM launcher and safetensors loader with the serving account’s GPU access. The upstream package metadata still declares Mooncake, which produces one expected dependency-check finding. The baseline FlashAttention/Triton version mismatch also remains visible. Run a fresh scan and qualify the actual model and runtime on gfx1151 before admittance. [Dependency verification](../runtimes/vllm/remediation/patch-environment.py)
 
 For an isolated qualification deployment, load the archive into the serving account's rootless image store. Use the exact `localhost/strix-manager/vllm-rocm@sha256:<digest>` reference in the administrator-owned approval and catalog. Assign a new immutable runtime revision and bind it to the exact model and profile. The host checks the locally stored digest and starts the image without a pull. This preserves the existing GPU mounts and rootless launch policy. [Local vLLM host patch](../host/0006-strix-local-vllm-image.patch) · [Podman load](https://docs.podman.io/en/latest/markdown/podman-load.1.html)
 
