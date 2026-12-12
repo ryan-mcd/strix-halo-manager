@@ -45,13 +45,14 @@ type operation struct {
 }
 
 type journal struct {
-	Version    int                   `json:"version"`
-	Scope      string                `json:"scope"`
-	Deployment *resource             `json:"deployment,omitempty"`
-	Job        *resource             `json:"job,omitempty"`
-	Claim      *resource             `json:"claim,omitempty"`
-	Runtime    *resource             `json:"runtime_config,omitempty"`
-	Operations map[string]*operation `json:"operations"`
+	Version      int                   `json:"version"`
+	Scope        string                `json:"scope"`
+	Deployment   *resource             `json:"deployment,omitempty"`
+	Job          *resource             `json:"job,omitempty"`
+	Claim        *resource             `json:"claim,omitempty"`
+	Runtime      *resource             `json:"runtime_config,omitempty"`
+	Operations   map[string]*operation `json:"operations"`
+	RuntimePlans []json.RawMessage     `json:"runtime_plans,omitempty"`
 }
 
 type journalFile struct {

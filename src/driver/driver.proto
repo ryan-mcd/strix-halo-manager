@@ -21,6 +21,7 @@ service PlatformDriver {
   rpc CancelImport(CancelImportRequest) returns (OperationResult);
   rpc SearchHub(HubSearchRequest) returns (HubRepository);
   rpc ApproveHub(HubApprovalRequest) returns (HubApproval);
+  rpc RegisterRuntimePlan(RuntimePlanRequest) returns (ProfileApproval);
 }
 
 message ObserveRequest {
@@ -46,6 +47,12 @@ message ProfileApprovalRequest {
 
 message ProfileApproval {
   bool approved = 1;
+}
+
+message RuntimePlanRequest {
+  string installation_id = 1;
+  bytes plan_json = 2;
+  bool preview_only = 3;
 }
 
 message ProfileMemory {

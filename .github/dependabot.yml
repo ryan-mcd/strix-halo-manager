@@ -20,6 +20,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /
+      - /runtimes/llama-cpp
       - /runtimes/strata
       - /runtimes/vllm
       - /runtimes/vllm/remediation

@@ -199,13 +199,29 @@ def acceptance(binary, root):
         image = {'image': 'localhost/strix-strata-qwen4@sha256:' + 'a' * 64}
         expect_error(request(base, viewer, '/api/v1/' + preset, image), 403, 'operator_required')
         expect_error(api(preset, {'image': 'localhost/strix-strata-qwen4:test'}), 422, 'invalid_provider_image')
+        expect_error(api(preset, {'image': 'example.invalid/strix-strata:test'}), 422, 'provider_image_registry_unsupported')
         plan = body(api(preset, image), 200)
         assert plan['runtime']['image'] == image['image']
         assert plan['profile']['settings'] == {'context': 2048, 'memory_gib': 36, 'parallel': 1}
+        future = body(api('runtime-setup/tuning', {'plan': plan, 'name': 'future-strata'}), 200)
+        assert future['profile']['id'] == 'future-strata'
+        assert future['profile']['settings']['context'] == 2048
+        assert future['model'] == plan['model']
+        expect_error(api('runtime-setup/tuning', {'plan': plan, 'base': plan['profile']}), 422, 'invalid_runtime_plan')
         assert body(api('runtime-setup/check', plan), 200) == {
             'runtime_configured': False, 'driver_approved': None, 'model_verified': False, 'profile_saved': False,
+            'can_save': False, 'save_error': 'runtime_setup_unavailable',
         }
-        expect_error(api('runtime-setup/save', plan), 422, 'runtime_unapproved')
+        expect_error(api('runtime-setup/save', plan), 422, 'runtime_setup_unavailable')
+        changed_image = 'localhost/strix-strata-qwen4@sha256:' + 'b' * 64
+        changed = body(api('runtime-setup/image', {'plan': plan, 'image': changed_image}), 200)
+        assert changed['runtime']['image'] == changed_image
+        assert changed['runtime']['reference'] == changed['profile']['runtime'] != plan['runtime']['reference']
+        assert changed['profile']['settings'] == plan['profile']['settings']
+        vllm = body(api('runtime-setup/vllm', image), 200)
+        assert vllm['runtime']['adapter'] == 'vllm_rocm_v1'
+        assert vllm['runtime']['image'] == image['image']
+        assert 'vllm_python314' in vllm['runtime']['capabilities']
         data = body(api('catalog'), 200)
         assert all(entry['reference'] != plan['model']['reference'] for entry in data['models'])
         model, runtime = data['models'][0], data['runtimes'][0]['manifest']

@@ -347,4 +347,33 @@ impl DriverClient {
             .map_err(Status::data_loss)?;
         Ok(plan)
     }
+
+    pub async fn register_runtime_plan(
+        &self,
+        installation: &str,
+        plan: &ApprovedPlan,
+        preview_only: bool,
+    ) -> Result<(), Status> {
+        let plan_json = serde_json::to_vec(plan)
+            .map_err(|_| Status::invalid_argument("invalid_runtime_plan"))?;
+        let request = self.request(
+            v1::RuntimePlanRequest {
+                installation_id: installation.into(),
+                plan_json,
+                preview_only,
+            },
+            Duration::from_secs(20),
+        );
+        if !self
+            .client
+            .clone()
+            .register_runtime_plan(request)
+            .await?
+            .into_inner()
+            .approved
+        {
+            return Err(Status::failed_precondition("runtime_plan_rejected"));
+        }
+        Ok(())
+    }
 }

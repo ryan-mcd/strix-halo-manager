@@ -25,6 +25,7 @@
         <a href="#overview" aria-current="page">Overview</a>
         <a href="#library">Library</a>
         <a href="#runtimes">Runtimes</a>
+        <a href="#customize">Customize</a>
         <a href="#run">Run a model</a>
         <a href="#compare">Compare</a>
       </nav>
@@ -66,24 +67,49 @@
         </details>
       </section>
       <section id="runtimes" class="screen" hidden>
-        <div class="heading"><div><h1>Runtimes</h1><p>Configure a runtime and check its deployment approval.</p></div><a class="page-action" href="#customize">Customize</a></div>
+        <div class="heading"><div><h1>Runtimes</h1><p>Configure and save a runtime profile.</p></div></div>
         <div id="runtime-list" class="card-grid"></div>
         <div class="panel operator">
           <h2>Configure Strata Qwen4</h2>
-          <p>Use the provider image digest from your build. This preset uses the prepared Unsloth Qwen4 35B A3B pack with MTP.</p>
-          <form id="strata-preset">
-            <label>Provider image at digest<input name="image" placeholder="registry/repository@sha256:…" maxlength="340" required></label>
-            <label class="tuning-switch"><input type="checkbox" name="tuning">Provider includes advanced tuning</label>
+          <p>This preset uses the prepared Unsloth Qwen4 35B A3B pack with MTP.</p>
+          <form id="strata-preset" data-runtime-preset="strata-qwen4" data-runtime-adapter="strata_qwen4_hip_v1">
+            <label>Provider image<input name="image" placeholder="registry/repository:tag" maxlength="385"></label>
+            <div class="help-control">
+              <label class="tuning-switch"><input type="checkbox" name="tuning">Provider includes advanced tuning</label>
+            </div>
             <div class="actions"><button type="submit">Configure Strata</button></div>
           </form>
         </div>
         <div class="panel operator">
           <h2>Configure Strata Inkling 2 Mini</h2>
           <p>Import the pinned Unsloth UD-Q8_K_XL GGUF for Strata HIP.</p>
-          <form id="strata-inkling-preset">
-            <label>Inkling provider OCI digest<input name="image" placeholder="registry/repository@sha256:…" maxlength="340" required></label>
-            <label class="tuning-switch"><input type="checkbox" name="tuning">Provider includes advanced tuning</label>
+          <form id="strata-inkling-preset" data-runtime-preset="strata-inkling" data-runtime-adapter="strata_inkling_hip_v1">
+            <label>Inkling provider image<input name="image" placeholder="registry/repository:tag" maxlength="385"></label>
+            <div class="help-control">
+              <label class="tuning-switch"><input type="checkbox" name="tuning">Provider includes advanced tuning</label>
+            </div>
             <div class="actions"><button type="submit">Configure Inkling 2 Mini</button></div>
+          </form>
+        </div>
+        <div class="panel operator">
+          <h2>Configure Strata Qwen3.8 Flash Next</h2>
+          <p>Load the approval from a prepared Flash Next model bundle to review its Strata HIP settings. After saving the profile, select it in <strong>Customize</strong>.</p>
+          <label>Load Flash Next approval JSON<input id="flash-next-bundle" data-runtime-bundle="strata_flash_next_hip_v1" type="file" accept=".json,application/json"></label>
+        </div>
+        <div class="panel operator">
+          <h2>Configure llama.cpp</h2>
+          <form id="llama-preset" data-runtime-preset="llama-cpp" data-runtime-adapter="ai_box_gguf_v1">
+            <label>GGUF model<select name="model" required></select></label>
+            <label>llama.cpp provider image<input name="image" placeholder="registry/repository:tag" maxlength="385"></label>
+            <div class="actions"><button type="submit">Configure llama.cpp</button></div>
+          </form>
+        </div>
+        <div class="panel operator">
+          <h2>Configure vLLM</h2>
+          <p>Start with the SmolLM2 135M Instruct reference model.</p>
+          <form id="vllm-preset" data-runtime-preset="vllm" data-runtime-adapter="vllm_rocm_v1">
+            <label>vLLM provider image<input name="image" placeholder="registry/repository:tag" maxlength="385"></label>
+            <div class="actions"><button type="submit">Configure vLLM</button></div>
           </form>
         </div>
         <div class="panel operator">
@@ -95,25 +121,30 @@
             </div>
             <div class="actions"><button type="submit">Configure selected runtime</button></div>
           </form>
-          <label>Load approval JSON<input id="runtime-bundle" type="file" accept=".json,application/json"></label>
+          <label>Load approval JSON<input id="runtime-bundle" data-runtime-bundle type="file" accept=".json,application/json"></label>
         </div>
         <div class="operator">
           <output id="runtime-feedback" class="feedback" aria-live="polite"></output>
           <form id="runtime-plan" class="panel" hidden>
-            <h2>Runtime profile</h2>
+            <h2 tabindex="-1">Runtime profile</h2>
             <p id="runtime-plan-pair" class="muted"></p>
             <div class="fields">
               <label>Profile name<input name="id" pattern="[a-z0-9][a-z0-9_-]{0,63}" required></label>
               <label>API alias<input name="alias" pattern="[a-z0-9][a-z0-9_-]{0,63}" required></label>
             </div>
             <div id="runtime-plan-settings" class="fields"></div>
+            <details>
+              <summary>Change provider image</summary>
+              <label>New provider image<input name="image" placeholder="registry/repository:tag" maxlength="385"></label>
+              <div class="actions"><button type="submit" value="image">Use image</button></div>
+            </details>
             <dl id="runtime-plan-status" class="details" aria-live="polite"></dl>
             <div class="actions">
               <button type="submit" value="check">Check configuration</button>
-              <button type="submit" value="export">Export approval</button>
-              <button type="submit" value="save" class="primary" disabled>Save approved profile</button>
+              <button type="submit" value="export">Download configuration</button>
+              <button type="submit" value="customize">Customize settings</button>
+              <button type="submit" value="save" class="primary">Save profile</button>
             </div>
-            <p class="muted">Apply the exported plan to the deployment as an administrator. Check again after the controller and driver load it.</p>
           </form>
         </div>
         <details class="panel operator"><summary>Register a runtime manifest</summary>
@@ -121,7 +152,7 @@
         </details>
       </section>
       <section id="customize" class="screen" hidden>
-        <div class="heading"><div><h1>Customize runtime</h1><p>Apply an approved configuration to the serving workload.</p></div></div>
+        <div class="heading"><div><h1>Customize runtime</h1><p>Adjust the running profile or prepare settings for a future run.</p></div></div>
         <div class="panel">
           <div class="section-heading"><h2>Active configuration</h2><button id="restart-runtime" type="button" class="operator" disabled>Restart runtime</button></div>
           <p class="muted" id="tuning-active"></p>
@@ -129,17 +160,22 @@
         </div>
         <form class="panel operator" id="tuning-form">
           <div class="fields">
-            <label>Profile<select name="profile"></select></label>
+            <label>Configuration to tune<select name="target">
+              <option value="running">Running profile</option>
+              <option value="future">Future profile</option>
+            </select></label>
+            <label id="tuning-profile-label">Future profile<select name="profile"></select></label>
             <label id="tuning-variant-label" hidden>Approved configuration<select name="variant"></select></label>
           </div>
+          <p id="tuning-target" class="muted"></p>
           <div id="tuning-controls"></div>
           <label id="tuning-name-label" hidden>New profile name<input name="draft_name" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" disabled></label>
           <output id="tuning-summary" class="muted" aria-live="polite"></output>
           <div class="actions">
             <button type="submit" id="tuning-apply" class="primary" disabled>Apply and restart</button>
             <button type="button" id="tuning-defaults" disabled>Restore defaults</button>
-            <button type="button" id="tuning-edit" disabled>Set new tuning values</button>
-            <button type="submit" id="tuning-export" class="primary" hidden disabled>Export tuning approval</button>
+            <button type="button" id="tuning-edit" disabled>Edit settings</button>
+            <button type="submit" id="tuning-save" class="primary" hidden disabled>Save for later</button>
           </div>
           <output id="tuning-feedback" class="feedback" aria-live="polite"></output>
         </form>

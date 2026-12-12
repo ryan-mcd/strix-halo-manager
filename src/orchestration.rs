@@ -13,6 +13,39 @@ pub struct ApprovedPlan {
     pub runtime: Runtime,
 }
 
+pub const MAX_OPERATOR_PLAN_BYTES: usize = 65_536;
+
+/// Existing deployment images can be reused. A web request cannot extend the
+/// set of trusted repositories or add capabilities to an older custom image.
+pub fn operator_plan_policy(
+    plan: &ApprovedPlan,
+    installed: &[ApprovedPlan],
+) -> Result<ApprovalPolicy, &'static str> {
+    let runtime = &plan.runtime;
+    if !crate::runtime_image::project_image(runtime)
+        && !installed.iter().any(|approved| {
+            let trusted = &approved.runtime;
+            trusted.adapter == runtime.adapter
+                && trusted.image == runtime.image
+                && trusted.target == runtime.target
+                && runtime
+                    .capabilities
+                    .iter()
+                    .all(|capability| trusted.capabilities.contains(capability))
+        })
+    {
+        return Err("runtime_image_untrusted");
+    }
+    let mut plans = installed.to_vec();
+    if !plans.contains(plan) {
+        plans.push(plan.clone());
+    }
+    let policy = ApprovalPolicy::new(plans)?;
+    crate::artifacts::validate_layout(&plan.model)?;
+    runtime_command(&policy, plan)?;
+    Ok(policy)
+}
+
 /// Deny-by-default approval policy shared by orchestration backends.
 #[derive(Clone)]
 pub struct ApprovalPolicy {

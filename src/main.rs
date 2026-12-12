@@ -339,6 +339,9 @@ fn router(app: Shared) -> Router {
         .route("/api/v1/runtimes", post(operation))
         .route("/api/v1/runtime-setup/strata-qwen4", post(operation))
         .route("/api/v1/runtime-setup/strata-inkling", post(operation))
+        .route("/api/v1/runtime-setup/llama-cpp", post(operation))
+        .route("/api/v1/runtime-setup/vllm", post(operation))
+        .route("/api/v1/runtime-setup/image", post(operation))
         .route("/api/v1/runtime-setup/check", post(operation))
         .route("/api/v1/runtime-setup/save", post(operation))
         .route("/api/v1/runtime-setup/tuning", post(operation))
@@ -438,7 +441,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         arg == "import-worker" || arg == "verify-worker" || arg == "delete-model-worker"
     }) {
         use tokio::io::AsyncReadExt;
-        let [_, _, id, revision] = arguments.as_slice() else {
+        let [_, _, id, revision, operator_plan @ ..] = arguments.as_slice() else {
             return Err("artifact worker requires MODEL_ID REVISION".into());
         };
         let id = id.to_str().ok_or("invalid model identifier")?;
@@ -449,7 +452,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .take(4 * 1024 * 1024 + 1)
             .read_to_end(&mut approval)
             .await?;
-        let (policy, model) = strix_manager::import_worker::select_model(&approval, id, revision)?;
+        let (policy, model) = match operator_plan {
+            [] => strix_manager::import_worker::select_model(&approval, id, revision)?,
+            [plan] => strix_manager::import_worker::select_operator_model(
+                &approval,
+                plan.to_str().ok_or("invalid runtime plan")?,
+                id,
+                revision,
+            )?,
+            _ => return Err("too many artifact worker arguments".into()),
+        };
         if arguments[1] == "delete-model-worker" {
             return Ok(strix_manager::artifacts::delete_model(
                 &policy,
@@ -469,6 +481,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let mut ca = Vec::new();
                     file.take(4 * 1024 * 1024 + 1).read_to_end(&mut ca).await?;
                     Some(ca)
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && !operator_plan.is_empty() =>
+                {
+                    Some(tokio::fs::read("/etc/ssl/certs/ca-certificates.crt").await?)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),

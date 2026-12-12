@@ -40,6 +40,10 @@ func (e engine) request(ctx context.Context, method, path string, input any, out
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	return e.requestWithin(ctx, method, path, input, output)
+}
+
+func (e engine) requestWithin(ctx context.Context, method, path string, input any, output any) (int, error) {
 	var body []byte
 	if input != nil {
 		var err error
@@ -287,6 +291,15 @@ func (e engine) checkNetwork(ctx context.Context, n *privateNetwork) bool {
 func (e engine) hasImage(ctx context.Context, image string) bool {
 	code, err := e.request(ctx, http.MethodGet, api+"/images/"+url.PathEscape(image)+"/exists", nil, nil)
 	return err == nil && code == http.StatusNoContent
+}
+
+func (e engine) pullImage(ctx context.Context, image string) bool {
+	if !imagePattern.MatchString(image) || strings.Contains(image, "://") {
+		return false
+	}
+	query := url.Values{"reference": {image}, "policy": {"missing"}, "quiet": {"true"}, "tlsVerify": {"true"}}
+	code, err := e.requestWithin(ctx, http.MethodPost, api+"/images/pull?"+query.Encode(), nil, nil)
+	return err == nil && code == http.StatusOK
 }
 
 func (e engine) create(ctx context.Context, s spec) (string, error) {

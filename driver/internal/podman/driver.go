@@ -46,6 +46,7 @@ type Driver struct {
 	activeImport  *runningImport
 	verifications int
 	operatorPlans []json.RawMessage
+	runtimePlans  []json.RawMessage
 	hubRuntime    *plan
 	hubRuntimes   map[string]bool
 	// Platform calls and journal transitions use one lock. A blocked caller
@@ -77,6 +78,10 @@ func Open(path, driverToken string) (*Driver, error) {
 		lock:       make(chan struct{}, 1), meminfo: hostMemInfo,
 	}
 	if err := driver.loadOperatorPlans(); err != nil {
+		_ = driver.Close()
+		return nil, err
+	}
+	if err := driver.loadRuntimePlans(); err != nil {
 		_ = driver.Close()
 		return nil, err
 	}
@@ -347,41 +352,59 @@ func (d *Driver) CheckProfile(ctx context.Context, req *pb.ProfileRequest) (*pb.
 		return nil, err
 	}
 	defer cancel()
+	checked, image, err := d.checkProfile(ctx, req)
+	if err != nil || image == "" {
+		return checked, err
+	}
+	// Pull before draining the old workload, without holding the lifecycle
+	// lock. The approved plan is immutable and its digest is rechecked below.
+	if !d.engine.pullImage(ctx, image) {
+		return checked, nil
+	}
+	checked, _, err = d.checkProfile(ctx, req)
+	return checked, err
+}
+
+func (d *Driver) checkProfile(ctx context.Context, req *pb.ProfileRequest) (*pb.OperationResult, string, error) {
 	if err := d.acquire(ctx); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer d.release()
 	id := req.GetOperation().GetId()
 	p := d.authorize(req.GetProfile())
 	if p == nil {
-		return result(id, rejected, "profile_unapproved", nil), nil
+		return result(id, rejected, "profile_unapproved", nil), "", nil
 	}
 	if reason := d.recordCheck(id, p); reason != "" {
 		outcome := uncertain
 		if reason == "operation_conflict" {
 			outcome = rejected
 		}
-		return result(id, outcome, reason, nil), nil
+		return result(id, outcome, reason, nil), "", nil
 	}
 	if p.required == 0 {
-		return result(id, rejected, "memory_estimate_unavailable", nil), nil
+		return result(id, rejected, "memory_estimate_unavailable", nil), "", nil
 	}
 	total, _ := d.readMemory()
 	if total == nil || *total == 0 {
-		return result(id, rejected, "memory_info_unavailable", nil), nil
+		return result(id, rejected, "memory_info_unavailable", nil), "", nil
 	}
 	if *total < p.required {
-		return result(id, rejected, "insufficient_memory_capacity", nil), nil
+		return result(id, rejected, "insufficient_memory_capacity", nil), "", nil
 	}
 	s := d.reconcile(ctx)
 	if s.status == unknown || s.status == unavailable {
-		return result(id, uncertain, s.reason, d.observe(ctx, s)), nil
+		return result(id, uncertain, s.reason, d.observe(ctx, s)), "", nil
 	}
 	why := d.preflight(ctx, p)
 	if why != "" {
-		return result(id, rejected, why, d.observe(ctx, s)), nil
+		var image string
+		if why == "podman_image_unavailable" {
+			image = p.Runtime.Image
+		}
+		return result(id, rejected, why, d.observe(ctx, s)), image, nil
 	}
-	return result(id, success, "", d.observe(ctx, s)), nil
+	return result(id, success, "", d.observe(ctx, s)), "", nil
 }
 
 // Keep the check's immutable target bound to its job step. Each attempt
@@ -422,11 +445,11 @@ func (d *Driver) preflight(ctx context.Context, p *plan) string {
 	if !d.engine.checkNetwork(ctx, d.config.PrivateNetwork) {
 		return "podman_network_changed"
 	}
-	if !d.engine.hasImage(ctx, p.Runtime.Image) {
-		return "podman_image_unavailable"
-	}
 	if err := d.config.verifyFiles(ctx, p); err != nil {
 		return "artifact_verification_failed"
+	}
+	if !d.engine.hasImage(ctx, p.Runtime.Image) {
+		return "podman_image_unavailable"
 	}
 	return ""
 }

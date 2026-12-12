@@ -499,7 +499,7 @@ pub(crate) fn flash_next_strata_layout(model: &Model) -> Result<(&str, bool), &'
     Ok((ggufs[0], draft))
 }
 
-fn validate_layout(model: &Model) -> Result<(), &'static str> {
+pub(crate) fn validate_layout(model: &Model) -> Result<(), &'static str> {
     let names: BTreeSet<_> = model.files.iter().map(|file| file.path.as_str()).collect();
     match model.format {
         Format::HfSnapshot => {

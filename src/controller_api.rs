@@ -18,10 +18,13 @@ use std::{
     time::Duration,
 };
 use strix_manager::{
-    domain::{self, Action, FileRole, Model, Options, Parameter, Profile, Runtime},
+    domain::{
+        self, Action, Adapter, FileRole, Model, Options, Parameter, Profile, Revision, Runtime,
+    },
     engine::Engine,
     now,
     orchestration::ApprovedPlan,
+    runtime_image,
     store::{self, Deployment, Enqueue, Job},
     telemetry::{Benchmark, Sample},
 };
@@ -65,6 +68,9 @@ pub(crate) fn operations(engine: Engine) -> Router {
             .route("/runtimes", post(register_runtime))
             .route("/runtime-setup/strata-qwen4", post(strata_qwen4_plan))
             .route("/runtime-setup/strata-inkling", post(strata_inkling_plan))
+            .route("/runtime-setup/llama-cpp", post(llama_cpp_plan))
+            .route("/runtime-setup/vllm", post(vllm_plan))
+            .route("/runtime-setup/image", post(runtime_plan_image))
             .route("/runtime-setup/check", post(check_runtime_plan))
             .route("/runtime-setup/save", post(save_runtime_plan))
             .route("/runtime-setup/tuning", post(tuning_plan))
@@ -151,7 +157,7 @@ async fn catalog(State(engine): State<Engine>) -> ApiResult<Json<Value>> {
         .runtimes()
         .map_err(db_error)?
         .into_iter()
-        .map(|runtime| json!({"approved":engine.approved(&runtime), "manifest":runtime}))
+        .map(|runtime| json!({"approved":engine.approved(&store, &runtime), "manifest":runtime}))
         .collect();
     let tuning_profiles: Vec<_> = engine
         .tuning_profiles()
@@ -169,6 +175,13 @@ async fn catalog(State(engine): State<Engine>) -> ApiResult<Json<Value>> {
         "models":models, "runtimes":runtimes, "profiles":profiles,
         "imports":store.imports().map_err(db_error)?,
         "runtime_options": *RUNTIME_OPTIONS, "tuning_profiles": tuning_profiles,
+        "runtime_image_defaults": {
+            "ai_box_gguf_v1": runtime_image::default_image(Adapter::AiBoxGgufV1),
+            "vllm_rocm_v1": runtime_image::default_image(Adapter::VllmRocmV1),
+            "strata_qwen4_hip_v1": runtime_image::default_image(Adapter::StrataQwen4HipV1),
+            "strata_inkling_hip_v1": runtime_image::default_image(Adapter::StrataInklingHipV1),
+            "strata_flash_next_hip_v1": runtime_image::default_image(Adapter::StrataFlashNextHipV1)
+        },
         "hub_discovery": engine.hub_discovery_enabled(),
         "model_deletion": engine.model_deletion_enabled()
     })))
@@ -188,6 +201,7 @@ async fn register_model(
     if !model.valid() {
         return Err(rejected("invalid_artifact_manifest"));
     }
+    let _edit = engine.catalog_edit().await;
     let mut store = engine.store().map_err(db_error)?;
     require_model_available(&store, &model.reference)?;
     if !store.save_model(&model).map_err(db_error)? {
@@ -233,11 +247,18 @@ async fn hub_add(
 
 async fn register_runtime(
     State(engine): State<Engine>,
-    Json(runtime): Json<Runtime>,
+    Json(mut runtime): Json<Runtime>,
 ) -> ApiResult<StatusCode> {
+    let image = resolve_runtime_image(&runtime, Some(&runtime.image)).await?;
+    if image != runtime.image {
+        runtime.image = image;
+        runtime.reference.revision = image_revision(&runtime.image).into();
+        revise_runtime(&mut runtime)?;
+    }
     if !runtime.valid() {
         return Err(rejected("invalid_runtime_manifest"));
     }
+    let _edit = engine.catalog_edit().await;
     if !engine
         .store()
         .map_err(db_error)?
@@ -253,7 +274,7 @@ async fn register_runtime(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProviderImage {
-    image: String,
+    image: Option<String>,
     #[serde(default)]
     tuning: bool,
 }
@@ -265,6 +286,7 @@ async fn strata_qwen4_plan(Json(input): Json<ProviderImage>) -> ApiResult<Json<A
         include_str!("../fixtures/strata-qwen4.model.json"),
         "qwen4-35b-a3b-ud-q8_k_xl",
     )
+    .await
 }
 
 async fn strata_inkling_plan(Json(input): Json<ProviderImage>) -> ApiResult<Json<ApprovedPlan>> {
@@ -274,22 +296,19 @@ async fn strata_inkling_plan(Json(input): Json<ProviderImage>) -> ApiResult<Json
         include_str!("../fixtures/strata-inkling.model.json"),
         "inkling-2-mini-ud-q8_k_xl",
     )
+    .await
 }
 
-fn strata_preset(
+async fn strata_preset(
     input: ProviderImage,
     runtime: &str,
     model: &str,
     profile_id: &str,
 ) -> ApiResult<Json<ApprovedPlan>> {
-    let Some((_, digest)) = input.image.split_once("@sha256:") else {
-        return Err(rejected("invalid_provider_image"));
-    };
-    let invalid_preset = |_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_runtime_preset");
     let mut runtime: Runtime = serde_json::from_str(runtime).map_err(invalid_preset)?;
     let model: Model = serde_json::from_str(model).map_err(invalid_preset)?;
-    runtime.reference.revision = digest.into();
-    runtime.image = input.image;
+    runtime.image = resolve_runtime_image(&runtime, input.image.as_deref()).await?;
+    runtime.reference.revision = image_revision(&runtime.image).into();
     if input.tuning {
         runtime
             .capabilities
@@ -299,14 +318,42 @@ fn strata_preset(
     if !runtime.valid() {
         return Err(rejected("invalid_provider_image"));
     }
+    let id = if input.tuning {
+        format!("{profile_id}-tuning")
+    } else {
+        profile_id.into()
+    };
+    Ok(Json(preset_plan(model, runtime, id, profile_id.into())))
+}
+
+fn invalid_preset(_: serde_json::Error) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_runtime_preset")
+}
+
+async fn resolve_runtime_image(runtime: &Runtime, image: Option<&str>) -> ApiResult<String> {
+    let default;
+    let image = match image.filter(|value| !value.is_empty()) {
+        Some(image) => image,
+        None => {
+            default = runtime_image::default_image(runtime.adapter);
+            default.as_deref().unwrap_or(&runtime.image)
+        }
+    };
+    runtime_image::resolve(image).await.map_err(rejected)
+}
+
+fn image_revision(image: &str) -> &str {
+    image
+        .split_once("@sha256:")
+        .expect("resolved image digest")
+        .1
+}
+
+fn preset_plan(model: Model, runtime: Runtime, id: String, alias: String) -> ApprovedPlan {
     let profile = Profile {
         schema: 1,
-        id: if input.tuning {
-            format!("{profile_id}-tuning")
-        } else {
-            profile_id.into()
-        },
-        alias: profile_id.into(),
+        id,
+        alias,
         model: model.reference.clone(),
         runtime: runtime.reference.clone(),
         settings: runtime
@@ -315,11 +362,103 @@ fn strata_preset(
             .map(|(key, parameter)| (key.clone(), parameter.default))
             .collect(),
     };
-    Ok(Json(ApprovedPlan {
+    ApprovedPlan {
         model,
         runtime,
         profile,
-    }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LlamaPreset {
+    image: Option<String>,
+    model: Revision,
+}
+
+async fn llama_cpp_plan(
+    State(engine): State<Engine>,
+    Json(input): Json<LlamaPreset>,
+) -> ApiResult<Json<ApprovedPlan>> {
+    let model = engine
+        .store()
+        .map_err(db_error)?
+        .model(&input.model)
+        .map_err(db_error)?
+        .ok_or(rejected("model_missing"))?;
+    let runtime = serde_json::from_str(include_str!("../deploy/runtime.example.json"))
+        .map_err(invalid_preset)?;
+    project_preset(
+        model,
+        runtime,
+        input.image.as_deref(),
+        "llama",
+        engine.demo(),
+    )
+    .await
+}
+
+async fn vllm_plan(
+    State(engine): State<Engine>,
+    Json(input): Json<ProviderImage>,
+) -> ApiResult<Json<ApprovedPlan>> {
+    let model = serde_json::from_str(include_str!("../deploy/vllm.model.example.json"))
+        .map_err(invalid_preset)?;
+    let mut runtime: Runtime =
+        serde_json::from_str(include_str!("../deploy/vllm.runtime.example.json"))
+            .map_err(invalid_preset)?;
+    runtime.version = "Project build · ROCm 10.1 · Python 3.14".into();
+    runtime.capabilities.push("vllm_python314".into());
+    project_preset(
+        model,
+        runtime,
+        input.image.as_deref(),
+        "vllm",
+        engine.demo(),
+    )
+    .await
+}
+
+async fn project_preset(
+    model: Model,
+    mut runtime: Runtime,
+    image: Option<&str>,
+    preset: &str,
+    demo: bool,
+) -> ApiResult<Json<ApprovedPlan>> {
+    runtime.image = resolve_runtime_image(&runtime, image).await?;
+    runtime.reference.revision = image_revision(&runtime.image).into();
+    revise_runtime(&mut runtime)?;
+    let alias = model.reference.id.clone();
+    let key = format!("{}:{}", model.reference.key(), runtime.reference.key());
+    let id = format!("{preset}-{}", &hex::encode(Sha256::digest(key))[..16]);
+    let plan = preset_plan(model, runtime, id, alias);
+    domain::preview(&plan.model, &plan.runtime, &plan.profile, demo).map_err(rejected)?;
+    Ok(Json(plan))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanImage {
+    plan: ApprovedPlan,
+    image: Option<String>,
+}
+
+async fn runtime_plan_image(
+    State(engine): State<Engine>,
+    Json(PlanImage { mut plan, image }): Json<PlanImage>,
+) -> ApiResult<Json<ApprovedPlan>> {
+    let image = resolve_runtime_image(&plan.runtime, image.as_deref()).await?;
+    if plan.runtime.image != image {
+        plan.runtime.image = image;
+        plan.runtime.reference.revision = image_revision(&plan.runtime.image).into();
+        revise_runtime(&mut plan.runtime)?;
+        plan.profile.runtime = plan.runtime.reference.clone();
+        let base = plan.profile.id.get(..48).unwrap_or(&plan.profile.id);
+        plan.profile.id = format!("{base}-{}", &plan.runtime.reference.revision[..12]);
+    }
+    domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
+    Ok(Json(plan))
 }
 
 fn revise_runtime(runtime: &mut Runtime) -> ApiResult<()> {
@@ -332,7 +471,8 @@ fn revise_runtime(runtime: &mut Runtime) -> ApiResult<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TuningRequest {
-    base: Profile,
+    base: Option<Profile>,
+    plan: Option<ApprovedPlan>,
     name: Option<String>,
     settings: Option<Options>,
 }
@@ -341,10 +481,18 @@ async fn tuning_plan(
     State(engine): State<Engine>,
     Json(input): Json<TuningRequest>,
 ) -> ApiResult<Json<ApprovedPlan>> {
-    let mut plan = profile_inputs(&engine, input.base)?;
-    if !engine.approved(&plan.runtime) {
-        return Err(rejected("runtime_unapproved"));
-    }
+    let mut plan = match (input.base, input.plan) {
+        (Some(profile), None) => {
+            let plan = profile_inputs(&engine, profile)?;
+            let store = engine.store().map_err(db_error)?;
+            if !engine.approved(&store, &plan.runtime) {
+                return Err(rejected("runtime_unapproved"));
+            }
+            plan
+        }
+        (None, Some(plan)) => plan,
+        _ => return Err(rejected("invalid_runtime_plan")),
+    };
     domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
     let has_draft = plan
         .model
@@ -405,6 +553,28 @@ struct RuntimeSetupStatus {
     driver_approved: Option<bool>,
     model_verified: bool,
     profile_saved: bool,
+    can_save: bool,
+    save_error: Option<&'static str>,
+}
+
+fn runtime_plan_entries(store: &store::Store, plan: &ApprovedPlan) -> ApiResult<(bool, bool)> {
+    let profile = store.profile(&plan.profile.id).map_err(db_error)?;
+    if store
+        .model(&plan.model.reference)
+        .map_err(db_error)?
+        .is_some_and(|saved| saved != plan.model)
+        || store
+            .runtime(&plan.runtime.reference)
+            .map_err(db_error)?
+            .is_some_and(|saved| saved != plan.runtime)
+        || profile.as_ref().is_some_and(|saved| saved != &plan.profile)
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "immutable_revision"));
+    }
+    Ok((
+        store.imported(&plan.model.reference).map_err(db_error)?,
+        profile.is_some(),
+    ))
 }
 
 async fn check_runtime_plan(
@@ -412,31 +582,28 @@ async fn check_runtime_plan(
     Json(plan): Json<ApprovedPlan>,
 ) -> ApiResult<Json<RuntimeSetupStatus>> {
     domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
-    let (model_verified, profile_saved) = {
+    let (runtime_configured, model_verified, profile_saved) = {
         let store = engine.store().map_err(db_error)?;
-        let profile = store.profile(&plan.profile.id).map_err(db_error)?;
-        if store
-            .model(&plan.model.reference)
-            .map_err(db_error)?
-            .is_some_and(|saved| saved != plan.model)
-            || store
-                .runtime(&plan.runtime.reference)
-                .map_err(db_error)?
-                .is_some_and(|saved| saved != plan.runtime)
-            || profile.as_ref().is_some_and(|saved| saved != &plan.profile)
-        {
-            return Err(ApiError(StatusCode::CONFLICT, "immutable_revision"));
-        }
+        let (model_verified, profile_saved) = runtime_plan_entries(&store, &plan)?;
         (
-            store.imported(&plan.model.reference).map_err(db_error)?,
-            profile.is_some(),
+            engine.approved(&store, &plan.runtime),
+            model_verified,
+            profile_saved,
         )
     };
+    let driver_approved = engine.preview_approval(plan.clone()).await;
+    let save_error = if runtime_configured && driver_approved == Some(true) {
+        None
+    } else {
+        engine.register_runtime_plan(plan, true).await.err()
+    };
     Ok(Json(RuntimeSetupStatus {
-        runtime_configured: engine.approved(&plan.runtime),
-        driver_approved: engine.preview_approval(plan).await,
+        runtime_configured,
+        driver_approved,
         model_verified,
         profile_saved,
+        can_save: save_error.is_none(),
+        save_error,
     }))
 }
 
@@ -445,11 +612,18 @@ async fn save_runtime_plan(
     Json(plan): Json<ApprovedPlan>,
 ) -> ApiResult<StatusCode> {
     domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
-    if !engine.approved(&plan.runtime) {
-        return Err(rejected("runtime_unapproved"));
-    }
-    if engine.preview_approval(plan.clone()).await != Some(true) {
-        return Err(rejected("unapproved_plan"));
+    let _edit = engine.catalog_edit().await;
+    let configured = {
+        let store = engine.store().map_err(db_error)?;
+        runtime_plan_entries(&store, &plan)?;
+        require_model_available(&store, &plan.model.reference)?;
+        engine.approved(&store, &plan.runtime)
+    };
+    if !configured || engine.preview_approval(plan.clone()).await != Some(true) {
+        engine
+            .register_runtime_plan(plan.clone(), false)
+            .await
+            .map_err(rejected)?;
     }
     let mut store = engine.store().map_err(db_error)?;
     require_model_available(&store, &plan.model.reference)?;
@@ -487,7 +661,7 @@ async fn preview(
     let (approved, imported, active) = {
         let store = engine.store().map_err(db_error)?;
         (
-            engine.approved(&plan.runtime),
+            engine.approved(&store, &plan.runtime),
             store.imported(&plan.model.reference).map_err(db_error)?,
             store.deployment().map_err(db_error)?.active,
         )
@@ -505,6 +679,7 @@ async fn save_profile(
 ) -> ApiResult<StatusCode> {
     let plan = profile_inputs(&engine, profile)?;
     domain::preview(&plan.model, &plan.runtime, &plan.profile, engine.demo()).map_err(rejected)?;
+    let _edit = engine.catalog_edit().await;
     let mut store = engine.store().map_err(db_error)?;
     require_model_available(&store, &plan.model.reference)?;
     if store

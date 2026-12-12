@@ -53,6 +53,7 @@ pub struct Engine {
     installed: Arc<Vec<Runtime>>,
     tuning_profiles: Arc<Vec<Profile>>,
     switch: Arc<tokio::sync::Mutex<()>>,
+    catalog_writes: Arc<tokio::sync::Mutex<()>>,
     pub notice: Arc<Notify>,
     pub version: watch::Sender<u64>,
 }
@@ -104,6 +105,13 @@ pub trait Orchestrator: Send + Sync {
     }
     fn preview_approval(&self, plan: ApprovedPlan) -> BackendFuture<'_, Option<bool>> {
         Box::pin(async move { self.profile_approved(&plan.model, &plan.runtime, &plan.profile) })
+    }
+    fn register_runtime_plan(
+        &self,
+        _plan: ApprovedPlan,
+        _preview_only: bool,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async { Err("runtime_setup_unavailable") })
     }
     fn observe(&self) -> BackendFuture<'_, Sample>;
     fn import<'a>(
@@ -348,6 +356,7 @@ impl Engine {
         commit: String,
         path: String,
     ) -> Result<crate::orchestration::ApprovedPlan, &'static str> {
+        let _edit = self.catalog_edit().await;
         let plan = self.backend.hub_add(repo, commit, path).await?;
         let mut store = self.store().map_err(|_| "database_error")?;
         if store
@@ -422,6 +431,7 @@ impl Engine {
             installed: Arc::new(catalog.runtimes),
             tuning_profiles: Arc::new(catalog.tuning_profiles),
             switch: Arc::new(tokio::sync::Mutex::new(())),
+            catalog_writes: Arc::new(tokio::sync::Mutex::new(())),
             notice: Arc::new(Notify::new()),
             version,
         };
@@ -446,6 +456,10 @@ impl Engine {
             .map_err(|_| "database mutex failed".into())
     }
 
+    pub async fn catalog_edit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.catalog_writes.lock().await
+    }
+
     pub fn tuning_profiles(&self) -> &[Profile] {
         &self.tuning_profiles
     }
@@ -457,16 +471,26 @@ impl Engine {
     pub fn demo(&self) -> bool {
         self.backend.simulated()
     }
-    pub fn approved(&self, runtime: &Runtime) -> bool {
+    pub fn approved(&self, store: &Store, runtime: &Runtime) -> bool {
         if self.demo() {
             runtime.adapter == Adapter::MockV1 && runtime.image.starts_with("example.invalid/")
         } else {
-            runtime.adapter.host_format().is_some() && self.installed.contains(runtime)
+            runtime.adapter.host_format().is_some()
+                && (self.installed.contains(runtime)
+                    || store.registered_runtime(runtime).unwrap_or(false))
         }
     }
 
     pub async fn preview_approval(&self, plan: ApprovedPlan) -> Option<bool> {
         self.backend.preview_approval(plan).await
+    }
+
+    pub async fn register_runtime_plan(
+        &self,
+        plan: ApprovedPlan,
+        preview_only: bool,
+    ) -> Result<(), &'static str> {
+        self.backend.register_runtime_plan(plan, preview_only).await
     }
 
     fn plan(&self, id: &str) -> Result<Plan, &'static str> {
@@ -483,7 +507,7 @@ impl Engine {
             .runtime(&profile.runtime)
             .map_err(|_| "database_error")?
             .ok_or("runtime_missing")?;
-        if !self.approved(&runtime) {
+        if !self.approved(&store, &runtime) {
             return Err("runtime_unapproved");
         }
         if !store

@@ -266,7 +266,7 @@ func (c config) validate() error {
 		!canonicalPath(c.ServingCredential) || c.Reserve < 2*gib ||
 		(c.OfflineSource != "" && !canonicalPath(c.OfflineSource)) ||
 		(c.HubCA != nil && !canonicalPath(*c.HubCA)) || (c.OperatorHub && c.HubCA == nil) ||
-		len(c.Plans) < 1 || len(c.Plans) > 64 || c.Provider.Port() == 0 ||
+		len(c.Plans) > 64 || c.Provider.Port() == 0 ||
 		(c.Network != "pasta" && c.Network != "bridge") {
 		return errors.New("invalid rootless Podman configuration")
 	}

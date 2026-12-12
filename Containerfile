@@ -32,8 +32,10 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
 COPY web ./web
 COPY fixtures ./fixtures
+COPY deploy/runtime.example.json deploy/vllm.model.example.json deploy/vllm.runtime.example.json ./deploy/
 # Compile the shared option schema. Mounted deployment profiles supply the selected values.
 COPY driver/internal/runtimeoptions/options.json ./driver/internal/runtimeoptions/options.json
+ARG STRIX_IMAGE_REPOSITORY=ghcr.io/ryan-mcd/strix-halo-manager
 RUN --mount=type=cache,target=/usr/local/cargo/registry cargo fetch --locked && \
     cargo build --locked --offline --release --bins
 

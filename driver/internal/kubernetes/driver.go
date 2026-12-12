@@ -39,6 +39,7 @@ type Driver struct {
 	config   config
 	workload workloadConfig
 	plans    map[string]*templates
+	renderer string
 	client   client
 	serial   chan struct{}
 	state    journal
@@ -70,7 +71,11 @@ func Open(configPath, rendererPath, driverToken string) (*Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Driver{config: c, workload: w, plans: plans, client: kube, journal: jf, state: state, serial: make(chan struct{}, 1)}
+	d := &Driver{config: c, workload: w, plans: plans, renderer: rendererPath, client: kube, journal: jf, state: state, serial: make(chan struct{}, 1)}
+	if err := d.loadRuntimePlans(); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 	endpoint := netip.AddrPortFrom(w.ServiceIP, w.ServicePort).String()
 	conn := &http.Client{Transport: &http.Transport{}, Timeout: 3 * time.Second, CheckRedirect: noRedirect}
 	d.provider = func(ctx context.Context, path string, limit int64) ([]byte, error) {
@@ -216,17 +221,25 @@ func (d *Driver) finish(id string, rec *operation, outcome pb.OperationOutcome, 
 
 var errConflict = errors.New("operation_conflict")
 
-func (d *Driver) IsProfileApproved(_ context.Context, req *pb.ProfileApprovalRequest) (*pb.ProfileApproval, error) {
+func (d *Driver) IsProfileApproved(ctx context.Context, req *pb.ProfileApprovalRequest) (*pb.ProfileApproval, error) {
 	if err := d.scope(req.GetInstallationId()); err != nil {
 		return nil, err
 	}
+	if err := d.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer d.release()
 	return &pb.ProfileApproval{Approved: d.profile(req.GetProfile()) != nil}, nil
 }
 
-func (d *Driver) ReadProfileMemory(_ context.Context, req *pb.ProfileApprovalRequest) (*pb.ProfileMemory, error) {
+func (d *Driver) ReadProfileMemory(ctx context.Context, req *pb.ProfileApprovalRequest) (*pb.ProfileMemory, error) {
 	if err := d.scope(req.GetInstallationId()); err != nil {
 		return nil, err
 	}
+	if err := d.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer d.release()
 	if d.profile(req.GetProfile()) == nil {
 		return nil, status.Error(codes.FailedPrecondition, "profile_unapproved")
 	}

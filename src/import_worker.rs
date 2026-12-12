@@ -4,7 +4,7 @@ use crate::{
     artifacts,
     domain::{Model, Source},
     engine::BackendFuture,
-    orchestration::{ApprovalPolicy, ApprovedPlan},
+    orchestration::{ApprovalPolicy, ApprovedPlan, MAX_OPERATOR_PLAN_BYTES, operator_plan_policy},
 };
 use serde::Deserialize;
 use std::{
@@ -44,6 +44,26 @@ pub fn select_model(
         .map(|plan| plan.model.clone())
         .ok_or("unapproved_model")?;
     Ok((policy, model))
+}
+
+pub fn select_operator_model(
+    installed: &[u8],
+    encoded: &str,
+    id: &str,
+    revision: &str,
+) -> Result<(ApprovalPolicy, Model), &'static str> {
+    if installed.len() > 4 * 1024 * 1024 || encoded.len() > MAX_OPERATOR_PLAN_BYTES {
+        return Err("invalid_import_configuration");
+    }
+    let installed: WorkerApproval =
+        serde_json::from_slice(installed).map_err(|_| "invalid_import_configuration")?;
+    let plan: ApprovedPlan =
+        serde_json::from_str(encoded).map_err(|_| "invalid_import_configuration")?;
+    if plan.model.reference.id != id || plan.model.reference.revision != revision {
+        return Err("unapproved_model");
+    }
+    let policy = operator_plan_policy(&plan, &installed.plans)?;
+    Ok((policy, plan.model))
 }
 
 /// Copies or downloads only manifest-listed files, then verifies and atomically

@@ -2,9 +2,12 @@
 //! workload templates. This is not enforcement until a separately deployed
 //! admission webhook is configured to call it with failurePolicy: Fail.
 use crate::{
-    kube_import::{ImportJobConfig, import_job},
+    kube_import::{
+        ImportJobConfig, OPERATOR_PLAN_ANNOTATION, WorkerAction, annotate_operator_plan,
+        import_job, operator_import_job,
+    },
     kubernetes::{WorkloadConfig, workload},
-    orchestration::{ApprovalPolicy, ApprovedPlan},
+    orchestration::{ApprovalPolicy, ApprovedPlan, MAX_OPERATOR_PLAN_BYTES, operator_plan_policy},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +28,7 @@ pub struct AdmissionGuard {
     namespace: String,
     cluster_ip: IpAddr,
     objects: Vec<Value>,
+    config: GuardConfig,
 }
 
 impl AdmissionGuard {
@@ -44,20 +48,17 @@ impl AdmissionGuard {
             .workload
             .service_cluster_ip
             .ok_or("admission_service_ip_required")?;
-        if config.plans.is_empty() {
-            return Err("invalid_admission_configuration");
-        }
         let policy = ApprovalPolicy::new(config.plans.clone())?;
         let mut objects = Vec::new();
+        if let Some(mut claim) = config.workload.storage.pvc()? {
+            claim["metadata"]["namespace"] = json!(config.workload.namespace);
+            objects.push(claim);
+        }
         for plan in &config.plans {
             let generated = workload(&policy, plan, &config.workload)?;
-            for object in [
-                Some(generated.deployment),
-                generated.config_map,
-                generated.pvc,
-            ]
-            .into_iter()
-            .flatten()
+            for object in [Some(generated.deployment), generated.config_map]
+                .into_iter()
+                .flatten()
             {
                 if !objects.contains(&object) {
                     objects.push(object);
@@ -83,9 +84,10 @@ impl AdmissionGuard {
                 "system:serviceaccount:{}:{account}",
                 config.workload.namespace
             ),
-            namespace: config.workload.namespace,
+            namespace: config.workload.namespace.clone(),
             cluster_ip,
             objects,
+            config,
         })
     }
 
@@ -183,24 +185,58 @@ impl AdmissionGuard {
         {
             return false;
         }
-        self.objects.iter().any(|expected| {
-            let normalized;
-            let object = if resource == "jobs" {
-                normalized = match normalize_job(object) {
-                    Some(value) => value,
-                    None => return false,
-                };
-                &normalized
-            } else {
-                object
+        let normalized;
+        let object = if resource == "jobs" {
+            normalized = match normalize_job(object) {
+                Some(value) => value,
+                None => return false,
             };
-            matches_object(
-                object,
-                expected,
-                self.cluster_ip,
-                operation == Some("DELETE"),
-            )
-        })
+            &normalized
+        } else {
+            object
+        };
+        let deleting = operation == Some("DELETE");
+        self.objects
+            .iter()
+            .any(|expected| matches_object(object, expected, self.cluster_ip, deleting))
+            || self
+                .operator_object(object, resource, deleting)
+                .unwrap_or(false)
+    }
+
+    fn operator_object(&self, object: &Value, resource: &str, deleting: bool) -> Option<bool> {
+        let encoded = object["metadata"]["annotations"][OPERATOR_PLAN_ANNOTATION].as_str()?;
+        if encoded.len() > MAX_OPERATOR_PLAN_BYTES {
+            return None;
+        }
+        let plan: ApprovedPlan = serde_json::from_str(encoded).ok()?;
+        let policy = operator_plan_policy(&plan, &self.config.plans).ok()?;
+        let matches =
+            |expected: &Value| matches_object(object, expected, self.cluster_ip, deleting);
+        if resource == "jobs" {
+            let mut import = self.config.import.clone()?;
+            return Some(
+                [
+                    WorkerAction::Import,
+                    WorkerAction::Verify,
+                    WorkerAction::Delete,
+                ]
+                .into_iter()
+                .any(|action| {
+                    import.action = action;
+                    operator_import_job(&policy, &plan, &self.config.workload, &import, encoded)
+                        .is_ok_and(|job| matches(&job))
+                }),
+            );
+        }
+        let generated = workload(&policy, &plan, &self.config.workload).ok()?;
+        let mut expected = match resource {
+            "deployments" => generated.deployment,
+            "configmaps" => generated.config_map?,
+            _ => return None,
+        };
+        annotate_operator_plan(&mut expected, encoded);
+        Some(matches(&expected))
     }
 }
 
@@ -316,24 +352,22 @@ pub(crate) fn matches_object(
         ]
         .contains(&key.as_str())
     }) || !approved_labels(metadata.get("labels"), expected.pointer("/metadata/labels"))
-        || ["annotations", "ownerReferences", "finalizers"]
-            .iter()
-            .any(|key| {
-                metadata.get(*key).is_some_and(|value| {
-                    let first_deployment_revision = *key == "annotations"
-                        && kind == "Deployment"
-                        && old_object
-                        && value == &json!({"deployment.kubernetes.io/revision":"1"});
-                    let claim_protection = *key == "finalizers"
-                        && kind == "PersistentVolumeClaim"
-                        && value == &json!(["kubernetes.io/pvc-protection"]);
-                    !(value.is_null()
-                        || value.as_object().is_some_and(|m| m.is_empty())
-                        || value.as_array().is_some_and(|a| a.is_empty())
-                        || first_deployment_revision
-                        || claim_protection)
-                })
+        || !approved_annotations(
+            metadata.get("annotations"),
+            expected.pointer("/metadata/annotations"),
+            kind == "Deployment" && old_object,
+        )
+        || ["ownerReferences", "finalizers"].iter().any(|key| {
+            metadata.get(*key).is_some_and(|value| {
+                let claim_protection = *key == "finalizers"
+                    && kind == "PersistentVolumeClaim"
+                    && value == &json!(["kubernetes.io/pvc-protection"]);
+                !(value.is_null()
+                    || value.as_object().is_some_and(|m| m.is_empty())
+                    || value.as_array().is_some_and(|a| a.is_empty())
+                    || claim_protection)
             })
+        })
         || metadata
             .get("generateName")
             .is_some_and(|value| value.as_str() != Some(""))
@@ -355,6 +389,37 @@ pub(crate) fn matches_object(
                 equivalent(actual, expected, kind, cluster_ip, "/spec")
             }),
     }
+}
+
+fn approved_annotations(
+    actual: Option<&Value>,
+    expected: Option<&Value>,
+    deployment_revision: bool,
+) -> bool {
+    if expected.is_none()
+        && actual.is_none_or(|value| {
+            value.is_null()
+                || value.as_object().is_some_and(|map| map.is_empty())
+                || value.as_array().is_some_and(|array| array.is_empty())
+        })
+    {
+        return true;
+    }
+    let Some(mut actual) = actual.and_then(Value::as_object).cloned() else {
+        return false;
+    };
+    if deployment_revision
+        && actual
+            .get("deployment.kubernetes.io/revision")
+            .and_then(Value::as_str)
+            == Some("1")
+    {
+        actual.remove("deployment.kubernetes.io/revision");
+    }
+    expected.map_or_else(
+        || actual.is_empty(),
+        |value| value.as_object() == Some(&actual),
+    )
 }
 
 fn approved_labels(actual: Option<&Value>, expected: Option<&Value>) -> bool {
@@ -559,6 +624,33 @@ mod tests {
 
     fn allowed(guard: &AdmissionGuard, request: &Value) -> bool {
         guard.review(request).unwrap()["response"]["allowed"] == true
+    }
+
+    #[test]
+    fn operator_plan_reconstructs_workload_and_rejects_untrusted_images() {
+        let (guard, _, mut plan, config) = setup();
+        plan.profile.id = "browser-profile".into();
+        plan.profile.alias = "browser-model".into();
+        let policy = operator_plan_policy(&plan, &guard.config.plans).unwrap();
+        let mut deployment = workload(&policy, &plan, &config).unwrap().deployment;
+        annotate_operator_plan(&mut deployment, &serde_json::to_string(&plan).unwrap());
+        assert!(allowed(&guard, &review(deployment.clone(), "CREATE")));
+
+        deployment["metadata"]["uid"] = json!("deployment-1");
+        deployment["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = json!("1");
+        assert!(allowed(&guard, &review(deployment, "DELETE")));
+        let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+        let mut changed = workload(&policy, &plan, &config).unwrap().deployment;
+        annotate_operator_plan(&mut changed, &serde_json::to_string(&plan).unwrap());
+        changed["spec"]["template"]["spec"]["containers"][0]["securityContext"]["privileged"] =
+            json!(true);
+        assert!(!allowed(&guard, &review(changed, "CREATE")));
+
+        plan.runtime.image = format!("example.invalid/untrusted@sha256:{}", "e".repeat(64));
+        let policy = ApprovalPolicy::new(vec![plan.clone()]).unwrap();
+        let mut untrusted = workload(&policy, &plan, &config).unwrap().deployment;
+        annotate_operator_plan(&mut untrusted, &serde_json::to_string(&plan).unwrap());
+        assert!(!allowed(&guard, &review(untrusted, "CREATE")));
     }
 
     #[test]

@@ -1,0 +1,13 @@
+FROM docker.io/kyuz0/amd-strix-halo-toolboxes:vulkan-radv@sha256:c977bf628297ffd600d61c86caf0916dc977be7db5fe8d3b167b50a3d9e559e4
+ARG SOURCE_REVISION=uncommitted
+LABEL org.opencontainers.image.revision=$SOURCE_REVISION
+ENV HOME=/tmp
+USER 65532:65532
+RUN set -eu; \
+    /usr/bin/llama-server --help > /tmp/strix-llama-help; \
+    for option in --api-key-file --load-mode --metrics --no-slots --no-webui --spec-type; do \
+      grep -Fq -- "$option" /tmp/strix-llama-help; \
+    done; \
+    rm /tmp/strix-llama-help
+ENTRYPOINT ["/usr/bin/llama-server"]
+CMD []

@@ -244,11 +244,23 @@ impl Store {
         if !Self::save_model_entry(&tx, &plan.model)?
             || !Self::save_entry(&tx, "runtime", &plan.runtime.reference.key(), &plan.runtime)?
             || !Self::save_entry(&tx, "profile", &plan.profile.id, &plan.profile)?
+            || !Self::save_entry(
+                &tx,
+                "registered-runtime",
+                &plan.runtime.reference.key(),
+                &plan.runtime,
+            )?
         {
             return Ok(false);
         }
         tx.commit()?;
         Ok(true)
+    }
+    pub fn registered_runtime(&self, runtime: &Runtime) -> Result<bool> {
+        Ok(self
+            .get::<Runtime>("registered-runtime", &runtime.reference.key())?
+            .as_ref()
+            == Some(runtime))
     }
     pub fn model(&self, reference: &Revision) -> Result<Option<Model>> {
         self.get("model", &reference.key())

@@ -8,6 +8,8 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub const OPERATOR_PLAN_ANNOTATION: &str = "strix-manager.io/operator-plan";
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkerAction {
     #[default]
@@ -99,6 +101,26 @@ pub fn import_job(
     if config.action == WorkerAction::Delete {
         job["spec"]["activeDeadlineSeconds"] = json!(900);
     }
+    Ok(job)
+}
+
+pub fn annotate_operator_plan(object: &mut Value, plan: &str) {
+    object["metadata"]["annotations"][OPERATOR_PLAN_ANNOTATION] = json!(plan);
+}
+
+pub fn operator_import_job(
+    policy: &ApprovalPolicy,
+    plan: &ApprovedPlan,
+    workload: &WorkloadConfig,
+    config: &ImportJobConfig,
+    encoded_plan: &str,
+) -> Result<Value, &'static str> {
+    let mut job = import_job(policy, plan, workload, config)?;
+    annotate_operator_plan(&mut job, encoded_plan);
+    job["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_array_mut()
+        .ok_or("invalid_kubernetes_import_configuration")?
+        .push(json!(encoded_plan));
     Ok(job)
 }
 

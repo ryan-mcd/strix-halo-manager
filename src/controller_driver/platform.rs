@@ -519,6 +519,26 @@ impl Orchestrator for PlatformDriver {
         })
     }
 
+    fn register_runtime_plan(
+        &self,
+        plan: ApprovedPlan,
+        preview_only: bool,
+    ) -> BackendFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            self.client
+                .register_runtime_plan(&self.installation, &plan, preview_only)
+                .await
+                .map_err(|error| match error.message() {
+                    "invalid_approval_policy" => "invalid_approval_policy",
+                    "invalid_runtime_plan" => "invalid_runtime_plan",
+                    "runtime_plan_rejected" => "runtime_plan_rejected",
+                    "runtime_plan_write_failed" => "runtime_plan_write_failed",
+                    _ if error.code() == Code::Unimplemented => "runtime_setup_unavailable",
+                    _ => rpc_error(error),
+                })
+        })
+    }
+
     fn hub_search(
         &self,
         repo: String,

@@ -389,6 +389,66 @@ func (x *ProfileApproval) GetApproved() bool {
 	return false
 }
 
+type RuntimePlanRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	InstallationId string                 `protobuf:"bytes,1,opt,name=installation_id,json=installationId,proto3" json:"installation_id,omitempty"`
+	PlanJson       []byte                 `protobuf:"bytes,2,opt,name=plan_json,json=planJson,proto3" json:"plan_json,omitempty"`
+	PreviewOnly    bool                   `protobuf:"varint,3,opt,name=preview_only,json=previewOnly,proto3" json:"preview_only,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *RuntimePlanRequest) Reset() {
+	*x = RuntimePlanRequest{}
+	mi := &file_driver_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimePlanRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimePlanRequest) ProtoMessage() {}
+
+func (x *RuntimePlanRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_driver_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimePlanRequest.ProtoReflect.Descriptor instead.
+func (*RuntimePlanRequest) Descriptor() ([]byte, []int) {
+	return file_driver_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *RuntimePlanRequest) GetInstallationId() string {
+	if x != nil {
+		return x.InstallationId
+	}
+	return ""
+}
+
+func (x *RuntimePlanRequest) GetPlanJson() []byte {
+	if x != nil {
+		return x.PlanJson
+	}
+	return nil
+}
+
+func (x *RuntimePlanRequest) GetPreviewOnly() bool {
+	if x != nil {
+		return x.PreviewOnly
+	}
+	return false
+}
+
 type ProfileMemory struct {
 	state                protoimpl.MessageState `protogen:"open.v1"`
 	Profile              *ProfileRef            `protobuf:"bytes,1,opt,name=profile,proto3" json:"profile,omitempty"`
@@ -402,7 +462,7 @@ type ProfileMemory struct {
 
 func (x *ProfileMemory) Reset() {
 	*x = ProfileMemory{}
-	mi := &file_driver_proto_msgTypes[5]
+	mi := &file_driver_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -414,7 +474,7 @@ func (x *ProfileMemory) String() string {
 func (*ProfileMemory) ProtoMessage() {}
 
 func (x *ProfileMemory) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[5]
+	mi := &file_driver_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -427,7 +487,7 @@ func (x *ProfileMemory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfileMemory.ProtoReflect.Descriptor instead.
 func (*ProfileMemory) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{5}
+	return file_driver_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ProfileMemory) GetProfile() *ProfileRef {
@@ -480,7 +540,7 @@ type Operation struct {
 
 func (x *Operation) Reset() {
 	*x = Operation{}
-	mi := &file_driver_proto_msgTypes[6]
+	mi := &file_driver_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -492,7 +552,7 @@ func (x *Operation) String() string {
 func (*Operation) ProtoMessage() {}
 
 func (x *Operation) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[6]
+	mi := &file_driver_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -505,7 +565,7 @@ func (x *Operation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Operation.ProtoReflect.Descriptor instead.
 func (*Operation) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{6}
+	return file_driver_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Operation) GetInstallationId() string {
@@ -539,7 +599,7 @@ type ProfileRequest struct {
 
 func (x *ProfileRequest) Reset() {
 	*x = ProfileRequest{}
-	mi := &file_driver_proto_msgTypes[7]
+	mi := &file_driver_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -551,7 +611,7 @@ func (x *ProfileRequest) String() string {
 func (*ProfileRequest) ProtoMessage() {}
 
 func (x *ProfileRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[7]
+	mi := &file_driver_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -564,7 +624,7 @@ func (x *ProfileRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfileRequest.ProtoReflect.Descriptor instead.
 func (*ProfileRequest) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{7}
+	return file_driver_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ProfileRequest) GetOperation() *Operation {
@@ -593,7 +653,7 @@ type WorkloadIdentity struct {
 
 func (x *WorkloadIdentity) Reset() {
 	*x = WorkloadIdentity{}
-	mi := &file_driver_proto_msgTypes[8]
+	mi := &file_driver_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -605,7 +665,7 @@ func (x *WorkloadIdentity) String() string {
 func (*WorkloadIdentity) ProtoMessage() {}
 
 func (x *WorkloadIdentity) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[8]
+	mi := &file_driver_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -618,7 +678,7 @@ func (x *WorkloadIdentity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadIdentity.ProtoReflect.Descriptor instead.
 func (*WorkloadIdentity) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{8}
+	return file_driver_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *WorkloadIdentity) GetId() string {
@@ -653,7 +713,7 @@ type StopRequest struct {
 
 func (x *StopRequest) Reset() {
 	*x = StopRequest{}
-	mi := &file_driver_proto_msgTypes[9]
+	mi := &file_driver_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -665,7 +725,7 @@ func (x *StopRequest) String() string {
 func (*StopRequest) ProtoMessage() {}
 
 func (x *StopRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[9]
+	mi := &file_driver_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -678,7 +738,7 @@ func (x *StopRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopRequest.ProtoReflect.Descriptor instead.
 func (*StopRequest) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{9}
+	return file_driver_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *StopRequest) GetOperation() *Operation {
@@ -706,7 +766,7 @@ type ArtifactRequest struct {
 
 func (x *ArtifactRequest) Reset() {
 	*x = ArtifactRequest{}
-	mi := &file_driver_proto_msgTypes[10]
+	mi := &file_driver_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -718,7 +778,7 @@ func (x *ArtifactRequest) String() string {
 func (*ArtifactRequest) ProtoMessage() {}
 
 func (x *ArtifactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[10]
+	mi := &file_driver_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -731,7 +791,7 @@ func (x *ArtifactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArtifactRequest.ProtoReflect.Descriptor instead.
 func (*ArtifactRequest) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{10}
+	return file_driver_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ArtifactRequest) GetOperation() *Operation {
@@ -767,7 +827,7 @@ type CancelImportRequest struct {
 
 func (x *CancelImportRequest) Reset() {
 	*x = CancelImportRequest{}
-	mi := &file_driver_proto_msgTypes[11]
+	mi := &file_driver_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -779,7 +839,7 @@ func (x *CancelImportRequest) String() string {
 func (*CancelImportRequest) ProtoMessage() {}
 
 func (x *CancelImportRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[11]
+	mi := &file_driver_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -792,7 +852,7 @@ func (x *CancelImportRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelImportRequest.ProtoReflect.Descriptor instead.
 func (*CancelImportRequest) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{11}
+	return file_driver_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *CancelImportRequest) GetOperation() *Operation {
@@ -833,7 +893,7 @@ type HubSearchRequest struct {
 
 func (x *HubSearchRequest) Reset() {
 	*x = HubSearchRequest{}
-	mi := &file_driver_proto_msgTypes[12]
+	mi := &file_driver_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -845,7 +905,7 @@ func (x *HubSearchRequest) String() string {
 func (*HubSearchRequest) ProtoMessage() {}
 
 func (x *HubSearchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[12]
+	mi := &file_driver_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -858,7 +918,7 @@ func (x *HubSearchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubSearchRequest.ProtoReflect.Descriptor instead.
 func (*HubSearchRequest) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{12}
+	return file_driver_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *HubSearchRequest) GetInstallationId() string {
@@ -887,7 +947,7 @@ type HubApprovalRequest struct {
 
 func (x *HubApprovalRequest) Reset() {
 	*x = HubApprovalRequest{}
-	mi := &file_driver_proto_msgTypes[13]
+	mi := &file_driver_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -899,7 +959,7 @@ func (x *HubApprovalRequest) String() string {
 func (*HubApprovalRequest) ProtoMessage() {}
 
 func (x *HubApprovalRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[13]
+	mi := &file_driver_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -912,7 +972,7 @@ func (x *HubApprovalRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubApprovalRequest.ProtoReflect.Descriptor instead.
 func (*HubApprovalRequest) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{13}
+	return file_driver_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *HubApprovalRequest) GetInstallationId() string {
@@ -954,7 +1014,7 @@ type HubShard struct {
 
 func (x *HubShard) Reset() {
 	*x = HubShard{}
-	mi := &file_driver_proto_msgTypes[14]
+	mi := &file_driver_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -966,7 +1026,7 @@ func (x *HubShard) String() string {
 func (*HubShard) ProtoMessage() {}
 
 func (x *HubShard) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[14]
+	mi := &file_driver_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -979,7 +1039,7 @@ func (x *HubShard) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubShard.ProtoReflect.Descriptor instead.
 func (*HubShard) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{14}
+	return file_driver_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *HubShard) GetPath() string {
@@ -1015,7 +1075,7 @@ type HubFile struct {
 
 func (x *HubFile) Reset() {
 	*x = HubFile{}
-	mi := &file_driver_proto_msgTypes[15]
+	mi := &file_driver_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1027,7 +1087,7 @@ func (x *HubFile) String() string {
 func (*HubFile) ProtoMessage() {}
 
 func (x *HubFile) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[15]
+	mi := &file_driver_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1040,7 +1100,7 @@ func (x *HubFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubFile.ProtoReflect.Descriptor instead.
 func (*HubFile) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{15}
+	return file_driver_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *HubFile) GetPath() string {
@@ -1082,7 +1142,7 @@ type HubRepository struct {
 
 func (x *HubRepository) Reset() {
 	*x = HubRepository{}
-	mi := &file_driver_proto_msgTypes[16]
+	mi := &file_driver_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1094,7 +1154,7 @@ func (x *HubRepository) String() string {
 func (*HubRepository) ProtoMessage() {}
 
 func (x *HubRepository) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[16]
+	mi := &file_driver_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1107,7 +1167,7 @@ func (x *HubRepository) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubRepository.ProtoReflect.Descriptor instead.
 func (*HubRepository) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{16}
+	return file_driver_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *HubRepository) GetRepo() string {
@@ -1142,7 +1202,7 @@ type HubApproval struct {
 
 func (x *HubApproval) Reset() {
 	*x = HubApproval{}
-	mi := &file_driver_proto_msgTypes[17]
+	mi := &file_driver_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1154,7 +1214,7 @@ func (x *HubApproval) String() string {
 func (*HubApproval) ProtoMessage() {}
 
 func (x *HubApproval) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[17]
+	mi := &file_driver_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1167,7 +1227,7 @@ func (x *HubApproval) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubApproval.ProtoReflect.Descriptor instead.
 func (*HubApproval) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{17}
+	return file_driver_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *HubApproval) GetApprovedPlanJson() []byte {
@@ -1198,7 +1258,7 @@ type Observation struct {
 
 func (x *Observation) Reset() {
 	*x = Observation{}
-	mi := &file_driver_proto_msgTypes[18]
+	mi := &file_driver_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1210,7 +1270,7 @@ func (x *Observation) String() string {
 func (*Observation) ProtoMessage() {}
 
 func (x *Observation) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[18]
+	mi := &file_driver_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1223,7 +1283,7 @@ func (x *Observation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Observation.ProtoReflect.Descriptor instead.
 func (*Observation) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{18}
+	return file_driver_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *Observation) GetInstallationId() string {
@@ -1308,7 +1368,7 @@ type OperationResult struct {
 
 func (x *OperationResult) Reset() {
 	*x = OperationResult{}
-	mi := &file_driver_proto_msgTypes[19]
+	mi := &file_driver_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1320,7 +1380,7 @@ func (x *OperationResult) String() string {
 func (*OperationResult) ProtoMessage() {}
 
 func (x *OperationResult) ProtoReflect() protoreflect.Message {
-	mi := &file_driver_proto_msgTypes[19]
+	mi := &file_driver_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1333,7 +1393,7 @@ func (x *OperationResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationResult.ProtoReflect.Descriptor instead.
 func (*OperationResult) Descriptor() ([]byte, []int) {
-	return file_driver_proto_rawDescGZIP(), []int{19}
+	return file_driver_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *OperationResult) GetOperationId() string {
@@ -1383,7 +1443,11 @@ const file_driver_proto_rawDesc = "" +
 	"\x0finstallation_id\x18\x01 \x01(\tR\x0einstallationId\x125\n" +
 	"\aprofile\x18\x02 \x01(\v2\x1b.strix.driver.v1.ProfileRefR\aprofile\"-\n" +
 	"\x0fProfileApproval\x12\x1a\n" +
-	"\bapproved\x18\x01 \x01(\bR\bapproved\"\xc7\x02\n" +
+	"\bapproved\x18\x01 \x01(\bR\bapproved\"}\n" +
+	"\x12RuntimePlanRequest\x12'\n" +
+	"\x0finstallation_id\x18\x01 \x01(\tR\x0einstallationId\x12\x1b\n" +
+	"\tplan_json\x18\x02 \x01(\fR\bplanJson\x12!\n" +
+	"\fpreview_only\x18\x03 \x01(\bR\vpreviewOnly\"\xc7\x02\n" +
 	"\rProfileMemory\x125\n" +
 	"\aprofile\x18\x01 \x01(\v2\x1b.strix.driver.v1.ProfileRefR\aprofile\x123\n" +
 	"\x13host_capacity_bytes\x18\x02 \x01(\x04H\x00R\x11hostCapacityBytes\x88\x01\x01\x125\n" +
@@ -1482,7 +1546,7 @@ const file_driver_proto_rawDesc = "" +
 	"\x1aOPERATION_OUTCOME_REJECTED\x10\x02\x12\x1f\n" +
 	"\x1bOPERATION_OUTCOME_UNCERTAIN\x10\x03\x12\x1f\n" +
 	"\x1bOPERATION_OUTCOME_CANCELLED\x10\x04\x12!\n" +
-	"\x1dOPERATION_OUTCOME_IN_PROGRESS\x10\x052\xea\a\n" +
+	"\x1dOPERATION_OUTCOME_IN_PROGRESS\x10\x052\xc8\b\n" +
 	"\x0ePlatformDriver\x12H\n" +
 	"\aObserve\x12\x1f.strix.driver.v1.ObserveRequest\x1a\x1c.strix.driver.v1.Observation\x12^\n" +
 	"\x11IsProfileApproved\x12'.strix.driver.v1.ProfileApprovalRequest\x1a .strix.driver.v1.ProfileApproval\x12\\\n" +
@@ -1496,7 +1560,8 @@ const file_driver_proto_rawDesc = "" +
 	"\fCancelImport\x12$.strix.driver.v1.CancelImportRequest\x1a .strix.driver.v1.OperationResult\x12N\n" +
 	"\tSearchHub\x12!.strix.driver.v1.HubSearchRequest\x1a\x1e.strix.driver.v1.HubRepository\x12O\n" +
 	"\n" +
-	"ApproveHub\x12#.strix.driver.v1.HubApprovalRequest\x1a\x1c.strix.driver.v1.HubApprovalBAZ?github.com/ryan-mcd/strix-halo-manager/driver/internal/driverv1b\x06proto3"
+	"ApproveHub\x12#.strix.driver.v1.HubApprovalRequest\x1a\x1c.strix.driver.v1.HubApproval\x12\\\n" +
+	"\x13RegisterRuntimePlan\x12#.strix.driver.v1.RuntimePlanRequest\x1a .strix.driver.v1.ProfileApprovalBAZ?github.com/ryan-mcd/strix-halo-manager/driver/internal/driverv1b\x06proto3"
 
 var (
 	file_driver_proto_rawDescOnce sync.Once
@@ -1511,7 +1576,7 @@ func file_driver_proto_rawDescGZIP() []byte {
 }
 
 var file_driver_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_driver_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_driver_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_driver_proto_goTypes = []any{
 	(InstallationState)(0),         // 0: strix.driver.v1.InstallationState
 	(OperationOutcome)(0),          // 1: strix.driver.v1.OperationOutcome
@@ -1520,66 +1585,69 @@ var file_driver_proto_goTypes = []any{
 	(*ProfileRef)(nil),             // 4: strix.driver.v1.ProfileRef
 	(*ProfileApprovalRequest)(nil), // 5: strix.driver.v1.ProfileApprovalRequest
 	(*ProfileApproval)(nil),        // 6: strix.driver.v1.ProfileApproval
-	(*ProfileMemory)(nil),          // 7: strix.driver.v1.ProfileMemory
-	(*Operation)(nil),              // 8: strix.driver.v1.Operation
-	(*ProfileRequest)(nil),         // 9: strix.driver.v1.ProfileRequest
-	(*WorkloadIdentity)(nil),       // 10: strix.driver.v1.WorkloadIdentity
-	(*StopRequest)(nil),            // 11: strix.driver.v1.StopRequest
-	(*ArtifactRequest)(nil),        // 12: strix.driver.v1.ArtifactRequest
-	(*CancelImportRequest)(nil),    // 13: strix.driver.v1.CancelImportRequest
-	(*HubSearchRequest)(nil),       // 14: strix.driver.v1.HubSearchRequest
-	(*HubApprovalRequest)(nil),     // 15: strix.driver.v1.HubApprovalRequest
-	(*HubShard)(nil),               // 16: strix.driver.v1.HubShard
-	(*HubFile)(nil),                // 17: strix.driver.v1.HubFile
-	(*HubRepository)(nil),          // 18: strix.driver.v1.HubRepository
-	(*HubApproval)(nil),            // 19: strix.driver.v1.HubApproval
-	(*Observation)(nil),            // 20: strix.driver.v1.Observation
-	(*OperationResult)(nil),        // 21: strix.driver.v1.OperationResult
+	(*RuntimePlanRequest)(nil),     // 7: strix.driver.v1.RuntimePlanRequest
+	(*ProfileMemory)(nil),          // 8: strix.driver.v1.ProfileMemory
+	(*Operation)(nil),              // 9: strix.driver.v1.Operation
+	(*ProfileRequest)(nil),         // 10: strix.driver.v1.ProfileRequest
+	(*WorkloadIdentity)(nil),       // 11: strix.driver.v1.WorkloadIdentity
+	(*StopRequest)(nil),            // 12: strix.driver.v1.StopRequest
+	(*ArtifactRequest)(nil),        // 13: strix.driver.v1.ArtifactRequest
+	(*CancelImportRequest)(nil),    // 14: strix.driver.v1.CancelImportRequest
+	(*HubSearchRequest)(nil),       // 15: strix.driver.v1.HubSearchRequest
+	(*HubApprovalRequest)(nil),     // 16: strix.driver.v1.HubApprovalRequest
+	(*HubShard)(nil),               // 17: strix.driver.v1.HubShard
+	(*HubFile)(nil),                // 18: strix.driver.v1.HubFile
+	(*HubRepository)(nil),          // 19: strix.driver.v1.HubRepository
+	(*HubApproval)(nil),            // 20: strix.driver.v1.HubApproval
+	(*Observation)(nil),            // 21: strix.driver.v1.Observation
+	(*OperationResult)(nil),        // 22: strix.driver.v1.OperationResult
 }
 var file_driver_proto_depIdxs = []int32{
 	4,  // 0: strix.driver.v1.ProfileApprovalRequest.profile:type_name -> strix.driver.v1.ProfileRef
 	4,  // 1: strix.driver.v1.ProfileMemory.profile:type_name -> strix.driver.v1.ProfileRef
-	8,  // 2: strix.driver.v1.ProfileRequest.operation:type_name -> strix.driver.v1.Operation
+	9,  // 2: strix.driver.v1.ProfileRequest.operation:type_name -> strix.driver.v1.Operation
 	4,  // 3: strix.driver.v1.ProfileRequest.profile:type_name -> strix.driver.v1.ProfileRef
 	4,  // 4: strix.driver.v1.WorkloadIdentity.profile:type_name -> strix.driver.v1.ProfileRef
-	8,  // 5: strix.driver.v1.StopRequest.operation:type_name -> strix.driver.v1.Operation
-	10, // 6: strix.driver.v1.StopRequest.expected_workload:type_name -> strix.driver.v1.WorkloadIdentity
-	8,  // 7: strix.driver.v1.ArtifactRequest.operation:type_name -> strix.driver.v1.Operation
+	9,  // 5: strix.driver.v1.StopRequest.operation:type_name -> strix.driver.v1.Operation
+	11, // 6: strix.driver.v1.StopRequest.expected_workload:type_name -> strix.driver.v1.WorkloadIdentity
+	9,  // 7: strix.driver.v1.ArtifactRequest.operation:type_name -> strix.driver.v1.Operation
 	3,  // 8: strix.driver.v1.ArtifactRequest.model:type_name -> strix.driver.v1.RevisionRef
-	8,  // 9: strix.driver.v1.CancelImportRequest.operation:type_name -> strix.driver.v1.Operation
+	9,  // 9: strix.driver.v1.CancelImportRequest.operation:type_name -> strix.driver.v1.Operation
 	3,  // 10: strix.driver.v1.CancelImportRequest.model:type_name -> strix.driver.v1.RevisionRef
-	16, // 11: strix.driver.v1.HubFile.shards:type_name -> strix.driver.v1.HubShard
-	17, // 12: strix.driver.v1.HubRepository.files:type_name -> strix.driver.v1.HubFile
+	17, // 11: strix.driver.v1.HubFile.shards:type_name -> strix.driver.v1.HubShard
+	18, // 12: strix.driver.v1.HubRepository.files:type_name -> strix.driver.v1.HubFile
 	0,  // 13: strix.driver.v1.Observation.state:type_name -> strix.driver.v1.InstallationState
-	10, // 14: strix.driver.v1.Observation.workload:type_name -> strix.driver.v1.WorkloadIdentity
+	11, // 14: strix.driver.v1.Observation.workload:type_name -> strix.driver.v1.WorkloadIdentity
 	1,  // 15: strix.driver.v1.OperationResult.outcome:type_name -> strix.driver.v1.OperationOutcome
-	20, // 16: strix.driver.v1.OperationResult.observed:type_name -> strix.driver.v1.Observation
+	21, // 16: strix.driver.v1.OperationResult.observed:type_name -> strix.driver.v1.Observation
 	2,  // 17: strix.driver.v1.PlatformDriver.Observe:input_type -> strix.driver.v1.ObserveRequest
 	5,  // 18: strix.driver.v1.PlatformDriver.IsProfileApproved:input_type -> strix.driver.v1.ProfileApprovalRequest
 	5,  // 19: strix.driver.v1.PlatformDriver.ReadProfileMemory:input_type -> strix.driver.v1.ProfileApprovalRequest
-	9,  // 20: strix.driver.v1.PlatformDriver.CheckProfile:input_type -> strix.driver.v1.ProfileRequest
-	9,  // 21: strix.driver.v1.PlatformDriver.Activate:input_type -> strix.driver.v1.ProfileRequest
-	11, // 22: strix.driver.v1.PlatformDriver.Stop:input_type -> strix.driver.v1.StopRequest
-	12, // 23: strix.driver.v1.PlatformDriver.Import:input_type -> strix.driver.v1.ArtifactRequest
-	12, // 24: strix.driver.v1.PlatformDriver.Verify:input_type -> strix.driver.v1.ArtifactRequest
-	12, // 25: strix.driver.v1.PlatformDriver.DeleteModel:input_type -> strix.driver.v1.ArtifactRequest
-	13, // 26: strix.driver.v1.PlatformDriver.CancelImport:input_type -> strix.driver.v1.CancelImportRequest
-	14, // 27: strix.driver.v1.PlatformDriver.SearchHub:input_type -> strix.driver.v1.HubSearchRequest
-	15, // 28: strix.driver.v1.PlatformDriver.ApproveHub:input_type -> strix.driver.v1.HubApprovalRequest
-	20, // 29: strix.driver.v1.PlatformDriver.Observe:output_type -> strix.driver.v1.Observation
-	6,  // 30: strix.driver.v1.PlatformDriver.IsProfileApproved:output_type -> strix.driver.v1.ProfileApproval
-	7,  // 31: strix.driver.v1.PlatformDriver.ReadProfileMemory:output_type -> strix.driver.v1.ProfileMemory
-	21, // 32: strix.driver.v1.PlatformDriver.CheckProfile:output_type -> strix.driver.v1.OperationResult
-	21, // 33: strix.driver.v1.PlatformDriver.Activate:output_type -> strix.driver.v1.OperationResult
-	21, // 34: strix.driver.v1.PlatformDriver.Stop:output_type -> strix.driver.v1.OperationResult
-	21, // 35: strix.driver.v1.PlatformDriver.Import:output_type -> strix.driver.v1.OperationResult
-	21, // 36: strix.driver.v1.PlatformDriver.Verify:output_type -> strix.driver.v1.OperationResult
-	21, // 37: strix.driver.v1.PlatformDriver.DeleteModel:output_type -> strix.driver.v1.OperationResult
-	21, // 38: strix.driver.v1.PlatformDriver.CancelImport:output_type -> strix.driver.v1.OperationResult
-	18, // 39: strix.driver.v1.PlatformDriver.SearchHub:output_type -> strix.driver.v1.HubRepository
-	19, // 40: strix.driver.v1.PlatformDriver.ApproveHub:output_type -> strix.driver.v1.HubApproval
-	29, // [29:41] is the sub-list for method output_type
-	17, // [17:29] is the sub-list for method input_type
+	10, // 20: strix.driver.v1.PlatformDriver.CheckProfile:input_type -> strix.driver.v1.ProfileRequest
+	10, // 21: strix.driver.v1.PlatformDriver.Activate:input_type -> strix.driver.v1.ProfileRequest
+	12, // 22: strix.driver.v1.PlatformDriver.Stop:input_type -> strix.driver.v1.StopRequest
+	13, // 23: strix.driver.v1.PlatformDriver.Import:input_type -> strix.driver.v1.ArtifactRequest
+	13, // 24: strix.driver.v1.PlatformDriver.Verify:input_type -> strix.driver.v1.ArtifactRequest
+	13, // 25: strix.driver.v1.PlatformDriver.DeleteModel:input_type -> strix.driver.v1.ArtifactRequest
+	14, // 26: strix.driver.v1.PlatformDriver.CancelImport:input_type -> strix.driver.v1.CancelImportRequest
+	15, // 27: strix.driver.v1.PlatformDriver.SearchHub:input_type -> strix.driver.v1.HubSearchRequest
+	16, // 28: strix.driver.v1.PlatformDriver.ApproveHub:input_type -> strix.driver.v1.HubApprovalRequest
+	7,  // 29: strix.driver.v1.PlatformDriver.RegisterRuntimePlan:input_type -> strix.driver.v1.RuntimePlanRequest
+	21, // 30: strix.driver.v1.PlatformDriver.Observe:output_type -> strix.driver.v1.Observation
+	6,  // 31: strix.driver.v1.PlatformDriver.IsProfileApproved:output_type -> strix.driver.v1.ProfileApproval
+	8,  // 32: strix.driver.v1.PlatformDriver.ReadProfileMemory:output_type -> strix.driver.v1.ProfileMemory
+	22, // 33: strix.driver.v1.PlatformDriver.CheckProfile:output_type -> strix.driver.v1.OperationResult
+	22, // 34: strix.driver.v1.PlatformDriver.Activate:output_type -> strix.driver.v1.OperationResult
+	22, // 35: strix.driver.v1.PlatformDriver.Stop:output_type -> strix.driver.v1.OperationResult
+	22, // 36: strix.driver.v1.PlatformDriver.Import:output_type -> strix.driver.v1.OperationResult
+	22, // 37: strix.driver.v1.PlatformDriver.Verify:output_type -> strix.driver.v1.OperationResult
+	22, // 38: strix.driver.v1.PlatformDriver.DeleteModel:output_type -> strix.driver.v1.OperationResult
+	22, // 39: strix.driver.v1.PlatformDriver.CancelImport:output_type -> strix.driver.v1.OperationResult
+	19, // 40: strix.driver.v1.PlatformDriver.SearchHub:output_type -> strix.driver.v1.HubRepository
+	20, // 41: strix.driver.v1.PlatformDriver.ApproveHub:output_type -> strix.driver.v1.HubApproval
+	6,  // 42: strix.driver.v1.PlatformDriver.RegisterRuntimePlan:output_type -> strix.driver.v1.ProfileApproval
+	30, // [30:43] is the sub-list for method output_type
+	17, // [17:30] is the sub-list for method input_type
 	17, // [17:17] is the sub-list for extension type_name
 	17, // [17:17] is the sub-list for extension extendee
 	0,  // [0:17] is the sub-list for field type_name
@@ -1590,15 +1658,15 @@ func file_driver_proto_init() {
 	if File_driver_proto != nil {
 		return
 	}
-	file_driver_proto_msgTypes[5].OneofWrappers = []any{}
-	file_driver_proto_msgTypes[18].OneofWrappers = []any{}
+	file_driver_proto_msgTypes[6].OneofWrappers = []any{}
+	file_driver_proto_msgTypes[19].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_driver_proto_rawDesc), len(file_driver_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   20,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

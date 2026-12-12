@@ -1,11 +1,14 @@
 //! File staging and pinned Hub metadata used inside the Podman driver's image.
 //! The Go process owns request authorization, the operation journal and worker lifetime.
 
+use serde::Deserialize;
 use std::{io::Read, path::Path};
 use strix_manager::{
     domain::{Runtime, Source},
     hub::HubClient,
-    import_worker, store,
+    import_worker,
+    orchestration::{ApprovedPlan, MAX_OPERATOR_PLAN_BYTES, operator_plan_policy},
+    store,
 };
 
 fn read_ca(path: &Path) -> store::Result<Vec<u8>> {
@@ -18,6 +21,19 @@ fn read_ca(path: &Path) -> store::Result<Vec<u8>> {
 
 pub(super) async fn run(args: &[std::ffi::OsString]) -> store::Result<()> {
     match args {
+        [command] if command == "validate-plan" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request {
+                plan: ApprovedPlan,
+                installed: Vec<ApprovedPlan>,
+            }
+            let input: Request =
+                serde_json::from_reader(std::io::stdin().lock().take(
+                    16 * MAX_OPERATOR_PLAN_BYTES as u64 + MAX_OPERATOR_PLAN_BYTES as u64 + 1,
+                ))?;
+            operator_plan_policy(&input.plan, &input.installed)?;
+        }
         [command, ca, repo] if command == "search" => {
             let hub = HubClient::new(&read_ca(Path::new(ca))?)?;
             let metadata = hub
@@ -51,7 +67,12 @@ pub(super) async fn run(args: &[std::ffi::OsString]) -> store::Result<()> {
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let ca = if matches!(model.source, Source::HuggingFace { .. }) {
-                Some(read_ca(Path::new(ca))?)
+                let path = if ca.is_empty() {
+                    Path::new("/etc/ssl/certs/ca-certificates.crt")
+                } else {
+                    Path::new(ca)
+                };
+                Some(read_ca(path)?)
             } else {
                 None
             };

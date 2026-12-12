@@ -332,8 +332,11 @@ def main():
                 '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{provider_build}:/work:Z',
                 '-w', '/work', '--entrypoint', 'rustc', 'localhost/strix-builder:musl-fixed',
                 '--edition', '2024', '--target', 'x86_64-unknown-linux-musl', '-O', 'fixture.rs', '-o', 'fixture')
+            (provider_build / 'api-key-placeholder').touch()
             (provider_build / 'Containerfile').write_text(
-                'FROM scratch\nCOPY fixture /usr/bin/llama-server\nENTRYPOINT ["/usr/bin/llama-server"]\n')
+                'FROM scratch\nCOPY fixture /usr/bin/llama-server\n'
+                'COPY api-key-placeholder /run/secrets/ai-box-api-key\n'
+                'ENTRYPOINT ["/usr/bin/llama-server"]\n')
             run(*store, 'build', '--quiet', '--network', 'none', '-t', PROVIDER, provider_build)
             digest = output(*store, 'image', 'inspect', '--format', '{{.Digest}}', PROVIDER)
             repository = PROVIDER.rsplit(':', 1)[0]
@@ -342,7 +345,10 @@ def main():
             log = stack.enter_context((work / 'service.log').open('wb'))
             socket_path = root / 'api/podman.sock'
             upstream = work / 'engine.sock'
-            service = subprocess.Popen([*store, 'system', 'service', '--time', '0', f'unix://{upstream}'],
+            mounts = work / 'api-mounts.conf'
+            mounts.touch()
+            service = subprocess.Popen([*store, f'--default-mounts-file={mounts}',
+                                        'system', 'service', '--time', '0', f'unix://{upstream}'],
                                        stdout=log, stderr=log)
             stack.callback(stop_process, service)
             wait_for(upstream.is_socket, 'the disposable rootless Podman socket')

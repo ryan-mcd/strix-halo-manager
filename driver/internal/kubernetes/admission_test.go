@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/ryan-mcd/strix-halo-manager/driver/internal/driverv1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -54,6 +55,49 @@ func TestKubernetesIndependentAdmission(t *testing.T) {
 	if f.api.callsOf("POST/persistentvolumeclaims") != 1 || f.api.callsOf("POST/deployments") != 1 ||
 		f.api.callsOf("POST/jobs") != 2 {
 		t.Fatal("expected admitted claim, import, verification and inference writes")
+	}
+}
+
+func TestKubernetesOperatorRuntimePlan(t *testing.T) {
+	binary := os.Getenv("STRIX_KUBE_ADMISSION_BIN")
+	if binary == "" {
+		t.Skip("set STRIX_KUBE_ADMISSION_BIN to run the independent admission check")
+	}
+	f := newTestDriver(t, true)
+	validate := startFixtureGuard(t, binary, f)
+	var plan map[string]any
+	if err := json.Unmarshal(f.driver.plans["profile-a"].Plan, &plan); err != nil {
+		t.Fatal(err)
+	}
+	profile := plan["profile"].(map[string]any)
+	profile["id"], profile["alias"] = "browser-profile", "browser-model"
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.RuntimePlanRequest{InstallationId: f.driver.workload.Installation, PlanJson: raw, PreviewOnly: true}
+	if _, err := f.driver.RegisterRuntimePlan(t.Context(), request); err != nil || f.driver.plans["browser-profile"] != nil {
+		t.Fatalf("runtime preview changed driver state: %v", err)
+	}
+	request.PreviewOnly = false
+	for range 2 {
+		if _, err := f.driver.RegisterRuntimePlan(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := f.driver.plans["browser-profile"]
+	if saved == nil || len(f.driver.state.RuntimePlans) != 1 {
+		t.Fatal("expected one durable operator approval")
+	}
+	for kind, template := range map[resourceKind]*unstructured.Unstructured{deployments: saved.Deployment, jobs: saved.Import} {
+		if !validate("CREATE", kind, template, nil) {
+			t.Fatal("independent admission rejected an operator-approved template")
+		}
+		altered := template.DeepCopy()
+		if err := unstructured.SetNestedField(altered.Object, true, "spec", "template", "spec", "hostNetwork"); err != nil ||
+			validate("CREATE", kind, altered, nil) {
+			t.Fatal("independent admission accepted a modified operator template")
+		}
 	}
 }
 

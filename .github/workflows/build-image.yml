@@ -33,6 +33,15 @@ jobs:
             --driver-opt image=moby/buildkit@sha256:6eceb8971ce4fceb3daca562832642706238b7eea72941fcf9896c93c3c4a53e --use
       - name: Build the manager, drivers and matching helper
         run: bash scripts/build-ci-images.sh
+      - name: Build the llama.cpp Vulkan provider
+        run: |
+          docker buildx build --platform linux/amd64 --provenance=false \
+            --file runtimes/llama-cpp/Containerfile --tag localhost/strix-llama-cpp:test \
+            --build-arg "SOURCE_REVISION=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --output type=oci,dest=out/strix-llama-cpp.oci.tar runtimes/llama-cpp
+          python3 scripts/oci_manifest.py --runtime out/strix-llama-cpp.oci.tar > out/strix-llama-cpp.manifest.json
+          (cd out && sha256sum strix-llama-cpp.oci.tar strix-llama-cpp.manifest.json >> SHA256SUMS)
       - name: Build the shared Strata provider
         run: |
           context="$RUNNER_TEMP/strata-provider"
@@ -50,6 +59,7 @@ jobs:
             echo "Manager: $(jq -er .digest out/manifest.json)"
             echo "Podman driver: $(jq -er .digest out/strix-podman-driver.manifest.json)"
             echo "Kubernetes driver: $(jq -er .digest out/strix-kubernetes-driver.manifest.json)"
+            echo "llama.cpp provider: $(jq -er .digest out/strix-llama-cpp.manifest.json)"
             echo "shared Strata provider: $(jq -er .digest out/strix-strata.manifest.json)"
             echo 'Download the artifact and follow the testing instructions in README.md.'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -68,11 +78,13 @@ jobs:
             out/strix-podman-driver.oci.tar
             out/strix-kubernetes-driver.oci.tar
             out/strix-strata.oci.tar
+            out/strix-llama-cpp.oci.tar
             out/helper/strix-host
             out/manifest.json
             out/strix-podman-driver.manifest.json
             out/strix-kubernetes-driver.manifest.json
             out/strix-strata.manifest.json
+            out/strix-llama-cpp.manifest.json
             out/source-commit.txt
             out/SHA256SUMS
           if-no-files-found: error
@@ -86,8 +98,8 @@ jobs:
           sudo apt-get install -y skopeo
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           publish_image() {
-            local archive=$1 manifest=$2 repository=$3 image digest
-            image="$repository:test"
+            local archive=$1 manifest=$2 repository=$3 tag=${4:-test} image digest
+            image="$repository:$tag"
             digest="$(jq -er .digest "$manifest")"
             skopeo copy --preserve-digests "oci-archive:$archive" "docker://$image"
             test "$digest" = "$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://$image")"
@@ -99,6 +111,7 @@ jobs:
             publish_image "out/strix-$driver.oci.tar" "out/strix-$driver.manifest.json" "$repo-$driver"
           done
           publish_image out/strix-strata.oci.tar out/strix-strata.manifest.json "$repo-strata"
+          publish_image out/strix-llama-cpp.oci.tar out/strix-llama-cpp.manifest.json "$repo" llama-cpp-test
       - name: Remove builder
         if: always()
         run: docker buildx rm strix-test || true

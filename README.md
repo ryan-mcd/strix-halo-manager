@@ -38,12 +38,13 @@ Use `--demo` on both commands for a split simulation. The controller also accept
 
 ## Download the test images
 
-The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. After the Gitleaks check, it builds the Linux AMD64 manager, Podman driver, Kubernetes driver, shared Strata provider, and project vLLM image. It verifies the packaged executables and runs the console API smoke test. Successful pushes to `main` publish the test images to GitHub Container Registry.
+The **Build test image** GitHub Actions workflow runs for pull requests, pushes to `main`, and manual runs. After the Gitleaks check, it builds the Linux AMD64 manager, Podman driver, Kubernetes driver, and the llama.cpp, Strata, and vLLM provider images. It verifies the packaged executables and runs the console API smoke test. Successful pushes to `main` publish the test images to GitHub Container Registry.
 
 ```sh
 podman pull ghcr.io/ryan-mcd/strix-halo-manager:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-podman-driver:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-kubernetes-driver:test
+podman pull ghcr.io/ryan-mcd/strix-halo-manager:llama-cpp-test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-strata:test
 podman pull ghcr.io/ryan-mcd/strix-halo-manager-vllm:test
 podman tag ghcr.io/ryan-mcd/strix-halo-manager:test localhost/strix-manager:test
@@ -51,7 +52,7 @@ podman tag ghcr.io/ryan-mcd/strix-halo-manager:test localhost/strix-manager:test
 
 The packages may require authentication. The `:test` tags move with main-branch publications. Pin the manifest digests from one workflow run when you need to reproduce the exact tested images or record qualification evidence. For a development server that follows CI builds, see the [rootless Podman refresh procedure](docs/quick-start.md#follow-ci-test-images).
 
-Download and extract the `strix-test-image-<commit>` artifact. It contains `strix-manager.oci.tar`, `strix-podman-driver.oci.tar`, `strix-kubernetes-driver.oci.tar`, `strix-strata.oci.tar`, a manifest for each image, the matching host helper, the source commit and checksums. The Validate workflow also builds the manager and driver archives in its candidate artifact. GitHub builds the selected committed revision.
+Download and extract the `strix-test-image-<commit>` artifact. It contains the manager, both drivers, llama.cpp and Strata OCI archives, a manifest for each image, the matching host helper, the source commit and checksums. The Validate workflow also builds the manager and driver archives in its candidate artifact. GitHub builds the selected committed revision.
 
 In the extracted directory, verify the files and load the manager and selected driver.
 
@@ -61,6 +62,7 @@ image=$(podman pull --quiet "oci-archive:$PWD/strix-manager.oci.tar")
 podman tag "$image" localhost/strix-manager:test
 podman load -i strix-podman-driver.oci.tar       # Rootless Podman
 podman load -i strix-kubernetes-driver.oci.tar   # Local Kubernetes image staging
+podman load -i strix-llama-cpp.oci.tar     # llama.cpp Vulkan provider
 podman load -i strix-strata.oci.tar        # Shared Strata provider on Strix Halo
 ```
 

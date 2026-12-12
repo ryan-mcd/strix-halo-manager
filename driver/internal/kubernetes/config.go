@@ -69,11 +69,13 @@ type templates struct {
 	Verify        *unstructured.Unstructured `json:"verify"`
 	Delete        *unstructured.Unstructured `json:"delete"`
 
-	profile     pb.ProfileRef
-	model       pb.RevisionRef
-	modelDigest string
-	alias       string
-	adapter     string
+	profile       pb.ProfileRef
+	model         pb.RevisionRef
+	modelDigest   string
+	runtime       pb.RevisionRef
+	runtimeDigest string
+	alias         string
+	adapter       string
 }
 
 func fingerprint(raw []byte) (string, error) {
@@ -97,13 +99,20 @@ func (t *templates) loadReferences() error {
 	var plan struct {
 		Profile struct{ ID, Alias string }
 		Model   json.RawMessage
-		Runtime struct{ Adapter string }
+		Runtime json.RawMessage
 	}
 	if err := json.Unmarshal(t.Plan, &plan); err != nil {
 		return err
 	}
 	var model struct{ Reference struct{ ID, Revision string } }
+	var runtime struct {
+		Reference struct{ ID, Revision string }
+		Adapter   string
+	}
 	if err := json.Unmarshal(plan.Model, &model); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(plan.Runtime, &runtime); err != nil {
 		return err
 	}
 	planHash, err := fingerprint(t.Plan)
@@ -111,6 +120,10 @@ func (t *templates) loadReferences() error {
 		return err
 	}
 	modelHash, err := fingerprint(plan.Model)
+	if err != nil {
+		return err
+	}
+	runtimeHash, err := fingerprint(plan.Runtime)
 	if err != nil {
 		return err
 	}
@@ -122,7 +135,9 @@ func (t *templates) loadReferences() error {
 	t.profile = pb.ProfileRef{Id: plan.Profile.ID, PlanSha256: planHash}
 	t.model = pb.RevisionRef{Id: model.Reference.ID, Revision: model.Reference.Revision}
 	t.modelDigest = modelHash
-	t.alias, t.adapter = plan.Profile.Alias, plan.Runtime.Adapter
+	t.runtime = pb.RevisionRef{Id: runtime.Reference.ID, Revision: runtime.Reference.Revision}
+	t.runtimeDigest = runtimeHash
+	t.alias, t.adapter = plan.Profile.Alias, runtime.Adapter
 	return nil
 }
 
@@ -210,11 +225,23 @@ func loadConfig(path, renderer string) (config, workloadConfig, map[string]*temp
 			return c, w, nil, errors.New("driver paths must be absolute and clean")
 		}
 	}
-	input, err := json.Marshal(map[string]json.RawMessage{"workload": c.Workload, "import": c.Import, "plans": c.Plans})
+	plans, err := renderPlans(context.Background(), c, renderer, nil)
 	if err != nil {
 		return c, w, nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	return c, w, plans, nil
+}
+
+func renderPlans(ctx context.Context, c config, renderer string, operator json.RawMessage) (map[string]*templates, error) {
+	parameters := map[string]any{"workload": c.Workload, "import": c.Import, "plans": c.Plans}
+	if operator != nil {
+		parameters["operator_plans"] = []json.RawMessage{operator}
+	}
+	input, err := json.Marshal(parameters)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, renderer)
 	cmd.Env = []string{"LC_ALL=C"}
@@ -222,21 +249,21 @@ func loadConfig(path, renderer string) (config, workloadConfig, map[string]*temp
 	var out templateOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return c, w, nil, errors.New("Kubernetes template generation rejected the approval configuration")
+		return nil, errors.New("Kubernetes template generation rejected the approval configuration")
 	}
 	var generated []templates
-	if err := json.Unmarshal(out.Bytes(), &generated); err != nil || len(generated) < 1 || len(generated) > 64 {
-		return c, w, nil, errors.New("invalid generated Kubernetes approval configuration")
+	if err := json.Unmarshal(out.Bytes(), &generated); err != nil || len(generated) > 64 || (operator != nil && len(generated) != 1) {
+		return nil, errors.New("invalid generated Kubernetes approval configuration")
 	}
 	plans := make(map[string]*templates, len(generated))
 	for i := range generated {
 		t := &generated[i]
 		if err := t.loadReferences(); err != nil || plans[t.profile.Id] != nil {
-			return c, w, nil, errors.New("invalid generated profile")
+			return nil, errors.New("invalid generated profile")
 		}
 		plans[t.profile.Id] = t
 	}
-	return c, w, plans, nil
+	return plans, nil
 }
 
 type templateOutput struct{ bytes.Buffer }

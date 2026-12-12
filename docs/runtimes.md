@@ -1,6 +1,12 @@
 # Runtime adapters
 
-The repository groups runtime build sources by container image. Strata's Qwen4, Inkling, and Flash Next launchers live alongside their shared build recipe. The vLLM remediation image has its own recipe. [Strata build sources](../runtimes/strata) · [vLLM build sources](../runtimes/vllm)
+The repository groups runtime build sources by container image. Strata's Qwen4, Inkling, and Flash Next launchers live alongside their shared build recipe. The vLLM remediation image has its own recipe. [llama.cpp build](../runtimes/llama-cpp) · [Strata build](../runtimes/strata) · [vLLM build](../runtimes/vllm)
+
+## Choose a provider image in the console
+
+In **Runtimes**, the presets default to the project's most recently published CI image. The Strata presets share the `strix-halo-manager-strata:test` tag. llama.cpp and vLLM use `strix-halo-manager:llama-cpp-test` and `strix-halo-manager-vllm:test`. Select an existing GGUF model for llama.cpp. The vLLM preset starts with the SmolLM2 reference model.
+
+Enter a tag from a public GHCR or Docker Hub repository, or a digest reference for an image you already know. The controller looks up the tag over HTTPS and the resulting configuration records the exact digest. A tag moving later does not change an existing profile. To configure a newer image from an existing plan, including a loaded Flash Next bundle, open **Change provider image** and select **Use image**. The controller needs HTTPS egress to the selected public registry and its token service for tag lookups.
 
 ## Prepare Strata Qwen4 for the split deployment
 
@@ -70,9 +76,9 @@ The generated profile uses a 2,048-token context, a 36 GiB provider limit, and o
 
 ### Configure the plan in the console
 
-Sign in as an operator and open **Runtimes**. Use **Configure Strata Qwen4** with the provider image digest, or use **Load approval JSON** with the bundle's `approval.json`. You can also select a model and runtime already in the catalog. Set the profile name, alias, and runtime settings. Give changed settings a new profile name. **Check configuration** shows whether the controller has the runtime and whether the driver approves this exact plan. **Export approval** downloads the reviewed settings for the administrator to apply below.
+Sign in with the operator token and open **Runtimes**. Use **Configure Strata Qwen4** with the default CI tag, or choose **Load approval JSON** to load the bundle's `approval.json`. Set the profile name, alias, and runtime settings. Give changed settings a new profile name. Choose **Save profile** to register the configuration with the platform driver. **Check configuration** shows whether the driver can save the plan. **Download configuration** saves a copy you can load on another installation.
 
-After the deployment has loaded the approved settings, check the plan again and choose **Save approved profile**. Then verify and import the model in **Library** and activate the profile in **Run a model**. The browser handles the configuration and status checks. The administrator provides the digest-pinned image, model files, and platform approval.
+After saving the profile, verify and import the model in **Library**, then activate it in **Run a model**. The platform pulls the approved image by digest when it needs it. The project CI images and images already trusted by the deployment for the same adapter can be configured in the browser. Prepared offline models also need their bundle staged in the installation's offline source. The following deployment procedures describe how to stage offline files and how the person who manages the host or cluster can establish trust for additional images.
 
 ### Install on rootless Podman
 
@@ -123,11 +129,11 @@ kubectl -n strix rollout status deployment/strix-controller
 
 Return to **Runtimes** to save the approved profile. Verify import and inference through the gateway. [Verify a served model](quick-start.md#run-and-verify-a-model)
 
-## Customize and restart a running profile
+## Customize a running or future profile
 
-Open **Runtimes → Customize** or choose **Customize** beside a saved profile in **Run a model**. Select the model and runtime's profile, then use its sliders and switches or choose an **Approved configuration**. Each slider moves between the values in the installation's approved profiles. The current settings stay visible under **Active configuration** while you edit. **Apply and restart** activates the selected configuration. **Restart runtime** recreates the current workload with the same settings. Confirm the restart and watch **Overview → Recent jobs** for its outcome.
+Open **Customize** in the sidebar. If inference is running, the page opens on **Running profile** and shows the settings currently in use. Choose **Edit settings** to change the values, name the new configuration, then choose **Save and restart** to apply it. **Restart runtime** recreates the workload using the current profile. Watch **Overview → Recent jobs** for the result.
 
-Use **Set new tuning values** to edit settings outside the approved combinations. The page shows controls for the selected runtime and uses number fields and menus for precise values. Enter a new profile name and click **Export tuning approval**. The administrator loads that JSON with the platform's approval procedure above. Then select the newly approved profile in **Customize** and click **Apply and restart**. The existing profile remains available for rollback. Controls such as batch size describe when zero or **Engine default** delegates the value to the engine. [Tuning options and launcher flags](../driver/internal/runtimeoptions/options.json)
+Choose **Future profile** to edit a saved configuration for later. When setting up a new runtime, use **Runtimes → Customize settings** to edit it before the profile is saved. **Save for later** stores the profile while inference continues on its current configuration. After the model is verified in **Library**, choose **Activate profile** when you want to use it. The **Approved configuration** menu lists other saved settings for the same pairing when available. [Tuning options and launcher flags](../driver/internal/runtimeoptions/options.json)
 
 For the expanded Strata Qwen4 and Inkling settings, select **Provider includes advanced tuning** when configuring the shared provider digest in **Runtimes**. Existing provider revisions can continue to serve their approved profiles. [Shared provider build](#get-the-provider-image)
 
@@ -137,7 +143,7 @@ Administrators can include multiple exact profiles for the same model, runtime r
 
 Add `--framework-desktop` to either installation command above with the reviewed model and runtime plans as input. The merger adds a `-framework-desktop` profile for each supported pair it can fill in. It carries forward the reviewed context, memory limits, and explicit tuning values. Strata Qwen4 and Inkling require a provider image that advertises `runtime_tuning_v1`. Add `--strata-mtp-variants` as well to publish both MTP settings for a verified Qwen4 draft pack.
 
-After the deployment loads the generated configuration, open **Runtimes → Customize**, select the Framework Desktop profile, and choose **Restore defaults** to load its starting values. **Apply and restart** starts the selected profile. **Restart runtime** starts a fresh workload with the active profile. Podman reads the settings from mounted JSON files. Kubernetes reads the same settings from ConfigMaps used by the catalog, driver, and admission controller. [Preset values](../deploy/framework-desktop-tuning.json) · [Research and verification](evidence/framework-desktop-runtime-tuning.md)
+After the deployment loads the generated configuration, open **Customize**, choose **Future profile**, and select the Framework Desktop profile. Choose **Activate profile** to use the selected settings. In the editor, **Restore defaults** loads the runtime's starting values. Podman reads the settings from mounted JSON files. Kubernetes reads the same settings from ConfigMaps used by the catalog, driver, and admission controller. [Preset values](../deploy/framework-desktop-tuning.json) · [Research and verification](evidence/framework-desktop-runtime-tuning.md)
 
 ## Qwen3.8 Flash Next UD-IQ2_XS on the shared Strata provider
 
@@ -148,7 +154,7 @@ python3 scripts/prepare-strata-flash-next.py \
   --gguf-dir "$weights" --provider "$provider" --output "$work/flash-next"
 ```
 
-Use the resulting `approval.json` and `offline/` directory with the Podman or Kubernetes installation procedure above. In **Runtimes**, choose **Load approval JSON** to inspect the plan. After installing its approval, open **Library** and choose **Verify and import**. Select `qwen38-flash-next-ud-iq2-xs` in **Customize**, then use **Apply and restart**. New setting combinations are available through **Set new tuning values** and the approval export. When switching models on Kubernetes, drain the current workload first if the new model still needs importing into the shared model claim.
+Open **Runtimes → Configure Strata Qwen3.8 Flash Next**, choose **Load Flash Next approval JSON**, and save the profile. Stage the bundle's `offline/` directory in the Podman or Kubernetes installation's offline source. Open **Library** and choose **Verify and import**. In **Customize**, choose **Future profile**, select `qwen38-flash-next-ud-iq2-xs`, and choose **Activate profile**. Use **Edit settings** to create additional profiles. When switching models on Kubernetes, drain the current workload first if the new model still needs importing into the shared model claim.
 
 | Control | Starting value | Effect |
 | --- | --- | --- |
@@ -196,7 +202,7 @@ For an offline model with sidecars, use the `draft` role for one compatible stan
 
 The serving RPC selects only the approved files at the pinned Hub commit. It compares metadata and publisher LFS hashes, verifies an exact file inventory and every SHA-256 locally, and atomically publishes the verified directory. The adapter rejects pickle checkpoints, arbitrary Python modules, remote-code mappings, unchecked shard references and symlinks. The separate read-only model mount uses the pinned toolbox's `/opt/venv/bin/python`, vLLM's OpenAI module and safetensors-only mode. Compiler/cache files live in a serving-owned directory per runtime digest. HF and Transformers run offline when the server is active.
 
-Use the project-built Python 3.14 vLLM image and its digest-bound `approval.json` from the `strix-vllm-<commit>` CI artifact. For an isolated deployment using its local OCI layout, use `approval-local.json`. These approval files include the SmolLM2 reference model and the default vLLM runtime and profile. Install the approval, then use **Library** to import the model and **Run a model** to activate it. The pinned upstream image in the legacy examples remains available for existing configurations. [CI test images](../README.md#download-the-test-images)
+In **Runtimes**, choose **Configure vLLM** to set up the SmolLM2 reference model with the project-built Python 3.14 image. You can also load the digest-bound `approval.json` from the `strix-vllm-<commit>` CI artifact. For an isolated deployment using its local OCI layout, use `approval-local.json` after the deployment trusts that local image. Save the profile, use **Library** to import the model, and activate it in **Run a model**. [CI test images](../README.md#download-the-test-images)
 
 The default image uses vLLM's ROCm 10.1 base and runs as UID 65532. CI verifies and assembles the OCI layout without unpacking the GPU libraries. The earlier Kyuz0-based Python 3.12 remediation recipe remains available for legacy qualification. [Default build](../scripts/build-vllm-provider.sh) · [Legacy remediation](vllm-remediation.md)
 

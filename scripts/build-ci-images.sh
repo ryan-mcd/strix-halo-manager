@@ -12,6 +12,7 @@ build_image() {
     local target=$1 name=$2 manifest=$3
     docker buildx build --platform linux/amd64 --provenance=false --file Containerfile --target "$target" \
         --tag "localhost/$name:test" --label "org.opencontainers.image.source=$source_url" \
+        --build-arg "STRIX_IMAGE_REPOSITORY=ghcr.io/${GITHUB_REPOSITORY,,}" \
         --build-arg "SOURCE_REVISION=$revision" --build-arg "SOURCE_DATE_EPOCH=$epoch" \
         --output "type=oci,rewrite-timestamp=true,dest=out/$name.oci.tar" .
     python3 scripts/oci_manifest.py "out/$name.oci.tar" > "out/$manifest"

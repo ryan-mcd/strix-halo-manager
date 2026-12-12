@@ -9,7 +9,7 @@ let events;
 let pendingRefresh;
 let catalogJobVersion;
 let visibleJob;
-let visibleVerificationTooltip;
+let visibleTooltip;
 const pages = new Set(["overview", "library", "runtimes", "customize", "run", "compare"]);
 const errors = {
   invalid_credentials: "The access token was rejected.",
@@ -19,7 +19,6 @@ const errors = {
   runtime_unapproved: "The administrator has not approved this runtime revision.",
   unapproved_plan: "The administrator must approve this exact model, runtime, and profile before activation.",
   unapproved_model: "The administrator must approve this exact model before import.",
-  driver_unavailable: "The Podman driver is unavailable.",
   hub_discovery_unavailable: "Hugging Face model discovery is not enabled for this deployment.",
   hub_metadata_failed: "Could not retrieve public model information from Hugging Face.",
   invalid_hub_repository: "Enter a repository as owner/name.",
@@ -56,7 +55,16 @@ const errors = {
   externally_managed_or_unhealthy: "The current service is outside console control or unhealthy. Inspect it on the host.",
   origin_mismatch: "The request origin did not match the configured console address.",
   invalid_artifact_manifest: "Check the artifact paths, sizes, hashes and revision against the manifest contract.",
-  invalid_provider_image: "Enter the provider repository followed by @sha256: and its 64-character digest.",
+  invalid_provider_image: "Enter a complete image reference with a tag or SHA-256 digest.",
+  provider_image_lookup_failed: "Could not resolve this image tag. Check that it exists in the public registry and try again.",
+  provider_image_registry_unsupported: "Tag lookup supports public GHCR and Docker Hub images. Enter a digest for other registries.",
+  runtime_setup_unavailable: "This deployment needs the current controller and platform driver to save new runtime configurations.",
+  runtime_plan_rejected: "The platform rejected this configuration. Use a project CI image or an image already trusted for this runtime and check the model and settings.",
+  invalid_runtime_plan: "Check the model, runtime, and profile settings.",
+  invalid_approval_policy: "A conflicting profile or revision already exists, or this installation has reached its profile limit.",
+  runtime_plan_write_failed: "The platform could not store the configuration. Retry the save.",
+  driver_unavailable: "The platform driver is unavailable.",
+  podman_image_unavailable: "Podman could not pull the approved runtime image. Check that the image is available to the serving account.",
   immutable_revision: "The catalog already has different content for this revision or profile name.",
   invalid_settings: "Use settings within the selected runtime’s allowed ranges.",
   unsupported_tuning_option: "This provider revision does not support the selected tuning option.",
@@ -85,27 +93,26 @@ function action(label, run, primary = false) {
   return button;
 }
 
-function showVerificationTooltip(tooltip) {
-  if (visibleVerificationTooltip) visibleVerificationTooltip.hidden = true;
+function showTooltip(tooltip) {
+  if (visibleTooltip) visibleTooltip.hidden = true;
   if (tooltip) tooltip.hidden = false;
-  visibleVerificationTooltip = tooltip;
+  visibleTooltip = tooltip;
 }
 
-function verificationControl(button, id, explanation) {
-  const control = node("span", undefined, "verification-control");
-  const help = node("button", "?", "verification-help");
+function addHelpTooltip(control, described, id, label, explanation) {
+  const help = node("button", "?", "help-button");
   help.type = "button";
-  help.setAttribute("aria-label", "What does verification check?");
-  const tooltip = node("span", explanation, "verification-tooltip");
+  help.setAttribute("aria-label", label);
+  const tooltip = node("span", explanation, "help-tooltip");
   tooltip.id = id;
   tooltip.hidden = true;
   tooltip.setAttribute("role", "tooltip");
-  button.setAttribute("aria-describedby", id);
+  described.setAttribute("aria-describedby", id);
   help.setAttribute("aria-describedby", id);
-  control.append(button, help, tooltip);
-  const show = () => showVerificationTooltip(tooltip);
+  control.append(help, tooltip);
+  const show = () => showTooltip(tooltip);
   const hide = () => {
-    if (visibleVerificationTooltip === tooltip) showVerificationTooltip();
+    if (visibleTooltip === tooltip) showTooltip();
   };
   control.addEventListener("pointerenter", (event) => { if (event.pointerType !== "touch") show(); });
   control.addEventListener("pointerleave", (event) => {
@@ -116,15 +123,21 @@ function verificationControl(button, id, explanation) {
     if (!control.contains(event.relatedTarget) && !control.matches(":hover")) hide();
   });
   help.addEventListener("click", show);
+}
+
+function verificationControl(button, id, explanation) {
+  const control = node("span", undefined, "help-control");
+  control.append(button);
+  addHelpTooltip(control, button, id, "What does verification check?", explanation);
   return control;
 }
 
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && visibleVerificationTooltip) showVerificationTooltip();
+  if (event.key === "Escape" && visibleTooltip) showTooltip();
 });
 document.addEventListener("pointerdown", (event) => {
-  if (visibleVerificationTooltip && !visibleVerificationTooltip.parentElement.contains(event.target)) {
-    showVerificationTooltip();
+  if (visibleTooltip && !visibleTooltip.parentElement.contains(event.target)) {
+    showTooltip();
   }
 });
 
@@ -185,7 +198,7 @@ function displayPage() {
   const page = pages.has(hash) ? hash : "overview";
   for (const id of pages) byId(id).hidden = id !== page;
   for (const link of document.querySelectorAll("nav a")) {
-    if (link.hash === "#" + page || (page === "customize" && link.hash === "#runtimes")) link.setAttribute("aria-current", "page");
+    if (link.hash === "#" + page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
   if (page === "overview") chart();
@@ -335,7 +348,10 @@ function updateStatus() {
   const reported = jobs.find((job) => job.id === visibleJob);
   if (reported) feedback("Job " + reported.id + " · " + (reported.error ? explain(reported.error) : explain(reported.phase)), reported.id);
   updateBenchmarks(status.benchmarks);
-  if (catalog) updateTuningStatus();
+  if (catalog) {
+    if (location.hash === "#customize" && !tuningEditor && tuningSource !== tuningSelection()) renderTuning();
+    else updateTuningStatus();
+  }
   chart();
 }
 
@@ -387,6 +403,7 @@ function option(label, value) {
 const profileForm = byId("profile-form");
 const runtimePlanForm = byId("runtime-plan");
 const runtimePairForm = byId("runtime-pair");
+const runtimePresetForms = document.querySelectorAll("[data-runtime-preset]");
 let runtimePlan;
 let runtimeCheck;
 let hubSelection;
@@ -488,6 +505,16 @@ function renderRuntimeCatalog() {
   byId("runtime-list").replaceChildren(...(cards.length ? cards : [node("p", "No runtimes in the catalog.", "muted")]));
   setConfigOptions(runtimePairForm.elements.model, catalog.models.map((model) => option(model.name, ref(model.reference))));
   setConfigOptions(runtimePairForm.elements.runtime, catalog.runtimes.map(({manifest}) => option(manifest.name, ref(manifest.reference))));
+  setConfigOptions(byId("llama-preset").elements.model, catalog.models.filter((model) => model.format === "gguf")
+    .map((model) => option(model.name, ref(model.reference))));
+  for (const form of runtimePresetForms) {
+    const input = form.elements.image;
+    const defaultImage = catalog.runtime_image_defaults?.[form.dataset.runtimeAdapter] || "";
+    if (!input.defaultValue) {
+      input.defaultValue = defaultImage;
+      if (!input.value) input.value = defaultImage;
+    }
+  }
 }
 
 function planSettings(form) {
@@ -501,19 +528,19 @@ function setRuntimeCheck(check) {
   output.replaceChildren();
   if (check) {
     output.append(
-      stat("Runtime", check.runtime_configured ? "Configured" : "Administrator configuration required"),
-      stat("Exact plan", check.driver_approved == null ? "Approval check unavailable" : check.driver_approved ? "Driver approved" : "Awaiting driver approval"),
+      stat("Configuration", check.profile_saved && check.driver_approved ? "Saved" :
+        check.can_save ? "Ready to save" : explain(check.save_error)),
       stat("Model", check.model_verified ? "Verified" : "Import required"),
-      stat("Profile", check.profile_saved ? "Saved" : "Pending")
     );
   }
-  runtimePlanForm.querySelector('[value="save"]').disabled = !check?.runtime_configured || check.driver_approved !== true;
+  runtimePlanForm.querySelector('[value="save"]').disabled = check?.can_save === false;
 }
 
 function openRuntimePlan(plan) {
   runtimePlan = plan;
   runtimePlanForm.elements.id.value = plan.profile.id;
   runtimePlanForm.elements.alias.value = plan.profile.alias;
+  runtimePlanForm.elements.image.value = catalog.runtime_image_defaults?.[plan.runtime.adapter] || plan.runtime.image;
   byId("runtime-plan-pair").textContent = plan.model.name + " · " + plan.runtime.name + " · " + plan.runtime.image;
   byId("runtime-plan-settings").replaceChildren(...parameterControls(
     plan.runtime.parameters, new Map(Object.entries(plan.profile.settings))
@@ -545,13 +572,25 @@ function downloadApproval(plan) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-for (const [formId, preset] of [["strata-preset", "strata-qwen4"], ["strata-inkling-preset", "strata-inkling"]]) {
-  byId(formId).addEventListener("submit", async (event) => {
+for (const form of runtimePresetForms) {
+  const tuning = form.elements.tuning;
+  if (tuning) {
+    addHelpTooltip(tuning.closest(".help-control"), tuning, form.id + "-tuning-help", "What does advanced tuning mean?",
+      "Check this for the current project-built Strata image or another image with the same tuning support. This tells Strix to offer extra settings such as KV cache precision when you choose Edit settings in Customize. Leave it unchecked for older images that lack this support.");
+  }
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const button = event.submitter;
+    if (button) button.disabled = true;
     try {
-      const fields = event.currentTarget.elements;
-      openRuntimePlan(await request(endpoints + "/runtime-setup/" + preset, {image: fields.image.value.trim(), tuning: fields.tuning.checked}));
+      const fields = form.elements;
+      const input = {image: fields.image.value.trim()};
+      if (fields.tuning) input.tuning = fields.tuning.checked;
+      if (fields.model) input.model = catalog.models.find((model) => ref(model.reference) === fields.model.value)?.reference;
+      openRuntimePlan(await request(endpoints + "/runtime-setup/" + form.dataset.runtimePreset, input));
+      runtimePlanForm.querySelector("h2").focus();
     } catch (error) { byId("runtime-feedback").textContent = explain(error.message); }
+    finally { if (button) button.disabled = false; }
   });
 }
 
@@ -565,7 +604,7 @@ runtimePairForm.addEventListener("submit", (event) => {
   }});
 });
 
-byId("runtime-bundle").addEventListener("change", async (event) => {
+async function loadRuntimeBundle(event) {
   const input = event.currentTarget;
   const file = input.files[0];
   input.value = "";
@@ -574,14 +613,27 @@ byId("runtime-bundle").addEventListener("change", async (event) => {
     if (file.size > 55_000) throw new Error("Select an approval JSON file under 55 KB.");
     const raw = JSON.parse(await file.text());
     if (!Array.isArray(raw?.plans) || raw.plans.length !== 1) throw new Error("Load approval JSON containing one plan.");
-    const [plan] = raw.plans;
+    let [plan] = raw.plans;
+    if (input.dataset.runtimeBundle && plan?.runtime?.adapter !== input.dataset.runtimeBundle) {
+      throw new Error("Choose the approval.json from your prepared Qwen3.8 Flash Next bundle.");
+    }
+    if (!plan?.runtime?.image?.includes("@sha256:")) {
+      plan = await request(endpoints + "/runtime-setup/image", {plan, image:plan?.runtime?.image});
+    }
     const check = await request(endpoints + "/runtime-setup/check", plan);
     openRuntimePlan(plan);
     setRuntimeCheck(check);
+    runtimePlanForm.querySelector("h2").focus();
   } catch (error) { byId("runtime-feedback").textContent = explain(error.message); }
+}
+
+document.querySelectorAll("[data-runtime-bundle]").forEach((input) => {
+  input.addEventListener("change", loadRuntimeBundle);
 });
 
-runtimePlanForm.addEventListener("input", () => setRuntimeCheck(null));
+runtimePlanForm.addEventListener("input", (event) => {
+  if (event.target.name !== "image") setRuntimeCheck(null);
+});
 runtimePlanForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = event.submitter;
@@ -591,6 +643,18 @@ runtimePlanForm.addEventListener("submit", async (event) => {
   output.textContent = "";
   if (button) button.disabled = true;
   try {
+    if (step === "image") {
+      const image = runtimePlanForm.elements.image.value.trim();
+      const updated = await request(endpoints + "/runtime-setup/image", {plan, image});
+      if (JSON.stringify(currentRuntimePlan()) === JSON.stringify(plan)) openRuntimePlan(updated);
+      return;
+    }
+    if (step === "customize") {
+      tuningSetup = plan;
+      openTuning("future", "@draft");
+      await editTuning();
+      return;
+    }
     if (step === "save") {
       await request(endpoints + "/runtime-setup/save", plan);
       await refreshCatalog();
@@ -602,7 +666,7 @@ runtimePlanForm.addEventListener("submit", async (event) => {
     if (step === "export") downloadApproval(plan);
   } catch (error) { output.textContent = explain(error.message); }
   finally {
-    if (button) button.disabled = step === "save" && (!runtimeCheck?.runtime_configured || runtimeCheck.driver_approved !== true);
+    if (button) button.disabled = step === "save" && runtimeCheck?.can_save === false;
   }
 });
 
@@ -610,6 +674,8 @@ const tuningForm = byId("tuning-form");
 const tuningFeedback = byId("tuning-feedback");
 let tuningDraft;
 let tuningEditor;
+let tuningSetup;
+let tuningSource;
 let tuningBusy = false;
 
 function tuningProfiles() {
@@ -619,14 +685,33 @@ function tuningProfiles() {
 
 function tuningContext() {
   const profiles = tuningProfiles();
-  const base = profiles.find((profile) => profile.id === tuningForm.elements.profile.value);
-  const model = catalog?.models.find((model) => ref(model.reference) === ref(base?.model));
-  const runtime = catalog?.runtimes.find(({manifest}) => ref(manifest.reference) === ref(base?.runtime))?.manifest;
-  const candidates = base ? (catalog.tuning_profiles || []).filter((profile) => ref(profile.model) === ref(base.model) &&
-    ref(profile.runtime) === ref(base.runtime) && profile.alias === base.alias) : [];
-  if (base && candidates.length === 0) candidates.push(base);
+  const future = tuningForm.elements.target.value === "future";
+  const selectedId = tuningForm.elements.profile.value;
+  const setup = future && selectedId === "@draft" ? tuningSetup : undefined;
+  const base = future ? (setup?.profile || profiles.find((profile) => profile.id === selectedId)) : status?.active_profile;
+  const model = setup?.model || catalog?.models.find((model) => ref(model.reference) === ref(base?.model));
+  const runtime = setup?.runtime || catalog?.runtimes.find(({manifest}) => ref(manifest.reference) === ref(base?.runtime))?.manifest;
+  const candidates = base && !setup ? [base] : [];
+  if (base && future && !setup) {
+    candidates.push(...profiles.filter((profile) => profile.id !== base.id && ref(profile.model) === ref(base.model) &&
+      ref(profile.runtime) === ref(base.runtime) && profile.alias === base.alias));
+  }
   const selected = candidates.find((profile) => Object.entries(profile.settings).every(([key, value]) => tuningDraft?.[key] === value));
-  return {base, model, runtime, candidates, selected};
+  return {base, model, runtime, candidates, selected, future, setup};
+}
+
+function tuningSelection() {
+  return tuningForm.elements.target.value === "running" ? "running:" + (status?.active_profile?.id || "") :
+    "future:" + tuningForm.elements.profile.value;
+}
+
+function openTuning(target, profile) {
+  tuningEditor = undefined;
+  tuningSource = undefined;
+  tuningFeedback.textContent = "";
+  tuningForm.elements.target.value = target;
+  renderTuning(profile);
+  location.hash = "customize";
 }
 
 function runtimeOptions(runtime) {
@@ -658,22 +743,37 @@ function updateTuningStatus() {
   const ready = byId("ready").classList.contains("ok");
   byId("restart-runtime").disabled = !operator || tuningBusy || pending || !ready || !active;
 
-  const {base, model, runtime: chosenRuntime, selected} = tuningContext();
+  const {base, model, runtime: chosenRuntime, selected, future, setup} = tuningContext();
   const imported = model && catalog.imports.includes(ref(model.reference));
   const alreadyActive = ready && selected && selected.id === active?.id;
-  const summary = tuningEditor ? "Export these values for deployment approval. Once approved, select the new profile here and apply it." :
-    !base ? "Save a runtime profile or ask your administrator to install approved configurations." :
+  const runningChanged = tuningEditor && !future && tuningEditor.active !== active?.id;
+  const sourceProfile = tuningEditor ? (tuningEditor.input.base || tuningEditor.input.plan.profile) : base;
+  const sourceModel = tuningEditor?.plan.model || model;
+  const sourceRuntime = tuningEditor?.plan.runtime || chosenRuntime;
+  byId("tuning-target").textContent = sourceProfile ?
+    [sourceProfile.id, sourceModel?.name, sourceRuntime?.name].filter(Boolean).join(" · ") : "";
+  const summary = runningChanged ? "The running profile changed. Cancel editing to load its settings." :
+    tuningEditor ? (future ? "Save these settings for a future run." : "Save these settings as a new profile and restart inference.") :
+    !base ? (future ? "Choose a saved profile or start a configuration in Runtimes." : "Start a profile or choose Future profile to prepare one.") :
+    setup ? "Edit and save this runtime configuration before running it." :
+    !future ? "Edit the settings for the running profile." :
     !imported ? "Verify and import this model in Library before applying a configuration." :
     !selected ? "Choose an approved combination of settings." :
-    alreadyActive ? "This configuration is active." : `Apply will start ${selected.id} with these settings.`;
+    alreadyActive ? "This configuration is active." : `Activate ${selected.id} when you are ready to run it.`;
   byId("tuning-summary").textContent = summary;
-  byId("tuning-apply").hidden = !!tuningEditor;
-  byId("tuning-apply").disabled = !!tuningEditor || !operator || tuningBusy || pending || !chosenRuntime || !imported || !selected || alreadyActive;
-  byId("tuning-defaults").disabled = !operator || !chosenRuntime || tuningBusy;
-  byId("tuning-edit").textContent = tuningEditor ? "Cancel editing" : "Set new tuning values";
-  byId("tuning-edit").disabled = !operator || !base || tuningBusy;
-  byId("tuning-export").hidden = !tuningEditor;
-  byId("tuning-export").disabled = !operator || !tuningEditor || tuningBusy;
+  const apply = byId("tuning-apply");
+  apply.hidden = future ? !!tuningEditor || !!setup : !tuningEditor;
+  apply.textContent = future ? "Activate profile" : "Save and restart";
+  apply.disabled = apply.hidden || !operator || tuningBusy || pending || !imported ||
+    (future ? !selected || alreadyActive : runningChanged || !ready);
+  tuningForm.elements.target.disabled = !!tuningEditor || tuningBusy;
+  tuningForm.elements.profile.disabled = !!tuningEditor || tuningBusy;
+  byId("tuning-defaults").hidden = !tuningEditor;
+  byId("tuning-defaults").disabled = !operator || !tuningEditor || tuningBusy;
+  byId("tuning-edit").textContent = tuningEditor ? "Cancel editing" : "Edit settings";
+  byId("tuning-edit").disabled = !operator || tuningBusy || (!tuningEditor && (!base || !model || !chosenRuntime));
+  byId("tuning-save").hidden = !future || !tuningEditor;
+  byId("tuning-save").disabled = !operator || byId("tuning-save").hidden || tuningBusy;
   byId("tuning-name-label").hidden = !tuningEditor;
   tuningForm.elements.draft_name.disabled = !tuningEditor;
   tuningForm.elements.draft_name.required = !!tuningEditor;
@@ -749,23 +849,32 @@ function tuningControl(definition, parameter, model, candidates) {
   return field;
 }
 
-function renderTuning() {
+function renderTuning(profile) {
   if (!catalog || !status) return;
   const select = tuningForm.elements.profile;
-  const oldProfile = select.value;
-  setConfigOptions(select, tuningProfiles().map((profile) => option(profile.id, profile.id)));
-  if (!select.value) select.value = status.active_profile?.id || "";
-  const {base, model, runtime, candidates} = tuningContext();
-  if (oldProfile !== select.value) tuningEditor = undefined;
-  if (!tuningDraft || oldProfile !== select.value) tuningDraft = {...base?.settings};
+  const options = tuningProfiles().map((profile) => option(profile.id, profile.id));
+  if (tuningSetup) options.unshift(option(tuningSetup.profile.id + " (draft)", "@draft"));
+  setConfigOptions(select, options);
+  if (profile) select.value = profile;
+  if (!select.value && options.length === 1) select.value = options[0].value;
+  if (tuningSource === undefined && !status.active_profile && profile === undefined) {
+    tuningForm.elements.target.value = "future";
+  }
+  const {base, model, runtime, candidates, future, setup} = tuningContext();
+  const source = tuningSelection();
+  if (!tuningEditor && (!tuningDraft || tuningSource !== source)) tuningDraft = {...base?.settings};
+  tuningSource = source;
+  byId("tuning-profile-label").hidden = !future;
   const container = byId("tuning-controls");
   container.replaceChildren();
-  const displayed = tuningEditor?.runtime || runtime;
+  const displayed = tuningEditor?.plan.runtime || runtime;
+  const displayedModel = tuningEditor?.plan.model || model;
   const groups = new Map();
-  if (model && displayed) {
+  if (displayedModel && displayed) {
     for (const definition of runtimeOptions(displayed)) {
       if (!groups.has(definition.group)) groups.set(definition.group, []);
-      groups.get(definition.group).push(tuningControl(definition, displayed.parameters[definition.key], model, tuningEditor ? null : candidates));
+      groups.get(definition.group).push(tuningControl(definition, displayed.parameters[definition.key], displayedModel,
+        tuningEditor ? null : setup ? [base] : candidates));
     }
     for (const [label, controls] of groups) {
       const section = node("section", undefined, "tuning-group");
@@ -775,29 +884,31 @@ function renderTuning() {
       container.append(section);
     }
   }
-  byId("tuning-variant-label").hidden = !!tuningEditor || candidates.length < 2;
+  byId("tuning-variant-label").hidden = !future || !!tuningEditor || candidates.length < 2;
   setConfigOptions(tuningForm.elements.variant, candidates.map((profile) => option(profile.id, profile.id)));
   updateTuningStatus();
 }
 
-tuningForm.elements.profile.addEventListener("change", () => {
-  tuningFeedback.textContent = "";
-  tuningEditor = undefined;
-  tuningDraft = undefined;
-  renderTuning();
-});
+for (const control of [tuningForm.elements.target, tuningForm.elements.profile]) {
+  control.addEventListener("change", () => {
+    tuningFeedback.textContent = "";
+    tuningEditor = undefined;
+    tuningDraft = undefined;
+    renderTuning();
+  });
+}
 tuningForm.elements.variant.addEventListener("change", () => {
   const variant = tuningContext().candidates.find((profile) => profile.id === tuningForm.elements.variant.value);
   if (variant) tuningDraft = {...variant.settings};
   renderTuning();
 });
 byId("tuning-defaults").addEventListener("click", () => {
-  const runtime = tuningEditor?.runtime || tuningContext().runtime;
+  const runtime = tuningEditor?.plan.runtime || tuningContext().runtime;
   if (!runtime) return;
   tuningDraft = Object.fromEntries(Object.entries(runtime.parameters).map(([key, parameter]) => [key, parameter.default]));
   renderTuning();
 });
-byId("tuning-edit").addEventListener("click", async () => {
+async function editTuning() {
   tuningFeedback.textContent = "";
   if (tuningEditor) {
     tuningEditor = undefined;
@@ -805,34 +916,60 @@ byId("tuning-edit").addEventListener("click", async () => {
     renderTuning();
     return;
   }
-  const {base, selected} = tuningContext();
-  if (!base) return;
+  const {base, selected, setup, future} = tuningContext();
+  if (!base || tuningBusy) return;
+  const source = tuningSelection();
+  const input = setup ? {plan:setup} : {base:selected || base};
   tuningBusy = true;
   updateTuningStatus();
   try {
-    const plan = await request(endpoints + "/runtime-setup/tuning", {base:selected || base});
-    if (tuningContext().base?.id !== base.id) return;
-    tuningEditor = plan;
+    const plan = await request(endpoints + "/runtime-setup/tuning", input);
+    if (tuningSelection() !== source || status?.role !== "operator") return;
+    tuningEditor = {plan, input, active:future ? undefined : base.id};
     tuningDraft = {...plan.profile.settings};
-    tuningForm.elements.draft_name.value = plan.profile.id;
+    tuningForm.elements.draft_name.value = setup ? base.id : plan.profile.id;
     renderTuning();
   } catch (error) { tuningFeedback.textContent = explain(error.message); }
   finally { tuningBusy = false; updateTuningStatus(); }
+}
+byId("tuning-edit").addEventListener("click", editTuning);
+find('nav a[href="#customize"]').addEventListener("click", (event) => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || location.hash === "#customize") return;
+  event.preventDefault();
+  openTuning(status?.active_profile ? "running" : "future");
 });
 tuningForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const {base,model, runtime, selected} = tuningContext();
+  const {model, runtime, selected, future, setup} = tuningContext();
   if (tuningEditor) {
-    if (!base || tuningBusy) return;
+    const button = byId(future ? "tuning-save" : "tuning-apply");
+    if (button.disabled) return;
+    if (!future && !window.confirm("Save these settings and restart inference? Active requests will be drained first.")) return;
+    const editor = tuningEditor;
     tuningBusy = true;
     tuningFeedback.textContent = "";
     updateTuningStatus();
     try {
       const plan = await request(endpoints + "/runtime-setup/tuning", {
-        base, name:tuningForm.elements.draft_name.value, settings:tuningDraft
+        ...editor.input, name:tuningForm.elements.draft_name.value, settings:tuningDraft
       });
-      downloadApproval(plan);
-      tuningFeedback.textContent = "Tuning approval exported.";
+      await request(endpoints + "/runtime-setup/save", plan);
+      tuningEditor = undefined;
+      tuningDraft = undefined;
+      if (setup) tuningSetup = undefined;
+      await refreshCatalog();
+      if (future) {
+        renderTuning(plan.profile.id);
+        tuningFeedback.textContent = "Future profile saved.";
+      } else {
+        await refreshStatus();
+        if (status.active_profile?.id !== editor.active) {
+          tuningFeedback.textContent = "Profile saved for later. The running profile changed.";
+          return;
+        }
+        tuningFeedback.textContent = "Profile saved. Restarting inference.";
+        await submitJob("activate", {profile:plan.profile.id});
+      }
     } catch (error) { tuningFeedback.textContent = explain(error.message); }
     finally { tuningBusy = false; updateTuningStatus(); }
     return;
@@ -909,14 +1046,8 @@ function updateCatalog() {
     row.append(text);
     if (operator) {
       const buttons = node("div",undefined,"actions");
-      buttons.append(action("Customize",() => {
-        renderTuning();
-        tuningForm.elements.profile.value = profile.id;
-        tuningEditor = undefined;
-        tuningDraft = undefined;
-        renderTuning();
-        location.hash = "customize";
-      }), action("Stage",() => submitJob("stage",{profile:profile.id})),
+      buttons.append(action("Customize", () => openTuning(status.active_profile?.id === profile.id ? "running" : "future", profile.id)),
+        action("Stage",() => submitJob("stage",{profile:profile.id})),
         action("Activate",() => submitJob("activate",{profile:profile.id}),true));
       row.append(buttons);
     }
@@ -964,6 +1095,8 @@ function signedOut() {
   tuningFeedback.textContent = "";
   tuningEditor = undefined;
   tuningDraft = undefined;
+  tuningSetup = undefined;
+  tuningSource = undefined;
   catalogJobVersion = undefined;
   byId("app").hidden = true;
   byId("login").hidden = false;

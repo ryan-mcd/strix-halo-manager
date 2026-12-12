@@ -19,18 +19,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	PlatformDriver_Observe_FullMethodName           = "/strix.driver.v1.PlatformDriver/Observe"
-	PlatformDriver_IsProfileApproved_FullMethodName = "/strix.driver.v1.PlatformDriver/IsProfileApproved"
-	PlatformDriver_ReadProfileMemory_FullMethodName = "/strix.driver.v1.PlatformDriver/ReadProfileMemory"
-	PlatformDriver_CheckProfile_FullMethodName      = "/strix.driver.v1.PlatformDriver/CheckProfile"
-	PlatformDriver_Activate_FullMethodName          = "/strix.driver.v1.PlatformDriver/Activate"
-	PlatformDriver_Stop_FullMethodName              = "/strix.driver.v1.PlatformDriver/Stop"
-	PlatformDriver_Import_FullMethodName            = "/strix.driver.v1.PlatformDriver/Import"
-	PlatformDriver_Verify_FullMethodName            = "/strix.driver.v1.PlatformDriver/Verify"
-	PlatformDriver_DeleteModel_FullMethodName       = "/strix.driver.v1.PlatformDriver/DeleteModel"
-	PlatformDriver_CancelImport_FullMethodName      = "/strix.driver.v1.PlatformDriver/CancelImport"
-	PlatformDriver_SearchHub_FullMethodName         = "/strix.driver.v1.PlatformDriver/SearchHub"
-	PlatformDriver_ApproveHub_FullMethodName        = "/strix.driver.v1.PlatformDriver/ApproveHub"
+	PlatformDriver_Observe_FullMethodName             = "/strix.driver.v1.PlatformDriver/Observe"
+	PlatformDriver_IsProfileApproved_FullMethodName   = "/strix.driver.v1.PlatformDriver/IsProfileApproved"
+	PlatformDriver_ReadProfileMemory_FullMethodName   = "/strix.driver.v1.PlatformDriver/ReadProfileMemory"
+	PlatformDriver_CheckProfile_FullMethodName        = "/strix.driver.v1.PlatformDriver/CheckProfile"
+	PlatformDriver_Activate_FullMethodName            = "/strix.driver.v1.PlatformDriver/Activate"
+	PlatformDriver_Stop_FullMethodName                = "/strix.driver.v1.PlatformDriver/Stop"
+	PlatformDriver_Import_FullMethodName              = "/strix.driver.v1.PlatformDriver/Import"
+	PlatformDriver_Verify_FullMethodName              = "/strix.driver.v1.PlatformDriver/Verify"
+	PlatformDriver_DeleteModel_FullMethodName         = "/strix.driver.v1.PlatformDriver/DeleteModel"
+	PlatformDriver_CancelImport_FullMethodName        = "/strix.driver.v1.PlatformDriver/CancelImport"
+	PlatformDriver_SearchHub_FullMethodName           = "/strix.driver.v1.PlatformDriver/SearchHub"
+	PlatformDriver_ApproveHub_FullMethodName          = "/strix.driver.v1.PlatformDriver/ApproveHub"
+	PlatformDriver_RegisterRuntimePlan_FullMethodName = "/strix.driver.v1.PlatformDriver/RegisterRuntimePlan"
 )
 
 // PlatformDriverClient is the client API for PlatformDriver service.
@@ -54,6 +55,7 @@ type PlatformDriverClient interface {
 	CancelImport(ctx context.Context, in *CancelImportRequest, opts ...grpc.CallOption) (*OperationResult, error)
 	SearchHub(ctx context.Context, in *HubSearchRequest, opts ...grpc.CallOption) (*HubRepository, error)
 	ApproveHub(ctx context.Context, in *HubApprovalRequest, opts ...grpc.CallOption) (*HubApproval, error)
+	RegisterRuntimePlan(ctx context.Context, in *RuntimePlanRequest, opts ...grpc.CallOption) (*ProfileApproval, error)
 }
 
 type platformDriverClient struct {
@@ -184,6 +186,16 @@ func (c *platformDriverClient) ApproveHub(ctx context.Context, in *HubApprovalRe
 	return out, nil
 }
 
+func (c *platformDriverClient) RegisterRuntimePlan(ctx context.Context, in *RuntimePlanRequest, opts ...grpc.CallOption) (*ProfileApproval, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProfileApproval)
+	err := c.cc.Invoke(ctx, PlatformDriver_RegisterRuntimePlan_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PlatformDriverServer is the server API for PlatformDriver service.
 // All implementations must embed UnimplementedPlatformDriverServer
 // for forward compatibility.
@@ -205,6 +217,7 @@ type PlatformDriverServer interface {
 	CancelImport(context.Context, *CancelImportRequest) (*OperationResult, error)
 	SearchHub(context.Context, *HubSearchRequest) (*HubRepository, error)
 	ApproveHub(context.Context, *HubApprovalRequest) (*HubApproval, error)
+	RegisterRuntimePlan(context.Context, *RuntimePlanRequest) (*ProfileApproval, error)
 	mustEmbedUnimplementedPlatformDriverServer()
 }
 
@@ -250,6 +263,9 @@ func (UnimplementedPlatformDriverServer) SearchHub(context.Context, *HubSearchRe
 }
 func (UnimplementedPlatformDriverServer) ApproveHub(context.Context, *HubApprovalRequest) (*HubApproval, error) {
 	return nil, status.Error(codes.Unimplemented, "method ApproveHub not implemented")
+}
+func (UnimplementedPlatformDriverServer) RegisterRuntimePlan(context.Context, *RuntimePlanRequest) (*ProfileApproval, error) {
+	return nil, status.Error(codes.Unimplemented, "method RegisterRuntimePlan not implemented")
 }
 func (UnimplementedPlatformDriverServer) mustEmbedUnimplementedPlatformDriverServer() {}
 func (UnimplementedPlatformDriverServer) testEmbeddedByValue()                        {}
@@ -488,6 +504,24 @@ func _PlatformDriver_ApproveHub_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PlatformDriver_RegisterRuntimePlan_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RuntimePlanRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PlatformDriverServer).RegisterRuntimePlan(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PlatformDriver_RegisterRuntimePlan_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PlatformDriverServer).RegisterRuntimePlan(ctx, req.(*RuntimePlanRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PlatformDriver_ServiceDesc is the grpc.ServiceDesc for PlatformDriver service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -542,6 +576,10 @@ var PlatformDriver_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ApproveHub",
 			Handler:    _PlatformDriver_ApproveHub_Handler,
+		},
+		{
+			MethodName: "RegisterRuntimePlan",
+			Handler:    _PlatformDriver_RegisterRuntimePlan_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

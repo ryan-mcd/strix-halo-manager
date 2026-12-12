@@ -66,21 +66,22 @@ func matchesTemplate(actual, expected *unstructured.Unstructured, ip netip.Addr,
 		return false
 	}
 	kind := expected.GetKind()
+	annotations, _, err := unstructured.NestedStringMap(actual.Object, "metadata", "annotations")
+	if err != nil {
+		return false
+	}
+	if kind == "Deployment" && annotations["deployment.kubernetes.io/revision"] == "1" {
+		delete(annotations, "deployment.kubernetes.io/revision")
+	}
+	if !maps.Equal(annotations, expected.GetAnnotations()) &&
+		(kind != "PersistentVolumeClaim" || !validClaimAnnotations(metadata["annotations"])) {
+		return false
+	}
 	for field, val := range metadata {
 		switch field {
 		case "name", "namespace", "labels", "uid", "resourceVersion", "generation", "creationTimestamp",
 			"deletionTimestamp", "deletionGracePeriodSeconds", "managedFields", "generateName":
 		case "annotations":
-			if empty(val) {
-				continue
-			}
-			// The Deployment controller annotates its first revision.
-			if kind == "Deployment" && reflect.DeepEqual(val, map[string]any{"deployment.kubernetes.io/revision": "1"}) {
-				continue
-			}
-			if kind != "PersistentVolumeClaim" || !validClaimAnnotations(val) {
-				return false
-			}
 		case "ownerReferences":
 			if !empty(val) {
 				return false
